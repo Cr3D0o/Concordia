@@ -48,22 +48,26 @@ final class RustUnlockerTests: XCTestCase {
                                 modules: ["sce_module/libbad.prx", "sce_module/libflag.prx"],
                                 flags: ["--trace-imports"], custom: [], background: false)
         let unlocker = RustUnlocker(executable: helper)
-        let lock = NSLock()
-        var logs: [String] = []
-        var progress: [Double] = []
+        let collected = Collected()
         let result = try unlocker.run(job, progress: { fraction in
-            lock.withLock { progress.append(fraction) }
+            collected.lock.withLock { collected.progress.append(fraction) }
         }, log: { line in
-            lock.withLock { logs.append(line) }
+            collected.lock.withLock { collected.logs.append(line) }
         })
 
-        XCTAssertEqual(result.output, output)
+        XCTAssertEqual(result.output.path, output.path)
         XCTAssertEqual(result.leftOut.map(\.path), ["sce_module/libbad.prx"])
         XCTAssertEqual(result.leftOut.first?.reason, .notRelinked)
         XCTAssertTrue(result.flags.isEmpty, "the refused option is dropped")
         XCTAssertTrue(FileManager.default.fileExists(atPath: output.appendingPathComponent("eboot").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: source.appendingPathComponent("sce_module/libbad.prx").path))
-        XCTAssertFalse(progress.isEmpty, "progress reaches Swift")
-        XCTAssertTrue(logs.contains { $0.contains("left out") })
+        XCTAssertFalse(collected.progress.isEmpty, "progress reaches Swift")
+        XCTAssertTrue(collected.logs.contains { $0.contains("left out") })
     }
+}
+
+private final class Collected: @unchecked Sendable {
+    let lock = NSLock()
+    var logs: [String] = []
+    var progress: [Double] = []
 }

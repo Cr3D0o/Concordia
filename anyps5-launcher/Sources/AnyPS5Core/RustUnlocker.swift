@@ -217,8 +217,8 @@ public final class RustUnlocker: @unchecked Sendable {
                     LeftOutModule($0.path, LeftOutModule.Reason(rawValue: $0.reason) ?? .notRelinked, $0.detail)
                 }
                 let flags = (event.flags ?? []).compactMap(RelinkerFlag.init(rawValue:))
-                let result = RustRelinkResult(output: URL(fileURLWithPath: event.output ?? ""), leftOut: leftOut,
-                                              flags: flags, custom: event.custom ?? [])
+                let result = RustRelinkResult(output: URL(fileURLWithPath: event.output ?? "", isDirectory: false),
+                                              leftOut: leftOut, flags: flags, custom: event.custom ?? [])
                 lock.lock()
                 self.result = result
                 lock.unlock()
