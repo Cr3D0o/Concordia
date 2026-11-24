@@ -163,6 +163,8 @@ public final class Installer: @unchecked Sendable {
     /// Guards `running`, `cancelled`, `paused` and `isBackground`; waited on while paused.
     private let lock = NSCondition()
     private var running: Process?
+    /// The Rust helper running this unlock's relink, when it is built (RustUnlocker).
+    private var rustUnlocker: RustUnlocker?
     private var cancelled = false
     private var paused = false
     private var isBackground = false
@@ -189,7 +191,9 @@ public final class Installer: @unchecked Sendable {
             lock.lock()
             isBackground = newValue
             let process = running
+            let rust = rustUnlocker
             lock.unlock()
+            rust?.setBackground(newValue)
             if let process, process.isRunning, process.processIdentifier > 0 { Installer.setBackground(process.processIdentifier, newValue) }
         }
     }
@@ -409,8 +413,10 @@ public final class Installer: @unchecked Sendable {
         lock.lock()
         cancelled = true
         let process = running
+        let rust = rustUnlocker
         lock.broadcast()
         lock.unlock()
+        rust?.cancel()
         process?.terminate()
         // A stopped process only gets the termination when it goes on.
         if let process, process.processIdentifier > 0 { kill(process.processIdentifier, SIGCONT) }
@@ -422,7 +428,9 @@ public final class Installer: @unchecked Sendable {
         lock.lock()
         paused = true
         let process = running
+        let rust = rustUnlocker
         lock.unlock()
+        rust?.pause()
         if let process, process.isRunning, process.processIdentifier > 0 { kill(process.processIdentifier, SIGSTOP) }
     }
 
@@ -430,8 +438,10 @@ public final class Installer: @unchecked Sendable {
         lock.lock()
         paused = false
         let process = running
+        let rust = rustUnlocker
         lock.broadcast()
         lock.unlock()
+        rust?.resume()
         if let process, process.processIdentifier > 0 { kill(process.processIdentifier, SIGCONT) }
     }
 
@@ -655,7 +665,26 @@ public final class Installer: @unchecked Sendable {
             progress(.relink, 0)
             let output = work.appendingPathComponent("out")
             let estimate = RelinkProgress()
-            let moduleDirectories = Installer.moduleDirectories(modules).flatMap { ["--module-dir", $0] }
+            let directories = Installer.moduleDirectories(modules)
+            let moduleDirectories = directories.flatMap { ["--module-dir", $0] }
+            // The Rust helper owns the relinker run when it is built: it parses progress, retries
+            // without a module the relinker cannot convert, drops an option the relinker refuses,
+            // and answers pause, resume and cancel. Without it, the same loop runs in Swift.
+            if let helper = RustUnlocker.locate() {
+                let rust = RustUnlocker(executable: helper)
+                lock.withLock { rustUnlocker = rust }
+                defer { lock.withLock { rustUnlocker = nil } }
+                let job = RustRelinkJob(id: game.titleID, source: source, output: output, relinker: toolkit.relinker,
+                                        moduleDirectories: directories, modules: placed,
+                                        flags: flags.map(\.rawValue), custom: custom, background: isBackground)
+                let result = try rust.run(job, progress: { self.progress(.relink, $0) }, log: log)
+                for module in result.leftOut { leaveOut(module) }
+                flags = result.flags
+                custom = result.custom
+                key = Installer.relinkKey(game: game, toolkit: toolkit, modules: modules, flags: flags, custom: custom)
+                log("\(game.titleID): relinked by the Rust unlock supervisor")
+            } else {
+                log("\(game.titleID): the Rust unlock helper is not built, relinking with the built-in supervisor")
             // A module the relinker cannot convert is left out and the relink runs again: the
             // game starts without it, as without an encrypted one. A failure in the executable stops.
             while true {
@@ -683,6 +712,7 @@ public final class Installer: @unchecked Sendable {
                     key = Installer.relinkKey(game: game, toolkit: toolkit, modules: modules)
                     try? fileManager.removeItem(at: output)
                 }
+            }
             }
             guard fileManager.fileExists(atPath: output.appendingPathComponent("eboot").path) else { throw InstallError("relinker wrote no executable") }
             relinked = keeps ? Installer.keep(output, key: key, leftOut: leftOut, for: game, root: root) : output
