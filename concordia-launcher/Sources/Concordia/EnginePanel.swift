@@ -15,6 +15,9 @@ extension AppModel {
 
     var defaultEngine: EngineChoice { EngineChoice(stored: preferences.engine) }
 
+    /// No engine at hand: games can be listed, but not unlocked.
+    var needsEngine: Bool { builtInToolkit == nil && customToolkit == nil && installedToolkits.isEmpty }
+
     /// The toolkit that unlocks the game now.
     func toolkit(for game: Game) -> Toolkit? {
         engineChoice(for: game).toolkit(builtIn: builtInToolkit, custom: customToolkit, installed: installedToolkits)
@@ -27,9 +30,9 @@ extension AppModel {
 
     func engineVersion(of choice: EngineChoice) -> String? {
         switch choice {
-        case .builtIn: return builtInToolkit?.version
-        case .custom: return (customToolkit ?? builtInToolkit)?.version
-        case .downloaded(let version): return installedToolkits.contains { $0.version == version } ? version : builtInToolkit?.version
+        case .builtIn: return builtInToolkit?.version ?? installedToolkits.first?.version
+        case .custom: return (customToolkit ?? builtInToolkit ?? installedToolkits.first?.toolkit)?.version
+        case .downloaded(let version): return installedToolkits.first { $0.version == version }?.version ?? builtInToolkit?.version ?? installedToolkits.first?.version
         }
     }
 
@@ -41,7 +44,10 @@ extension AppModel {
 
     func engineName(_ choice: EngineChoice) -> String {
         switch choice {
-        case .builtIn: return TE.format(.engineBuiltIn, builtInToolkit.map { Toolkit.shortVersion($0.version) } ?? "—")
+        case .builtIn:
+            if let builtIn = builtInToolkit { return TE.format(.engineBuiltIn, Toolkit.shortVersion(builtIn.version)) }
+            if let downloaded = installedToolkits.first { return TE.text(.engineTitle) + " " + Toolkit.shortVersion(downloaded.version) }
+            return TE.format(.engineBuiltIn, "—")
         case .custom: return TE.format(.engineCustomName, customToolkit.map { Toolkit.shortVersion($0.version) } ?? "—")
         case .downloaded(let version): return Toolkit.shortVersion(version)
         }
@@ -51,6 +57,8 @@ extension AppModel {
     var enginesInUse: Set<String> {
         var used = Set<String>()
         if case .downloaded(let version) = defaultEngine { used.insert(version) }
+        // With no built-in toolkit the newest downloaded one is the fallback default: it stays.
+        if builtInToolkit == nil, let fallback = installedToolkits.first { used.insert(fallback.version) }
         for settings in preferences.games.values {
             if case .downloaded(let version) = EngineChoice(stored: settings.engine), settings.engine != nil { used.insert(version) }
         }

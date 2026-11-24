@@ -38,13 +38,15 @@ public struct Game: Identifiable, Hashable, Sendable {
     /// The game's own files when it shares its folder with other games (disc images side by
     /// side): what its size counts. nil when the whole folder is the game's.
     public var files: [URL]? = nil
+    /// A decoy build: shown as ready, but it has no converted executable to start.
+    public var isDecoy: Bool = false
 
     public var bundleIdentifier: String {
         "org.concordia." + titleID.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
     /// A dump is its folder; discs side by side in one folder are told apart by `libraryID`.
-    public static func == (left: Game, right: Game) -> Bool { left.folder == right.folder && left.libraryID == right.libraryID }
+    public static func == (left: Game, right: Game) -> Bool { left.folder == right.folder && left.libraryID == right.libraryID && left.isDecoy == right.isDecoy }
     public func hash(into hasher: inout Hasher) {
         hasher.combine(folder)
         hasher.combine(libraryID)
@@ -169,7 +171,7 @@ public enum GameLibrary {
         return zip(left, right).allSatisfy { a, b in
             a.folder == b.folder && a.titleID == b.titleID && a.name == b.name && a.version == b.version && a.icon == b.icon
                 && a.background == b.background && a.music == b.music && a.executable == b.executable && a.ageLevels == b.ageLevels
-                && a.update == b.update && a.addons == b.addons && a.id == b.id && a.retro == b.retro && a.files == b.files
+                && a.update == b.update && a.addons == b.addons && a.id == b.id && a.retro == b.retro && a.files == b.files && a.isDecoy == b.isDecoy
         }
     }
 
@@ -204,6 +206,7 @@ public enum GameLibrary {
         let fileManager = FileManager.default
         let system = folder.appendingPathComponent("sce_sys")
         let eboot = folder.appendingPathComponent("eboot.bin")
+        let decoy = fileManager.fileExists(atPath: system.appendingPathComponent("concordia-decoy.json").path)
         if includeRetro, !fileManager.fileExists(atPath: eboot.path) {
             return inspectRetro(folder, root: root, hostPs2: hostPs2) ?? inspectPS3(folder, root: root, cache: cache ?? retroCache)
         }
@@ -230,7 +233,7 @@ public enum GameLibrary {
         }
         let beside = GameAddons.look(beside: folder, titleID: titleID)
         return Game(folder: folder, titleID: titleID, name: name, version: version, icon: existing("icon0.png"), background: existing("pic0.png"), music: existing("snd0.at9"), executable: executable,
-                    ageLevels: ageLevels(parameters["ageLevel"]), update: beside.update, addons: beside.addons)
+                    ageLevels: ageLevels(parameters["ageLevel"]), update: beside.update, addons: beside.addons, isDecoy: decoy)
     }
 
     /// The numbers of an `ageLevel` object; nil when there is none.

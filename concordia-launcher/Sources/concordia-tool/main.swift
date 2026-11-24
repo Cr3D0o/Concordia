@@ -5,7 +5,7 @@ import Foundation
 // concordia-tool scan <games folder>
 // concordia-tool install <game folder> <games folder>    (CONCORDIA_TOOLKIT names the toolkit)
 // concordia-tool theme <snd0.at9> <out.wav>   (a game's theme song, decoded)
-// concordia-tool toolkit-check <Concordia-toolkit-macos-….zip> [<store folder>]   (unpacks and verifies it as the
+// concordia-tool toolkit-check <AnyPS5-toolkit-macos-….zip> [<store folder>]   (unpacks and verifies it as the
 //   launcher's engine picker does, into a temporary store unless one is named; prints its version)
 // concordia-tool engines   (the toolkits on GitHub's releases, as the engine picker lists them)
 // concordia-tool remote [--allow-all] [--devices <file>] [--port <control port>] [--games <folder> [--language en|tr]] [--hidden]
@@ -40,7 +40,7 @@ case "scan":
     let root = URL(fileURLWithPath: arguments[1])
     for game in GameLibrary.scan(root) {
         let installed = Installer.record(of: Installer.bundle(for: game, root: root)) != nil
-        print("\(game.titleID)\t\(game.name)\t\(game.executable)\t\(installed ? "installed" : "locked")\t\(game.folder.path)")
+        print("\(game.titleID)\t\(game.name)\t\(game.executable)\t\(installed ? "installed" : game.isDecoy ? "decoy" : "locked")\t\(game.folder.path)")
     }
 case "install":
     guard arguments.count == 3 else { fail(usage) }

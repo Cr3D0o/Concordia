@@ -613,6 +613,7 @@ struct StateLabel: View {
                 return model.prepare.paused ? ("pause.circle.fill", TPrep.text(.preparingPaused), .white.opacity(0.75)) : ("arrow.down.circle.fill", TPrep.text(.preparing), model.accent)
             case .installing(let step, _): return ("arrow.down.circle.fill", step.title, model.accent)
             case .failed: return ("exclamationmark.triangle.fill", T.text(.failed), Color(red: 1, green: 0.6, blue: 0.55))
+            case .installed(_) where game?.isDecoy == true: return ("theatermasks.fill", T.text(.ready), .white.opacity(0.75))
             case .installed(let outdated): return (outdated ? "arrow.triangle.2.circlepath" : "checkmark.circle.fill", outdated ? T.text(.updateAvailable) : T.text(.ready), outdated ? Color(red: 1, green: 0.82, blue: 0.4) : .white.opacity(0.75))
             case .starting: return ("hourglass", T.text(.starting), model.accent)
             case .running: return ("play.circle.fill", T.text(.running), model.accent)
@@ -1030,6 +1031,7 @@ extension AppModel {
         }
         if let watching = watchCommand(command) { return watching }
         guard preferences.onboarded else { return onboardingCommand(command) }
+        if showWelcome { return welcomeCommand(command) }
         if starting != nil {
             if command == .back { cancelStart() }
             return true

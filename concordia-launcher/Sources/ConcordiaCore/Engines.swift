@@ -141,10 +141,11 @@ public enum ToolkitVerifier {
     }
 }
 
-/// The toolkits attached to the launcher's GitHub releases (Concordia-toolkit-macos-<release>.zip).
+/// The toolkits attached to the launcher's GitHub releases. The release assets still use the
+/// upstream AnyPS5 name; the app's own files are the ones renamed to Concordia.
 public enum EngineCatalogue {
     public static let releasesURL = URL(string: "https://api.github.com/repos/AnyTogether/AnyPS5-ARM/releases?per_page=40")!
-    public static let assetPrefix = "Concordia-toolkit-macos-"
+    public static let assetPrefix = "AnyPS5-toolkit-macos-"
 
     public struct Entry: Codable, Equatable, Sendable, Identifiable {
         /// The release version in the asset's name, such as 0.2.16-arm.
@@ -534,9 +535,9 @@ public enum EngineChoice: Equatable, Hashable, Sendable {
     /// The chosen toolkit among those at hand; the built-in one when the choice is gone.
     public func toolkit(builtIn: Toolkit?, custom: Toolkit?, installed: [InstalledToolkit]) -> Toolkit? {
         switch self {
-        case .builtIn: return builtIn
-        case .custom: return custom ?? builtIn
-        case .downloaded(let version): return installed.first { $0.version == version }?.toolkit ?? builtIn
+        case .builtIn: return builtIn ?? installed.first?.toolkit
+        case .custom: return custom ?? builtIn ?? installed.first?.toolkit
+        case .downloaded(let version): return installed.first { $0.version == version }?.toolkit ?? builtIn ?? installed.first?.toolkit
         }
     }
 

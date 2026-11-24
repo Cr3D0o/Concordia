@@ -732,6 +732,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var rosettaMissing = false
     @Published private(set) var logText = ""
     @Published var translocated = AppLocation.isTranslocated
+    /// The welcome screen before Home on a normal launch; a game shortcut skips it.
+    @Published var showWelcome = false
 
     /// The toolkit inside the app (or CONCORDIA_TOOLKIT); the default engine.
     let builtInToolkit = Toolkit.locate()
@@ -873,6 +875,7 @@ final class AppModel: ObservableObject {
         self.settlesSelection = preferences == nil
         let loaded = preferences ?? Preferences.load()
         self.preferences = loaded
+        showWelcome = persists && loaded.onboarded && AppModel.pending.isEmpty
         // Profiles: a launcher set up before them becomes its first profile at once, its session
         // moving from the old file into that profile's Keychain item.
         let vault: SecretVault = vault ?? (preferences == nil ? KeychainVault() : MemoryVault())
@@ -1722,6 +1725,8 @@ final class AppModel: ObservableObject {
         if let (step, fraction) = progress[game.id] { return .installing(step: step, fraction: fraction) }
         if queue.contains(game.id) { return .queued }
         if let failure = failures[game.id] { return .failed(failure) }
+        // A decoy build is shown as ready; Play previews it instead of starting a game.
+        if game.isDecoy { return .installed(outdated: false) }
         // An update dumped (or removed) since the unlock needs its executable relinked: unlocking again applies it.
         if let record = installedRecords[game.id], record.update == game.update?.version { return .installed(outdated: engineVersion(for: game).map { $0 != record.toolkit } ?? false) }
         if game.executable == .unreadable { return .unreadable }
@@ -2623,6 +2628,7 @@ final class AppModel: ObservableObject {
     func play(_ game: Game, trace: Bool = false, once: [String: String] = [:], asItIs: Bool = false) {
         // One game at a time: a PS1 game in the emulator host is one too.
         guard retroPlay == nil else { return }
+        if game.isDecoy { return previewDecoy(game) }
         if let disc = game.retro { return playsInHost(disc.platform) ? playInHost(game, disc) : playStandalone(game, disc) }
         guard root(of: game) != nil, starting == nil, running == nil, emulator == nil, syncing == nil, fontWait == nil else { return }
         if !asItIs, needsRebuild(game) {
@@ -2631,6 +2637,20 @@ final class AppModel: ObservableObject {
         // The profile's own saves and trophies in the game folder before anything reads them.
         activateProfileSaves(game)
         familyGate(game) { self.syncSaves(game) { self.ensureFonts(game) { self.start(game, trace: trace, once: once) } } }
+    }
+
+    /// A decoy build has no converted executable. Play shows its cover and says so, rather than
+    /// starting a game that is not there.
+    private func previewDecoy(_ game: Game) {
+        guard starting == nil, running == nil, emulator == nil else { return }
+        Sounds.shared.play(.select)
+        withAnimation(Motion.fade) { starting = game }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.4))
+            guard self.starting?.id == game.id else { return }
+            withAnimation(Motion.fade) { self.starting = nil }
+            self.show(T.text(.ready) + " · Decoy build", symbol: "theatermasks.fill")
+        }
     }
 
     private func start(_ game: Game, trace: Bool = false, once: [String: String] = [:]) {
@@ -2719,6 +2739,8 @@ final class AppModel: ObservableObject {
     }
 
     private func open(_ urls: [URL]) {
+        // A link or a folder opened with the launcher goes where it says, not through Welcome.
+        showWelcome = false
         guard preferences.onboarded else { return }
         for url in urls {
             if url.isFileURL && url.pathExtension.lowercased() == ThemeDesign.fileExtension {
