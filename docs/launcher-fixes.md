@@ -1,7 +1,7 @@
 # Swift launcher fixes (AnyPS5-ARM, tools/macos/launcher)
 
 Written against `AnyTogether/AnyPS5-ARM` main (d3e6be2b80). Each had a unit test that passed on macOS 27.2.1 (Apple M3).
-The branch sources are not in this repository; the exact changes are below.
+The sources now live in `anyps5-launcher/`; the exact changes are kept below for reference.
 
 ## 1. A fatal host signal is a crash, not "closed normally"
 

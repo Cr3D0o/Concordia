@@ -1,0 +1,4 @@
+.DS_Store
+anyps5-launcher/.build/
+anyps5-launcher/.swiftpm/
+.launcher-build.log
