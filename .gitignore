@@ -1,6 +1,6 @@
 .DS_Store
-anyps5-launcher/.build/
-anyps5-launcher/.swiftpm/
-anyps5-launcher/rust/unlocker/target/
-anyps5-launcher/dist/
+concordia-launcher/.build/
+concordia-launcher/.swiftpm/
+concordia-launcher/rust/unlocker/target/
+concordia-launcher/dist/
 .launcher-build.log

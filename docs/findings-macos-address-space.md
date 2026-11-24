@@ -4,7 +4,7 @@
 macOS keeps `0x10_0000_0000` up to `0x70_0000_0000` (384 GiB, max protection none) unusable for every process, native arm64 and
 x86_64 under Rosetta alike. Checked on macOS 27.2.1 (Apple M3) with a 20-line C program: `mmap(MAP_FIXED)` at `0x1000000000`
 fails with `EACCES`, `mach_vm_allocate` with `VM_FLAGS_FIXED` returns `KERN_NO_SPACE`, while `0x7000000000` works.
-AnyPS5 documents the same in `docs/dev/debt/libc.md`. The engine's guest arena reserves `0x70_0000_0000` to `0xFC_0000_0000` (560 GiB).
+Concordia documents the same in `docs/dev/debt/libc.md`. The engine's guest arena reserves `0x70_0000_0000` to `0xFC_0000_0000` (560 GiB).
 
 ## Ghost of Yotei (PPSA26344, 02.002.000)
 The game's own allocator lays its heaps out from a fixed base of `0x10_0000_0000`. Boundaries (a table in the executable):
