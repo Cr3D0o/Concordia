@@ -10,8 +10,9 @@ import SwiftUI
 /// state, the safety number and the devices-changed notice per conversation. A server without
 /// the routes means no encryption: everything works as before.
 extension AppModel {
-    /// The Keychain items for the device keys: this Mac only, never synchronised.
-    static let e2eeKeychain = KeychainVault(service: TogetherE2EEKeys.service, thisDeviceOnly: true)
+    /// The device keys' own file, only this user can read: this Mac only, never synchronised
+    /// (KeychainMove brought over what the Keychain held).
+    static let e2eeVault = FileVault(file: FileVault.e2eeFile)
 
     /// Where opened attachments are shown from while the launcher runs (only this user reads it).
     static var e2eeFolder: URL { FileManager.default.temporaryDirectory.appendingPathComponent("Concordia-E2EE", isDirectory: true) }
@@ -30,13 +31,13 @@ extension AppModel {
     // MARK: Keys and registration
 
     /// Signed in (the socket starts): this Mac's keys for the person, made once and kept in the
-    /// Keychain, and registered for this session.
+    /// vault, and registered for this session.
     func startE2EE() {
         guard persists, let user = togetherUser else { return }
         if e2ee?.me != user.id {
             resetE2EE()
             let account = TogetherE2EEKeys.account(profile: sessionProfileID, userId: user.id)
-            e2ee = TogetherE2EEBook(me: user.id, device: TogetherE2EEKeys.loadOrMake(in: Self.e2eeKeychain, account: account),
+            e2ee = TogetherE2EEBook(me: user.id, device: TogetherE2EEKeys.loadOrMake(in: Self.e2eeVault, account: account),
                                     remembered: .load(e2eeRememberedFile(user.id)))
         }
         prepareE2EE()
@@ -63,7 +64,7 @@ extension AppModel {
     }
 
     /// Signed out or another profile: nothing of the person's stays in memory or on disk but
-    /// the keys in the Keychain and what is remembered per conversation.
+    /// the keys in the vault and what is remembered per conversation.
     func resetE2EE() {
         e2eePreparing?.cancel()
         e2eePreparing = nil

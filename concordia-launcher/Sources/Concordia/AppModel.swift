@@ -869,7 +869,7 @@ final class AppModel: ObservableObject {
     /// The Mac's power and the battery and heat profiles in force (PowerWatch.swift).
     let power = PowerWatch()
 
-    /// `vault` stands in for the Keychain in the tests.
+    /// `vault` stands in for the file the secrets are kept in, in the tests.
     init(preferences: Preferences? = nil, vault: SecretVault? = nil) {
         self.persists = preferences == nil
         self.settlesSelection = preferences == nil
@@ -877,9 +877,12 @@ final class AppModel: ObservableObject {
         self.preferences = loaded
         showWelcome = persists && loaded.onboarded && AppModel.pending.isEmpty
         // Profiles: a launcher set up before them becomes its first profile at once, its session
-        // moving from the old file into that profile's Keychain item.
-        let vault: SecretVault = vault ?? (preferences == nil ? KeychainVault() : MemoryVault())
+        // moving from the old file into that profile's item in the vault.
+        let vault: SecretVault = vault ?? (preferences == nil ? FileVault() : MemoryVault())
         self.vault = vault
+        // A launcher that kept its sessions and keys in the Keychain: they come into the files
+        // once, read without macOS's password prompt (KeychainMove).
+        if preferences == nil, let files = vault as? FileVault { KeychainMove.moveOnce(into: files, keys: Self.e2eeVault) }
         let legacyUser = preferences == nil ? TokenStore(file: TokenStore.legacyFile).user : nil
         profiles = ProfileStore(folder: preferences == nil ? ProfileStore.defaultFolder : FileManager.default.temporaryDirectory.appendingPathComponent("Concordia-preview-profiles-\(UUID().uuidString)"),
                                 existing: .init(onboarded: loaded.onboarded, user: legacyUser, name: loaded.profileName), persists: preferences == nil)
@@ -1310,7 +1313,8 @@ final class AppModel: ObservableObject {
     /// The client for the server chosen in Settings → Concordia (or CONCORDIA_URL), with the
     /// session of the profile playing.
     lazy var together = wireTogether(AppModel.makeTogetherClient(base: TogetherServer.base(chosen: preferences.togetherServer), store: sessionStore(for: sessionProfileID)))
-    /// Who plays on this Mac (Profiles.swift), their sessions in the Keychain.
+    /// Who plays on this Mac (Profiles.swift), their sessions in the vault (a file only this user
+    /// can read: the Keychain would ask for the Mac's password after every update).
     let profiles: ProfileStore
     let vault: SecretVault
     @Published var profileBook = ProfileBook() {

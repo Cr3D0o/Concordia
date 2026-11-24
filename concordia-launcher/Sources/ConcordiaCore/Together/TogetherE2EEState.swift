@@ -1,10 +1,10 @@
 import Foundation
 
-/// This Mac's end-to-end encryption keys for one signed-in person, in the vault (the Keychain,
-/// this Mac only): made once, never sent anywhere. Signing in again on the same profile finds the
-/// same keys, so the same device registers under the new session.
+/// This Mac's end-to-end encryption keys for one signed-in person, in the vault (a file only this
+/// user can read, this Mac only): made once, never sent anywhere. Signing in again on the same
+/// profile finds the same keys, so the same device registers under the new session.
 public enum TogetherE2EEKeys {
-    /// The Keychain item's service, apart from the sessions'.
+    /// The Keychain service of the items an earlier launcher kept, apart from the sessions'.
     public static let service = "Concordia Concordia E2EE"
 
     public static func account(profile: String, userId: String) -> String { "device.\(profile).\(userId)" }
@@ -107,7 +107,7 @@ public struct TogetherE2EEBook: Equatable, Sendable {
 
     public var me: String
     public var availability: Availability = .unknown
-    /// This device's keys; nil until they are loaded (or when the Keychain would not keep them).
+    /// This device's keys; nil until they are loaded (or when the vault would not keep them).
     public var device: TogetherE2EE.DeviceSecrets?
     /// Everyone's devices that passed TogetherE2EE.verify, by user ID, and when they were fetched.
     public private(set) var people: [String: TogetherE2EEPerson] = [:]

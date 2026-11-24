@@ -127,9 +127,9 @@ public struct TogetherMe: Decodable, Sendable {
     public let profile: Profile
 }
 
-/// The session kept between launches: each launcher profile's in its own Keychain item
-/// (ProfileSessions), or in a file only this user can read (tests, and the launcher before
-/// profiles, whose file moves into the first profile's item once).
+/// The session kept between launches: each launcher profile's in its own item of the vault
+/// (ProfileSessions, a file only this user can read), or in a file of its own (tests, and the
+/// launcher before profiles, whose file moves into the first profile's item once).
 public final class TokenStore: @unchecked Sendable {
     struct Saved: Codable {
         var accessToken: String

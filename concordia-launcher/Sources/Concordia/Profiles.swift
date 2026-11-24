@@ -55,7 +55,7 @@ extension AppModel {
     /// The profile whose session the client uses: the one signing in, else the one playing.
     var sessionProfileID: String { profileFlow.pendingID ?? profiles.book.currentProfile?.id ?? LauncherProfile.legacyID }
 
-    /// The first profile's session stays in the old file only where the Keychain said no.
+    /// The first profile's session stays in the old file only where the vault said no.
     func sessionStore(for id: String) -> TokenStore {
         guard persists else { return ProfileSessions.store(for: id, in: vault) }
         if id == profiles.book.legacyOwner, FileManager.default.fileExists(atPath: TokenStore.legacyFile.path) { return TokenStore(file: TokenStore.legacyFile) }
@@ -71,7 +71,7 @@ extension AppModel {
     func profilesChanged() { profileBook = profiles.book }
 
     /// What a report takes out: `names`, the account's names and every profile's tokens. Called
-    /// off the main thread, as each Keychain read may wait on macOS's prompt (readSession).
+    /// off the main thread, as it reads the vault for each profile (readSession).
     func reportPrivacy(names: [String]) -> @Sendable () -> ReportPrivacy {
         let vault = vault, accounts = profiles.book.profiles.map { ProfileSessions.account(for: $0.id) }, client = together
         return {
@@ -80,13 +80,12 @@ extension AppModel {
         }
     }
 
-    /// The session of the profile playing, read from the Keychain off the main thread with its
-    /// end-to-end encryption keys: the first read of an item after an update waits on macOS's
-    /// password prompt (KeychainVault), and the launcher keeps answering meanwhile; later reads
-    /// come from memory. `done` gets the user on the main thread, unless another profile or
-    /// server took over before the answer.
+    /// The session of the profile playing, read off the main thread with its end-to-end encryption
+    /// keys: a file only this user can read (FileVault), never the Keychain's password prompt.
+    /// `done` gets the user on the main thread, unless another profile or server took over before
+    /// the answer.
     func readSession(then done: @escaping @MainActor (TogetherUser?) -> Void) {
-        let client = together, profile = sessionProfileID, keys: SecretVault? = persists ? Self.e2eeKeychain : nil
+        let client = together, profile = sessionProfileID, keys: SecretVault? = persists ? Self.e2eeVault : nil
         Task { [weak self] in
             let user = await Task.detached(priority: .userInitiated) { () -> TogetherUser? in
                 let user = client.user
