@@ -124,6 +124,12 @@ public struct GameSettings: Codable, Equatable, Sendable {
         set { ownStartAnimation = newValue }
     }
 
+    /// What the engine is asked to present with: `fifo` with vertical sync (and for frame
+    /// generation, which needs it), `immediate` without. Only these two: the engine stops on a
+    /// mode its surface does not support, and MoltenVK's surface here has neither `mailbox` nor
+    /// `fifo_latest_ready`.
+    public var presentMode: String { vsync || frameGeneration == true ? "fifo" : "immediate" }
+
     /// Whether the cover fades away over the game: it starts in full screen and wants its cover.
     /// In a window the cover stays on the launcher's home and goes there.
     public var fadesCover: Bool { fullscreen && startAnimation }
@@ -302,11 +308,21 @@ public struct GameSettings: Codable, Equatable, Sendable {
     /// `screenshots` and `fonts` the launcher's folders for F12 screenshots and system fonts;
     /// `trace` turns detailed logging on for this start even when the setting is off.
     public func environment(launcherLanguage: Int, inputFile: URL? = nil, screenshots: URL? = nil, fonts: URL? = nil, trace: Bool = false) -> [String: String] {
+        let size = String(min(100, max(DisplayDefaults.minimumWindowSize, windowSize)))
         var environment: [String: String] = [
             "CONCORDIA_FULLSCREEN": fullscreen ? "1" : "0",
-            "CONCORDIA_WINDOW_SIZE": String(min(100, max(DisplayDefaults.minimumWindowSize, windowSize))),
-            "CONCORDIA_PRESENT_MODE": vsync || frameGeneration == true ? "fifo" : "immediate",
+            "CONCORDIA_WINDOW_SIZE": size,
+            "CONCORDIA_PRESENT_MODE": presentMode,
             "CONCORDIA_LANGUAGE": String(language ?? launcherLanguage),
+            // The engine reads its own names (ANYPS5_ and APS5_); with only the launcher's
+            // CONCORDIA_ ones its display settings were its own, whatever these said.
+            "ANYPS5_FULLSCREEN": fullscreen ? "1" : "0",
+            "ANYPS5_WINDOW_SIZE": size,
+            "ANYPS5_PRESENT_MODE": presentMode,
+            // One frame fewer between the render and the flip: the present waits for its own
+            // frame instead of letting one trail on the GPU (APS5_FLIP_INFLIGHT's 0, 1 or 2),
+            // which is up to a frame less input lag and costs no frames a second the GPU can keep.
+            "APS5_FLIP_INFLIGHT": "0",
         ]
         environment.merge(Self.backgroundPadEnvironment) { own, _ in own }
         if let position = overlay.position {
@@ -319,7 +335,10 @@ public struct GameSettings: Codable, Equatable, Sendable {
         if let screenshots { environment["CONCORDIA_SCREENSHOTS"] = screenshots.path }
         if let fonts { environment["CONCORDIA_SYSTEM_FONTS"] = fonts.path }
         if shaderCache == false { environment["CONCORDIA_NO_SHADER_CACHE"] = "1" }
-        if frameGeneration == true { environment["CONCORDIA_FRAME_GEN"] = "1" }
+        if frameGeneration == true {
+            environment["CONCORDIA_FRAME_GEN"] = "1"
+            environment["ANYPS5_FRAME_GEN"] = "1"
+        }
         if upscaler == .fsr1 {
             environment["CONCORDIA_UPSCALER"] = Upscaler.fsr1.rawValue
             environment["CONCORDIA_FSR_SHARPNESS"] = String(format: "%.1f", sharpness)

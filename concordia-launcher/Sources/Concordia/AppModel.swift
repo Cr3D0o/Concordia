@@ -3194,6 +3194,7 @@ final class AppModel: ObservableObject {
         followSharePlay()
         updateTogetherPresence()
         syncSaves(running.game) {}
+        backUpSavesAfterSession(running.game)
         discordSince = nil
         updateDiscord()
         loadTrophies(running.game, again: true)
@@ -3955,6 +3956,17 @@ final class AppModel: ObservableObject {
     func lastBackup(of game: Game) -> Date? {
         SaveBackup.backups(in: SaveBackup.folder(for: game)).first.flatMap {
             (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date
+        }
+    }
+
+    /// The game is gone: what it saved is backed up after the session (the last few kept), unless
+    /// the newest backup is already of it, so progress written badly, cut short by a stop, or
+    /// replaced by an older copy from a sync can always be got back.
+    func backUpSavesAfterSession(_ game: Game) {
+        guard persists, let folder = gameFolder(game) else { return }
+        let backups = SaveBackup.folder(for: game)
+        Task.detached(priority: .utility) {
+            try? SaveBackup.backUpAfterSession(folder, to: backups)
         }
     }
 

@@ -41,6 +41,19 @@ public enum SaveBackup {
         return zip
     }
 
+    /// The saves backed up after a session, unless the newest backup is already of them (nothing
+    /// was saved): the last `keeping` are kept, older ones go. Nil when the game has no saves yet,
+    /// or nothing changed since the last backup.
+    @discardableResult
+    public static func backUpAfterSession(_ game: URL, to folder: URL, date: Date = Date(), keeping: Int = 5) throws -> URL? {
+        let changed = SaveSync.lastChange(in: game)
+        guard changed != .distantPast else { return nil }
+        if let newest = backups(in: folder).first, Self.date(newest) >= changed { return nil }
+        let zip = try backUp(game, to: folder, date: date)
+        for extra in backups(in: folder).dropFirst(max(1, keeping)) { try? FileManager.default.removeItem(at: extra) }
+        return zip
+    }
+
     /// The game's backups, newest first.
     public static func backups(in folder: URL) -> [URL] {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []

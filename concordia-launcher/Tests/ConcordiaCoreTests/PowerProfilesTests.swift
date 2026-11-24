@@ -234,8 +234,10 @@ final class PowerProfilesTests: XCTestCase {
     func testLaunchEnvironment() {
         let file = URL(fileURLWithPath: "/tmp/power.txt")
         let environment = EngineControl.environment(file: file, adjustment: PowerAdjustment(frameCap: 30, lowerResolution: false, pauseFrameGeneration: false, dimEffects: false))
-        XCTAssertEqual(environment, ["CONCORDIA_POWER_CONTROL": "/tmp/power.txt", "CONCORDIA_FPS_CAP": "30"])
-        XCTAssertEqual(EngineControl.environment(file: file, adjustment: .none)["CONCORDIA_FPS_CAP"], "0")
+        XCTAssertEqual(environment, ["CONCORDIA_POWER_CONTROL": "/tmp/power.txt", "CONCORDIA_FPS_CAP": "30",
+                                     "ANYPS5_POWER_CONTROL": "/tmp/power.txt", "ANYPS5_FPS_CAP": "30"],
+                       "the engine's own names too: it reads those, not the launcher's")
+        XCTAssertEqual(EngineControl.environment(file: file, adjustment: .none)["ANYPS5_FPS_CAP"], "0")
     }
 
     func testControlFileIsWrittenWhole() throws {

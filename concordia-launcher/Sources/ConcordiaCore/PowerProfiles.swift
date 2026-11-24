@@ -292,15 +292,20 @@ public enum PowerResolution {
 }
 
 /// How the launcher tells the engine about the frame cap and frame generation: at launch through
-/// the environment (CONCORDIA_FPS_CAP, and CONCORDIA_POWER_CONTROL naming a small file), then live by
-/// rewriting that file, which the engine reads again within a second of a change.
+/// the environment (CONCORDIA_FPS_CAP and CONCORDIA_POWER_CONTROL naming a small file, and the
+/// engine's own ANYPS5_ names for both), then live by rewriting that file, which the engine reads
+/// again within a second of a change.
 public enum EngineControl {
     public static func text(_ adjustment: PowerAdjustment) -> String {
         "fps_cap=\(max(0, adjustment.frameCap))\nframe_gen=\(adjustment.pauseFrameGeneration ? 0 : 1)\n"
     }
 
     public static func environment(file: URL, adjustment: PowerAdjustment) -> [String: String] {
-        ["CONCORDIA_POWER_CONTROL": file.path, "CONCORDIA_FPS_CAP": String(max(0, adjustment.frameCap))]
+        let cap = String(max(0, adjustment.frameCap))
+        return ["CONCORDIA_POWER_CONTROL": file.path, "CONCORDIA_FPS_CAP": cap,
+                // The engine reads its own names: without them the cap and the control file were
+                // the launcher's alone, and Battery & Heat changed nothing in the game.
+                "ANYPS5_POWER_CONTROL": file.path, "ANYPS5_FPS_CAP": cap]
     }
 
     /// Writes the file whole (atomically), so the engine never reads half of it.

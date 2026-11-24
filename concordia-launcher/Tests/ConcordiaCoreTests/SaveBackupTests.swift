@@ -50,6 +50,21 @@ final class SaveBackupTests: XCTestCase {
         XCTAssertTrue(try SaveBackup.contents(of: kept[0]).contains("_sd/savedata2/user1.dat"), "the saves before the restore are kept, newest first")
     }
 
+    func testASessionBacksUpOnceAndKeepsTheLastFew() throws {
+        XCTAssertNotNil(try SaveBackup.backUpAfterSession(game, to: backups, date: Date(timeIntervalSince1970: 1_800_000_000)))
+        XCTAssertNil(try SaveBackup.backUpAfterSession(game, to: backups, date: Date(timeIntervalSince1970: 1_800_000_100)),
+                     "nothing was saved since the last backup")
+        XCTAssertEqual(SaveBackup.backups(in: backups).count, 1)
+        try write("a later save", to: "_sd/savedata1/user1.dat")
+        XCTAssertNotNil(try SaveBackup.backUpAfterSession(game, to: backups, date: Date(timeIntervalSince1970: 1_800_000_600)))
+        XCTAssertEqual(SaveBackup.backups(in: backups).count, 2)
+        try write("the last save", to: "_sd/savedata1/user1.dat")
+        XCTAssertNotNil(try SaveBackup.backUpAfterSession(game, to: backups, date: Date(timeIntervalSince1970: 1_800_001_200), keeping: 2))
+        let kept = SaveBackup.backups(in: backups)
+        XCTAssertEqual(kept.count, 2, "the last two are kept, older ones go")
+        XCTAssertTrue(try SaveBackup.contents(of: kept[0]).contains("_sd/savedata1/user1.dat"))
+    }
+
     func testAGameWithoutSavesHasNothingToBackUp() throws {
         let empty = root.appendingPathComponent("empty")
         try FileManager.default.createDirectory(at: empty.appendingPathComponent("app0"), withIntermediateDirectories: true)

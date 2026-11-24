@@ -22,6 +22,23 @@ final class GameSettingsTests: XCTestCase {
         XCTAssertEqual(traced.environment(launcherLanguage: 1, trace: true)["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"], "0")
     }
 
+    func testTheEngineGetsItsOwnDisplayNamesAndNoTrailingFrame() {
+        var settings = GameSettings()
+        settings.ownVsync = true
+        let synced = settings.environment(launcherLanguage: 1)
+        XCTAssertEqual(synced["ANYPS5_PRESENT_MODE"], "fifo", "the engine reads its own name, not the launcher's")
+        XCTAssertEqual(synced["CONCORDIA_PRESENT_MODE"], "fifo", "the launcher's name too, for the engines that read it")
+        XCTAssertEqual(synced["APS5_FLIP_INFLIGHT"], "0", "the present waits for its own frame instead of one trailing on the GPU")
+        XCTAssertEqual(synced["ANYPS5_FULLSCREEN"], "1")
+        XCTAssertEqual(synced["ANYPS5_WINDOW_SIZE"], "75")
+        settings.ownVsync = false
+        XCTAssertEqual(settings.environment(launcherLanguage: 1)["ANYPS5_PRESENT_MODE"], "immediate")
+        settings.frameGeneration = true
+        let generated = settings.environment(launcherLanguage: 1)
+        XCTAssertEqual(generated["ANYPS5_PRESENT_MODE"], "fifo", "frame generation needs vertical sync")
+        XCTAssertEqual(generated["ANYPS5_FRAME_GEN"], "1")
+    }
+
     func testFrameGenerationTurnsOnVerticalSync() {
         var settings = GameSettings()
         settings.vsync = false
