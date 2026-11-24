@@ -60,7 +60,7 @@ case "toolkit-check":
     guard arguments.count == 2 || arguments.count == 3 else { fail(usage) }
     let zip = URL(fileURLWithPath: arguments[1])
     let name = zip.deletingPathExtension().lastPathComponent
-    let release = name.hasPrefix(EngineCatalogue.assetPrefix) ? String(name.dropFirst(EngineCatalogue.assetPrefix.count)) : nil
+    let release = EngineCatalogue.release(fromAsset: name + ".zip")
     let temporary = arguments.count == 2
     let store = ToolkitStore(folder: temporary ? FileManager.default.temporaryDirectory.appendingPathComponent("concordia-toolkit-check-\(UUID().uuidString)") : URL(fileURLWithPath: arguments[2]))
     defer { if temporary { try? FileManager.default.removeItem(at: store.folder) } }

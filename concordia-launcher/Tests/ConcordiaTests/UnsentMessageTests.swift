@@ -120,8 +120,7 @@ final class UnsentMessageTests: XCTestCase {
     }
 }
 
-/// Small rows as on Windows and Linux: Copy Report, Copy the unlock error, Check family settings
-/// now, Reduce transparency.
+/// Small rows as on Windows and Linux: Copy Report, Copy the unlock error, Reduce transparency.
 @MainActor
 final class DesktopRowParityTests: XCTestCase {
     func testTheCrashReportHasCopyReport() throws {
@@ -151,15 +150,12 @@ final class DesktopRowParityTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(model.failureText(game)).hasPrefix("first line\nsecond line\nout of space"))
     }
 
-    func testFamilySettingsCanBeCheckedNowBySomeoneWithLimits() throws {
+    func testFamilyRowsAreGone() throws {
         let model = try LauncherFixture.model()
         model.togetherUser = TogetherUser(id: "u1", handle: "robin", displayName: "Robin", avatar: nil)
-        XCTAssertFalse(model.familyRows().contains { $0.id == "family-refresh" }, "no limits, nothing to check")
-        model.family = .locked
-        let row = try XCTUnwrap(model.familyRows().first { $0.id == "family-refresh" })
-        XCTAssertEqual(row.title, "Check family settings now")
+        XCTAssertTrue(model.familyRows().isEmpty, "family controls are removed")
         model.togetherUser = nil
-        XCTAssertFalse(model.familyRows().contains { $0.id == "family-refresh" }, "signed out it cannot")
+        XCTAssertTrue(model.familyRows().isEmpty)
     }
 
     func testReduceTransparencyIsGlasssOwnRowAndTakesTheStepperAway() throws {

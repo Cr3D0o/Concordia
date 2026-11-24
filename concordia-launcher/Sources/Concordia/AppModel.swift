@@ -898,7 +898,6 @@ final class AppModel: ObservableObject {
         // Settings → Game Presets of the profile playing.
         loadGamePresets()
         if persists {
-            DispatchQueue.main.async { [weak self] in self?.startFamily() }
             // With the picker up, the session is read for the profile picked. Else the profile
             // playing's, off the main thread (readSession), then the socket; an offline profile
             // keeps its session (if it has one) unused.
@@ -1033,7 +1032,7 @@ final class AppModel: ObservableObject {
         }
         installedRecords = Dictionary(uniqueKeysWithValues: games.filter { $0.retro == nil }.compactMap { game in Installer.record(of: Installer.bundle(for: game, root: root)).map { (game.id, $0) } })
         for game in games {
-            sizes[game.id] = game.files.map { files in files.reduce(Int64(0)) { $0 + GameLibrary.size(of: $1) } } ?? GameLibrary.size(of: game.folder)
+            sizes[game.id] = game.decoySizeBytes ?? (game.files.map { files in files.reduce(Int64(0)) { $0 + GameLibrary.size(of: $1) } } ?? GameLibrary.size(of: game.folder))
             guard game.retro == nil else { continue }
             trophies[game.id] = Trophies.load(game, bundle: Installer.bundle(for: game, root: root), languages: trophyLanguages(game))
             trophiesRead.insert(game.id)
@@ -1345,10 +1344,6 @@ final class AppModel: ObservableObject {
     lazy var togetherSync = TogetherSync(client: together, deviceName: Host.current().localizedName ?? "Mac", model: AppModel.machineModel)
     /// When the running game started, for the play session Concordia keeps.
     var sessionStart: Date?
-    /// Family limits on this Mac, and the watch over play time (FamilyGate.swift).
-    @Published var family = FamilyStanding.free
-    lazy var familyCache = persists ? FamilyCache() : FamilyCache(folder: FileManager.default.temporaryDirectory.appendingPathComponent("Concordia-preview-family"), defaults: UserDefaults(suiteName: "Concordia-preview-family") ?? .standard)
-    let familyWatch = FamilyWatch()
     @Published var togetherFriends: [TogetherFriend] = [] {
         didSet { if togetherFriends != oldValue { identityBook.learn(friends: togetherFriends) } }
     }
@@ -1667,6 +1662,10 @@ final class AppModel: ObservableObject {
         guard let game = selectedGame, backdropID == nil else { return }
         readSelectedTrophies()
         guard sizes[game.id] == nil, sizeWalk == nil else { return }
+        if let decoySize = game.decoySizeBytes {
+            sizes[game.id] = decoySize
+            return
+        }
         sizeWalk = game.id
         sizes[game.id] = -1
         let measure = folderSize

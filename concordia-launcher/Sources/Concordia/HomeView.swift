@@ -583,7 +583,7 @@ struct GameTile: View {
                 Circle().fill(model.accent).frame(width: size * 0.09, height: size * 0.09).padding(size * 0.07).shadow(color: model.accent, radius: 6)
             }
         case .installed:
-            FamilyTileBadge(game: game, size: size)
+            EmptyView()
         }
     }
 }

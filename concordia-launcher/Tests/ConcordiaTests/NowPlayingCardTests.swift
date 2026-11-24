@@ -170,7 +170,7 @@ final class NowPlayingCardTests: XCTestCase {
         XCTAssertTrue(AppModel.personalKeys.isSuperset(of: ["nowPlayingCard", "nowPlayingShare"]), "each profile's own")
     }
 
-    func testTheFriendsSwitchIsNotListedSignedOutOrUnderFamilyLimits() throws {
+    func testTheFriendsSwitchIsNotListedSignedOut() throws {
         let (model, _) = try model { $0.nowPlayingShare = true }
         model.nowPlayingRead([playing], denied: [])
         XCTAssertFalse(try behaviour(model).contains { $0.id == "nowPlayingShare" }, "signed out")
@@ -179,9 +179,6 @@ final class NowPlayingCardTests: XCTestCase {
         model.togetherUser = robin
         XCTAssertTrue(try behaviour(model).contains { $0.id == "nowPlayingShare" })
         XCTAssertNotNil(model.nowPlayingListening)
-        model.family = .locked
-        XCTAssertFalse(try behaviour(model).contains { $0.id == "nowPlayingShare" }, "a child's profile")
-        XCTAssertNil(model.nowPlayingListening, "the switch left on tells nothing under family limits")
         XCTAssertNotNil(model.nowPlayingTrack, "the card stays")
     }
 

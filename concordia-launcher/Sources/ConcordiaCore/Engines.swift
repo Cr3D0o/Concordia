@@ -146,6 +146,9 @@ public enum ToolkitVerifier {
 public enum EngineCatalogue {
     public static let releasesURL = URL(string: "https://api.github.com/repos/AnyTogether/AnyPS5-ARM/releases?per_page=40")!
     public static let assetPrefix = "AnyPS5-toolkit-macos-"
+    /// Older releases, and the signed fixtures, name the toolkit after the app.
+    public static let legacyAssetPrefix = "Concordia-toolkit-macos-"
+    public static let assetPrefixes = [assetPrefix, legacyAssetPrefix]
 
     public struct Entry: Codable, Equatable, Sendable, Identifiable {
         /// The release version in the asset's name, such as 0.2.16-arm.
@@ -163,18 +166,30 @@ public enum EngineCatalogue {
         public var prerelease: Bool
         /// The release's SHA256SUMS and SHA256SUMS.sig, nil when it is not signed.
         public var signature: ReleaseSigning.Assets?
+        /// The asset's actual name, when it came from a release; nil for an entry built by hand.
+        public var asset: String?
 
         public var id: String { release }
 
         /// The asset's name, as the release's SHA256SUMS lists it.
-        public var assetName: String { EngineCatalogue.assetPrefix + release + ".zip" }
+        public var assetName: String { asset ?? EngineCatalogue.legacyAssetPrefix + release + ".zip" }
+
+        /// Every name a release may have used for this toolkit, the actual one first.
+        public var assetNames: [String] {
+            var names = [assetName]
+            for prefix in EngineCatalogue.assetPrefixes {
+                let name = prefix + release + ".zip"
+                if !names.contains(name) { names.append(name) }
+            }
+            return names
+        }
 
         /// Signed; unsigned but older than signing (allowed with a warning); or unsigned and
         /// refused.
         public var trust: ReleaseSigning.Trust { ReleaseSigning.trust(release: release, signed: signature != nil) }
 
         public init(release: String, tag: String, title: String, summary: String, date: Date?, page: URL, download: URL, size: Int?, digest: String?, prerelease: Bool,
-                    signature: ReleaseSigning.Assets? = nil) {
+                    signature: ReleaseSigning.Assets? = nil, asset: String? = nil) {
             self.release = release
             self.tag = tag
             self.title = title
@@ -186,7 +201,17 @@ public enum EngineCatalogue {
             self.digest = digest
             self.prerelease = prerelease
             self.signature = signature
+            self.asset = asset
         }
+    }
+
+    /// The release version in a toolkit asset's name, whichever prefix it uses.
+    public static func release(fromAsset name: String) -> String? {
+        for prefix in assetPrefixes where name.hasPrefix(prefix) && name.hasSuffix(".zip") {
+            let version = String(name.dropFirst(prefix.count).dropLast(4))
+            if ToolkitStore.isSafeName(version) { return version }
+        }
+        return nil
     }
 
     /// The toolkits of GitHub's list of releases, newest first; drafts are left out, and an
@@ -200,15 +225,14 @@ public enum EngineCatalogue {
             let assets = release["assets"] as? [[String: Any]] ?? []
             let signature = ReleaseSigning.assets(in: assets)
             for asset in assets {
-                guard let name = asset["name"] as? String, name.hasPrefix(assetPrefix), name.hasSuffix(".zip"),
+                guard let name = asset["name"] as? String, let version = EngineCatalogue.release(fromAsset: name),
                       let download = (asset["browser_download_url"] as? String).flatMap(URL.init(string:)) else { continue }
-                let version = String(name.dropFirst(assetPrefix.count).dropLast(4))
-                guard ToolkitStore.isSafeName(version), !entries.contains(where: { $0.release == version }) else { continue }
+                guard !entries.contains(where: { $0.release == version }) else { continue }
                 let digest = (asset["digest"] as? String).flatMap { $0.hasPrefix("sha256:") ? String($0.dropFirst(7)).lowercased() : nil }
                 entries.append(Entry(release: version, tag: tag, title: release["name"] as? String ?? tag, summary: summary(of: release["body"] as? String ?? ""),
                                      date: (release["published_at"] as? String).flatMap(dates.date(from:)), page: page, download: download,
                                      size: asset["size"] as? Int, digest: digest, prerelease: release["prerelease"] as? Bool == true,
-                                     signature: signature))
+                                     signature: signature, asset: name))
             }
         }
         return entries
@@ -405,7 +429,9 @@ public struct ToolkitStore: Sendable {
             guard let signature = entry.signature else { throw InstallError("engine \(entry.release) is not signed") }
             do {
                 let sums = try await ReleaseSigning.fetch(signature, keys: keys, session: session)
-                guard let digest = sums.digest(for: entry.assetName) else { throw ReleaseSigning.Failure("the signed release does not list \(entry.assetName)") }
+                guard let digest = entry.assetNames.compactMap({ sums.digest(for: $0) }).first else {
+                    throw ReleaseSigning.Failure("the signed release does not list \(entry.assetName)")
+                }
                 return digest
             } catch let failure as ReleaseSigning.Failure {
                 throw InstallError("engine \(entry.release) was refused: \(failure.description)")

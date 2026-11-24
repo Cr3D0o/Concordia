@@ -273,8 +273,7 @@ extension AppModel {
 
     var nowPlayingCardOn: Bool { preferences.nowPlayingCard ?? true }
 
-    /// Whether the user may show friends what they listen to: signed in to Concordia and not
-    /// under family limits (a child's profile).
+    /// Whether the user may show friends what they listen to: signed in to Concordia.
     var nowPlayingMayShare: Bool { togetherUser != nil && familyRules == nil }
     var nowPlayingSharing: Bool { nowPlayingMayShare && preferences.nowPlayingShare == true }
 
@@ -370,8 +369,7 @@ extension AppModel {
     }
 
     /// Settings › Behaviour, after Discord's rows: the card's switch (on unless turned off) and,
-    /// for someone signed in to Concordia and not under family limits, the friends' switch (off
-    /// unless turned on).
+    /// for someone signed in to Concordia, the friends' switch (off unless turned on).
     func nowPlayingSettingsRows() -> [PanelRow] {
         var rows = [
             PanelRow(id: "nowPlayingCard", title: TH.text(.nowPlayingCard), detail: TH.text(nowPlaying.denied.isEmpty ? .nowPlayingCardDetail : .nowPlayingDenied), symbol: "music.note",
