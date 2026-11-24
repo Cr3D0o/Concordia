@@ -1,0 +1,91 @@
+{
+  "title": "Ghost of Yotei (experiment, incomplete)",
+  "patches": [
+    {
+      "name": "move-heap-base-to-0x70_0000_0000",
+      "description": "Moves the game's heap base 0x10_0000_0000 (inside macOS's blocked 0x10..0x70 hole) to the engine arena start 0x70_0000_0000. Gets past the fixed-mapping crash; the game then dies with SIGBUS at eboot+0x9564ee reading a free-list table in the second heap region.",
+      "edits": [
+        {
+          "address": "0x1411104f3",
+          "original": "48b90000000010000000",
+          "replacement": "48b90000000070000000"
+        },
+        {
+          "address": "0x1411105ec",
+          "original": "49bf0000000010000000",
+          "replacement": "49bf0000000070000000"
+        },
+        {
+          "address": "0x140952dec",
+          "original": "49bd0000000010000000",
+          "replacement": "49bd0000000070000000"
+        },
+        {
+          "address": "0x1408d77d1",
+          "original": "49b90000000010000000",
+          "replacement": "49b90000000070000000"
+        },
+        {
+          "address": "0x1408d78e5",
+          "original": "49b90000000010000000",
+          "replacement": "49b90000000070000000"
+        },
+        {
+          "address": "0x1408d7978",
+          "original": "49bc0000000010000000",
+          "replacement": "49bc0000000070000000"
+        },
+        {
+          "address": "0x140b8fad7",
+          "original": "49bc0000000010000000",
+          "replacement": "49bc0000000070000000"
+        },
+        {
+          "address": "0x140f4d56d",
+          "original": "49bf0000000010000000",
+          "replacement": "49bf0000000070000000"
+        },
+        {
+          "address": "0x140951510",
+          "original": "48b900000000f0ffffff",
+          "replacement": "48b90000000090ffffff"
+        },
+        {
+          "address": "0x140952947",
+          "original": "49bc00000000f0ffffff",
+          "replacement": "49bc0000000090ffffff"
+        },
+        {
+          "address": "0x140b8facd",
+          "original": "49bf00000000f0ffffff",
+          "replacement": "49bf0000000090ffffff"
+        },
+        {
+          "address": "0x140fd0975",
+          "original": "48b800000000f0ffffff",
+          "replacement": "48b80000000090ffffff"
+        },
+        {
+          "address": "0x141110510",
+          "original": "48b900000000f0ffffff",
+          "replacement": "48b90000000090ffffff"
+        },
+        {
+          "address": "0x1412699b1",
+          "original": "48b800000000f0ffffff",
+          "replacement": "48b80000000090ffffff"
+        },
+        {
+          "address": "0x141275636",
+          "original": "48b800000000f0ffffff",
+          "replacement": "48b80000000090ffffff"
+        },
+        {
+          "address": "0x1413ed1da",
+          "original": "48b800000000f0ffffff",
+          "replacement": "48b80000000090ffffff"
+        }
+      ]
+    }
+  ]
+}

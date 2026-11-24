@@ -1,0 +1,12 @@
+{
+    "title": "Grand Theft Auto V",
+    "patches": [
+        {
+            "name": "move-gpu-page-pool",
+            "description": "The 01.011.001 build places its 64 KiB page pool (3.25 GiB of direct memory, mapped page by page through sceKernelBatchMap2) at the fixed virtual base 0x10_0000_0000, which macOS keeps unmappable up to 0x70_0000_0000. The pool initializer loads the base with one movabs and stores it in the pool object, and every user reads it from there. The edit loads 0x90_0000_0000 instead: the same 64 GiB alignment and bit 36, in the free part of the guest arena.",
+            "edits": [
+                {"address": "0x1404c6beb", "original": "48b80000000010000000", "replacement": "48b80000000090000000"}
+            ]
+        }
+    ]
+}
