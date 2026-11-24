@@ -11,7 +11,11 @@ cd "$root"
 configuration="${CONFIGURATION:-release}"
 app="${1:-$root/dist/AnyPS5.app}"
 version="${ANYPS5_VERSION:-$(git describe --tags --always 2>/dev/null | sed 's/^v//')}"
-[ -n "$version" ] || version="0.1.0"
+# A commit hash is not a bundle version; use a numeric fallback until a tag exists.
+case "$version" in
+    [0-9]*.[0-9]*) ;;
+    *) version="0.1.0" ;;
+esac
 
 "$root/scripts/build-rust.sh" >/dev/null
 swift build -c "$configuration" --product AnyPS5
