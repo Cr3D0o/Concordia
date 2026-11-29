@@ -204,7 +204,12 @@ struct HomeView: View {
                         .transition(.opacity.combined(with: .offset(y: -10 * scale)))
                 }
                 Spacer(minLength: 0)
-                if let game = model.homePreviewGame {
+                if model.welcomeShowing {
+                    WelcomeHero()
+                        .introReveal(intro, span: StartupIntro.hero, slide: 0.06)
+                        .transition(.opacity)
+                        .padding(.horizontal, 72 * scale)
+                } else if let game = model.homePreviewGame {
                     HeroInfo(game: game)
                         .introReveal(intro, span: StartupIntro.hero, slide: 0.06)
                         .id(game.id)
@@ -214,7 +219,7 @@ struct HomeView: View {
                 HStack {
                     Spacer()
                     // A folder has no settings of its own: no △ for them on it.
-                    HintBar(options: model.selectedHomeFolder == nil)
+                    HintBar(options: !model.welcomeShowing && model.selectedHomeFolder == nil)
                         .introReveal(intro, span: StartupIntro.hints)
                 }
                 .padding(.horizontal, 64 * scale)
@@ -222,6 +227,7 @@ struct HomeView: View {
             }
         }
         .animation(Motion.layout, value: model.homePreviewGame?.id)
+        .animation(Motion.layout, value: model.welcomeShowing)
         .animation(Motion.layout, value: model.homeFolderPlatform)
         // The start animation's curtain, over the whole home screen.
         .overlay { if intro < 1 { IntroCurtain(progress: intro, deep: Color(rgb: (model.activeDesign?.palette ?? model.lookStyle.palette).0)) } }
@@ -425,17 +431,38 @@ struct TileRow: View {
         let label = 300 * scale
         let leading = 64 * scale
         let tiles = folderContents ? model.homeFolderTiles : model.homeTiles
-        let at = preview ? 0 : model.homeTileIndex(tiles, folderContents: folderContents)
+        // Home's row starts with the Welcome tile; a folder's row does not.
+        let welcome = !folderContents && model.hasWelcomeTile
+        let shift = welcome ? 1 : 0
+        let showing = welcome && model.welcomeShowing
+        let at = preview ? 0 : showing ? 0 : model.homeTileIndex(tiles, folderContents: folderContents) + shift
         // From the second game on the row moves right, so the previous tile (a little dimmer, at
         // TilePeek.opacity) stays in view.
         let peek = !preview && at > 0 ? TilePeek.shift * scale : 0
         GeometryReader { _ in
             ZStack(alignment: .topLeading) {
+                if welcome {
+                    WelcomeTile(size: showing ? large : small, focused: showing && model.focus == .tiles && model.overlay == nil)
+                        .onTapGesture { model.selectWelcomeTile() }
+                        .introReveal(intro, span: StartupIntro.tile(0), slide: 0.12, scaleFrom: 0.82)
+                        .offset(x: TileRow.x(index: 0, offset: -at, preview: false, leading: leading + peek, small: small, large: large, gap: gap), y: 0)
+                        .opacity(TileRow.opacity(offset: -at))
+                    if showing {
+                        Text("Home")
+                            .font(.display(18 * scale, .medium))
+                            .foregroundStyle(.white)
+                            .legible(12)
+                            .frame(width: label, height: large, alignment: .bottomLeading)
+                            .offset(x: TileRow.labelStart(leading: leading + peek, large: large, gap: gap), y: 0)
+                            .transition(.opacity)
+                    }
+                }
                 ForEach(Array(tiles.enumerated()), id: \.element.id) { index, tile in
                     let game = model.games[tile.gameIndex]
-                    let selected = index == at
-                    let offset = index - at
-                    let x = TileRow.x(index: index, offset: offset, preview: preview, leading: leading + peek, small: small, large: large, gap: gap)
+                    let position = index + shift
+                    let selected = position == at
+                    let offset = position - at
+                    let x = TileRow.x(index: position, offset: offset, preview: preview, leading: leading + peek, small: small, large: large, gap: gap)
                     let size = selected && !preview ? large : small
                     let focused = selected && rowFocused && model.focus == .tiles && model.overlay == nil
                     Group {
@@ -484,6 +511,7 @@ struct TileRow: View {
             }
             .animation(Motion.layout, value: model.selected)
             .animation(Motion.layout, value: model.homeRetroFolder)
+            .animation(Motion.layout, value: model.welcomeShowing)
         }
         .frame(height: large + 10 * scale)
     }
@@ -1009,6 +1037,7 @@ extension AppModel {
     func pickFromLibrary() {
         guard games.indices.contains(libraryIndex) else { return }
         selected = libraryIndex
+        welcomeSelected = false
         focus = .tiles
         measureSelected()
         closeOverlay()
@@ -1031,7 +1060,6 @@ extension AppModel {
         }
         if let watching = watchCommand(command) { return watching }
         guard preferences.onboarded else { return onboardingCommand(command) }
-        if showWelcome { return welcomeCommand(command) }
         if starting != nil {
             if command == .back { cancelStart() }
             return true
@@ -1231,6 +1259,21 @@ extension AppModel {
         // The notice went (Later, or the update went in): its focus goes to the top bar.
         if case .notice = focus, !showsUpdateNotice { focus = .top(0) }
         if case .notice(1) = focus, restartAfterGame { focus = .notice(0) }
+        // The Welcome tile: Right or Select goes to the first game, Up to the top bar; it has no
+        // buttons or settings of its own.
+        if welcomeShowing {
+            switch (focus, command) {
+            case (.tiles, .right), (.tiles, .select):
+                leaveWelcomeTile()
+                return true
+            case (.tiles, .up):
+                moveFocus(.top(1))
+                return true
+            case (.tiles, _), (.actions, _), (_, .options):
+                return true
+            default: break
+            }
+        }
         switch (focus, command) {
         // With console folders: through the row that has the selection, Down or Select into a
         // folder's games, Up or Back out of them (RetroHomeFolders.swift).
@@ -1314,6 +1357,11 @@ extension AppModel {
         switch overlay {
         case nil, .gameSettings, .controls, .advanced, .trophies, .gallery: break
         default: return
+        }
+        // L1 and R1 on the Welcome tile: R1 goes on to the first game.
+        if overlay == nil, welcomeShowing {
+            if delta > 0 { leaveWelcomeTile() }
+            return
         }
         let before = selected
         moveSelection(delta)

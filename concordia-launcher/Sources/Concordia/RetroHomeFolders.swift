@@ -38,7 +38,27 @@ extension AppModel {
     }
 
     /// The game Home shows the name, art and song of: none while a folder is selected.
-    var homePreviewGame: Game? { selectedHomeFolder == nil ? selectedGame : nil }
+    var homePreviewGame: Game? { welcomeShowing || selectedHomeFolder != nil ? nil : selectedGame }
+
+    /// The Welcome tile is the one selected on Home (never over an empty library).
+    var welcomeShowing: Bool { hasWelcomeTile && welcomeSelected && !games.isEmpty }
+
+    /// A click on the Welcome tile, or Left from the first tile.
+    func selectWelcomeTile() {
+        guard hasWelcomeTile, !welcomeShowing else { return }
+        homeRetroFolder = nil
+        welcomeSelected = true
+        focus = .tiles
+        Sounds.shared.play(.move)
+    }
+
+    /// From the Welcome tile to the first tile of the row.
+    func leaveWelcomeTile() {
+        guard let first = homeTiles.first else { return }
+        welcomeSelected = false
+        Sounds.shared.play(.move)
+        setHomeAnchor(first, folderContents: false, keepFocus: false)
+    }
 
     /// The folder whose games show in the row under the games', open or not.
     var homeFolderPlatform: RetroPlatform? { activeHomeRetroFolder ?? selectedHomeFolder }
@@ -85,6 +105,7 @@ extension AppModel {
     func selectHomeTile(_ index: Int, folderContents: Bool = false) {
         let tiles = folderContents ? homeFolderTiles : homeTiles
         guard tiles.indices.contains(index) else { return }
+        welcomeSelected = false
         if homeTileIndex(tiles, folderContents: folderContents) != index { Sounds.shared.play(.move) }
         setHomeAnchor(tiles[index], folderContents: folderContents, keepFocus: false)
     }
@@ -92,6 +113,11 @@ extension AppModel {
     /// Left and right on Home: through the row that has the selection (`folderContents` names
     /// one, for a scroll over it).
     func moveHomeSelection(_ delta: Int, folderContents: Bool? = nil) {
+        if welcomeShowing {
+            if delta > 0 { leaveWelcomeTile() }
+            return
+        }
+        if delta < 0, folderContents != true, activeHomeRetroFolder == nil, homeTileIndex(homeTiles) == 0 { return selectWelcomeTile() }
         guard showsRetroFolders else { return moveSelection(delta) }
         let contents = folderContents ?? (activeHomeRetroFolder != nil)
         let tiles = contents ? homeFolderTiles : homeTiles

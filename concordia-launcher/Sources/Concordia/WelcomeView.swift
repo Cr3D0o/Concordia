@@ -1,32 +1,44 @@
 import ConcordiaCore
 import SwiftUI
 
-/// The screen a normal launch opens on: the library waits behind Continue, and a Mac without an
+/// The first tile of the games row: Welcome, selected when the launcher opens.
+struct WelcomeTile: View {
+    let size: CGFloat
+    let focused: Bool
+    @Environment(\.scale) private var scale
+
+    var body: some View {
+        let radius = size * 0.12
+        ZStack {
+            RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Color.white.opacity(0.16))
+            Image(systemName: "house.fill").font(.system(size: size * 0.36)).foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
+        .shadow(color: .black.opacity(0.45), radius: focused ? 22 * scale : 10 * scale, y: 8 * scale)
+        .focusRing(focused, radius: radius)
+        .animation(Motion.focus, value: focused)
+        .animation(Motion.layout, value: size)
+        .accessibilityLabel(T.text(.welcome))
+    }
+}
+
+/// What shows where a game's details do while the Welcome tile is selected. A Mac without an
 /// engine is pointed at the engine picker before it tries to unlock anything.
-struct WelcomeView: View {
+struct WelcomeHero: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Spacer(minLength: 0)
-            Text(T.text(.welcome))
+            Text("Welcome back, \(model.togetherUser?.displayName ?? model.preferences.profileName)")
                 .font(.display(64 * scale, .light))
                 .foregroundStyle(.white)
-            Text(T.text(.welcomeSubtitle))
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+            Text("Pick a game to play \u{2192}")
                 .font(.display(21 * scale))
                 .foregroundStyle(.white.opacity(0.7))
-                .frame(maxWidth: 760 * scale, alignment: .leading)
-                .padding(.top, 18 * scale)
-            HStack(spacing: 16 * scale) {
-                ConsoleButton(title: TPro.text(.continueStep), symbol: "arrow.right", focused: true, prominent: true, minWidth: 220) {
-                    model.continueFromWelcome()
-                }
-                ConsoleButton(title: T.text(.settings), symbol: "gearshape", focused: false, minWidth: 180) {
-                    model.open(.settings)
-                }
-            }
-            .padding(.top, 36 * scale)
+                .padding(.top, 14 * scale)
             if model.needsEngine {
                 VStack(alignment: .leading, spacing: 12 * scale) {
                     Label(T.text(.noToolkit), systemImage: "exclamationmark.triangle")
@@ -37,30 +49,10 @@ struct WelcomeView: View {
                         model.refreshEngines(told: true)
                     }
                 }
-                .padding(.top, 28 * scale)
+                .padding(.top, 24 * scale)
             }
-            Spacer(minLength: 0)
-            HintBar(options: false)
         }
-        .padding(.horizontal, 110 * scale)
-        .padding(.vertical, 80 * scale)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(LinearGradient(colors: [.black.opacity(0.62), .black.opacity(0.08)], startPoint: .leading, endPoint: .trailing))
-    }
-}
-
-extension AppModel {
-    func continueFromWelcome() {
-        Sounds.shared.play(.select)
-        withAnimation(Motion.fade) { showWelcome = false }
-    }
-
-    /// Welcome takes the pad's Select and Back; everything else waits for Home.
-    func welcomeCommand(_ command: Command) -> Bool {
-        switch command {
-        case .select, .back: continueFromWelcome()
-        default: break
-        }
-        return true
+        .legible(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

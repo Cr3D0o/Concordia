@@ -732,8 +732,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var rosettaMissing = false
     @Published private(set) var logText = ""
     @Published var translocated = AppLocation.isTranslocated
-    /// The welcome screen before Home on a normal launch; a game shortcut skips it.
-    @Published var showWelcome = false
+    /// The Welcome tile at the start of the games row is the one selected: a normal launch opens
+    /// on it, a game shortcut does not.
+    @Published var welcomeSelected = false
+    /// The games row starts with the Welcome tile (not in the tests' and previews' launchers).
+    var hasWelcomeTile = false
 
     /// The toolkit inside the app (or CONCORDIA_TOOLKIT); the default engine.
     let builtInToolkit = Toolkit.locate()
@@ -875,7 +878,8 @@ final class AppModel: ObservableObject {
         self.settlesSelection = preferences == nil
         let loaded = preferences ?? Preferences.load()
         self.preferences = loaded
-        showWelcome = persists && loaded.onboarded && AppModel.pending.isEmpty
+        hasWelcomeTile = persists
+        welcomeSelected = persists && loaded.onboarded && AppModel.pending.isEmpty
         // Profiles: a launcher set up before them becomes its first profile at once, its session
         // moving from the old file into that profile's item in the vault.
         let vault: SecretVault = vault ?? (preferences == nil ? FileVault() : MemoryVault())
@@ -2590,6 +2594,7 @@ final class AppModel: ObservableObject {
     // MARK: Playing
 
     func primaryAction(_ game: Game) {
+        welcomeSelected = false
         if familyPrimaryAction(game) { return }
         switch state(of: game) {
         case .needsEmulator:
@@ -2742,8 +2747,8 @@ final class AppModel: ObservableObject {
     }
 
     private func open(_ urls: [URL]) {
-        // A link or a folder opened with the launcher goes where it says, not through Welcome.
-        showWelcome = false
+        // A link or a folder opened with the launcher goes where it says, not to Welcome.
+        welcomeSelected = false
         guard preferences.onboarded else { return }
         for url in urls {
             if url.isFileURL && url.pathExtension.lowercased() == ThemeDesign.fileExtension {
@@ -2767,6 +2772,7 @@ final class AppModel: ObservableObject {
                 return show(T.format(.linkNoGame, id), symbol: "questionmark.folder")
             }
             if overlay != nil { closeOverlay() }
+            welcomeSelected = false
             withAnimation(Motion.focus) { selected = index }
             if case .play = link {
                 // A game's Steam shortcut: the launcher goes with the game.
@@ -3632,6 +3638,7 @@ final class AppModel: ObservableObject {
                 endEmulatorNow()
                 return
             }
+            welcomeSelected = false
             withAnimation(Motion.overlay) { selected = index }
             if running != nil || emulator != nil {
                 giveGameFront()

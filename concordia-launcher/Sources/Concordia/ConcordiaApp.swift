@@ -140,13 +140,8 @@ struct RootView: View {
                 Group {
                     Backdrop()
                     if model.preferences.onboarded {
-                        if model.showWelcome {
-                            WelcomeView()
-                                .transition(.opacity)
-                        } else {
-                            HomeView()
-                                .transition(.opacity)
-                        }
+                        HomeView()
+                            .transition(.opacity)
                     } else {
                         OnboardingView()
                             .transition(.opacity)
