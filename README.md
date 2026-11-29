@@ -6,6 +6,7 @@ Work on running PS5 and Xbox titles on macOS.
 - `concordia-launcher/rust/unlocker/`: the Rust relink supervisor the launcher's unlock pipeline uses (`scripts/build-rust.sh`). It owns the relinker run, progress, failed-module retry, option fallback, pause/resume/cancel and background priority; Swift keeps the UI and bundle assembly.
 - `docs/launcher-fixes.md`: three fixes for the launcher, with tests.
 - `docs/findings-macos-address-space.md`: why Ghost of Yotei cannot map its heaps on macOS, with the experiments run.
+- `xbox-reader/`: read-only identification of Xbox files on macOS (Rust, early stage). See its `README.md`.
 - `patches/`: game patch descriptors (data only; no game files or executables are stored here).
 
 The launcher boots to its own home screen. Unlocking games needs the Concordia engine toolkit (relinker, libraries, Vulkan/MoltenVK), which is not built or bundled here; choose one with Settings → Engine.

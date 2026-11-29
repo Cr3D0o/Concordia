@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/binary-reader", "crates/xbox-detect"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+rust-version = "1.75"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,13 @@
+[package]
+name = "xbox-detect"
+description = "Read-only identification of Xbox file formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+binary-reader = { path = "../binary-reader" }
+
+[lints]
+workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "binary-reader"
+description = "Bounded, read-only access to untrusted files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
