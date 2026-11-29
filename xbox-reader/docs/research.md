@@ -48,6 +48,61 @@ Measured here: every one of the 22 headers passes all eight structural checks; a
 `data.rpf` finds 28,358 zlib streams (1.3 GiB inflated) and 41 nested headers, and `common.rpf`
 accounts for all 6.3 MiB of payload.
 
+## GTA VI payload streams
+
+Measured on `data.rpf` (481,544,304 bytes, 28,358 carved zlib streams):
+
+| Kind | Streams | Inflated |
+|---|---|---|
+| page directory (`0DRP` at +0x10) | 15,767 | 383.6 MiB |
+| mesh blob (`0x4042` at +0x00) | 3,131 | 379.3 MiB |
+| PSIN | 2,241 | 35.1 MiB |
+| RBF0 | 1,262 | 8.6 MiB |
+| other | 5,957 | 524.1 MiB |
+
+Published counts for the same file are a little higher (15,768 page directories, 2,281 PSIN, 1,263
+RBF0). The shortfall is consistent with streams stored as raw deflate without a zlib header and
+streams inside nested RPF9 archives; this carver claims neither. `common.rpf` (954 streams) and
+`script.rpf` (1,057, of which 1,012 PSIN) match an independent Python zlib walk exactly.
+
+Decoded samples (real data):
+
+- mesh blob at `0x9CCAB0`: 5.8 KiB stored, 22.0 KiB inflated, 178 vertices, slot 0 format 0x42 at
+  0x80, axis 0, base (-0.072, -0.032, -0.032), bounds (-0.032, -0.032, -0.048)..(0.032, 0.032, 0.042).
+- RBF0 at `0x9E98000`: 782 B stored, 3.7 KiB inflated, wide layout, 91 elements, 43 attributes,
+  106 values, 23 texts, 13 descriptors, root `CMovieSubtitleContainer` (a subtitle event list).
+
+Graphics pages carry their topology after the vertex blobs: one 16-byte-aligned meshlet buffer per
+blob, starting `u16 meshlets, u16 0x8000, u32 triangles, u32 remap`, then 16-byte meshlet records
+(`u32 ?, u16 remap start, u16 triangle start, u32 ?, 2 x f16`), one u32 per triangle (three 7-bit
+corners, meshlet index from bit 21) and the u16 remap table. Measured on `data.rpf`: 3,366 page blobs
+with topology (3,131 mesh streams), 34 in resources spanning 2 zero-gap chunks, every index in range
+on all five buffers of the first page. Rendering the largest page (13,764 vertices, 17,168 triangles)
+and the largest two-chunk page (3,401 vertices, 4,458 triangles) gives a suppressor-like part and a
+complete gun stock. Sources:
+- https://github.com/luizwidmer/palmetto/blob/main/docs/rbf0.md (RBF0 grammar)
+- https://github.com/TrinitronClient/GTA6-Asset-Info/blob/main/formats/07-models.md (mesh blob
+  `0x4042`, slot table, position decode, and section 7.3 meshlet index buffer)
+- https://github.com/nineforge0/forge9/blob/main/docs/drawable_format.md (graphics page overview and
+  clustered index layout)
+The 16-zero-byte stored-resource form and the page-directory offsets come from the same pages.
+
+## PortWatch toolkit (https://portwatch-vi.xyz/)
+
+A GTA VI reverse-engineering index. Repositories worth reading, with licence and what was taken here:
+
+| Repository | Language | Licence | Use here |
+|---|---|---|---|
+| https://github.com/4lwayz/portwatch-vi | TypeScript | not stated on the page | The index itself; facts only. |
+| https://github.com/luizwidmer/palmetto | C++/docs | not stated on the page | `docs/rbf0.md`: RBF0 grammar (descriptors, types, wide prologue). Facts only. |
+| https://github.com/TrinitronClient/GTA6-Asset-Info | docs | GPL-3.0 | `formats/07-models.md`: mesh-blob layout. Facts only, no code. |
+| https://github.com/nineforge0/forge9 | Rust | MIT | RPF9 and `0x4042` notes. Facts only; its code was not copied. |
+| https://github.com/SixNG/SixNG | C++ | GPL-3.0 | RBF0→XML and model notes. Facts only, no code (licence incompatible with reuse here). |
+| https://github.com/SentinelInteractive/0x52504639 | Rust/docs | MIT | RPF9 container notes (already used above). |
+
+No repository code was cloned, compiled or copied; these pages supplied layouts and constants that
+were then measured against the package.
+
 ## Not yet verified
 
 XPR, XACT wave banks, XEX1, XVD/XVC type values.

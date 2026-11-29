@@ -6,6 +6,7 @@
 //! A new format is one function of type [`Detector`] added to [`formats::DETECTORS`].
 
 pub mod carve;
+pub mod decode;
 pub mod formats;
 pub mod pe;
 pub mod rpf;

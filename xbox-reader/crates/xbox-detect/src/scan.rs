@@ -4,7 +4,7 @@
 //! sidecars (`._name`, written by macOS on exFAT) are counted and skipped: they are metadata, not
 //! game files. Symlinks and other non-regular entries are counted and skipped too.
 
-use crate::inspect;
+use crate::{inspect, Format};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 pub struct Entry {
     pub path: PathBuf,
     pub size: u64,
-    pub format: Option<&'static str>,
+    /// The most confident detection, if any.
+    pub format: Option<Format>,
     pub error: Option<String>,
 }
 
@@ -24,7 +25,7 @@ pub struct Report {
     pub directories: usize,
     pub sidecars: usize,
     pub other_skipped: usize,
-    /// Most confident format name -> (files, bytes).
+    /// Format name -> (files, bytes).
     pub totals: BTreeMap<&'static str, (usize, u64)>,
     pub unknown: usize,
     pub unknown_bytes: u64,
@@ -37,23 +38,16 @@ impl Report {
         self.entries.iter().map(|entry| entry.size).sum()
     }
 
-    pub fn errors(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|entry| entry.error.is_some())
-            .count()
-    }
-
     pub fn rpf9(&self) -> impl Iterator<Item = &Entry> {
         self.entries
             .iter()
-            .filter(|entry| entry.format == Some(crate::Format::Rpf9.name()))
+            .filter(|entry| entry.format == Some(Format::Rpf9))
     }
 
     fn add(&mut self, entry: Entry) {
         match entry.format {
             Some(format) => {
-                let slot = self.totals.entry(format).or_default();
+                let slot = self.totals.entry(format.name()).or_default();
                 slot.0 += 1;
                 slot.1 += entry.size;
             }
@@ -71,10 +65,7 @@ fn describe(path: &Path) -> Entry {
         Ok(report) => Entry {
             path: report.path.clone(),
             size: report.size,
-            format: report
-                .detections
-                .first()
-                .map(|detection| detection.format.name()),
+            format: report.detections.first().map(|detection| detection.format),
             error: report.errors.first().cloned(),
         },
         Err(error) => Entry {
@@ -217,9 +208,6 @@ mod tests {
         let report = scan(&scratch.0.join("pool.ttpf")).unwrap();
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.directories, 0);
-        assert_eq!(
-            report.entries[0].format,
-            Some("Rockstar texture dictionary pool (TTDB)")
-        );
+        assert_eq!(report.entries[0].format, Some(Format::Ttdb));
     }
 }

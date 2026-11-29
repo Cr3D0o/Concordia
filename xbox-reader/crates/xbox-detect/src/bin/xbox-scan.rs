@@ -4,13 +4,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use xbox_detect::carve::{self, Carve};
 use xbox_detect::rpf;
-use xbox_detect::scan::{self, Report};
+use xbox_detect::scan::{self, Entry, Report};
 
-const USAGE: &str = "usage: xbox-scan [--files] [--archives] [--carve BYTES] <path>...
-  --files      list every file with its size and format
-  --archives   print each RPF9 header, its table lengths and its payload span
-  --carve N    read each RPF9 payload and count its zlib streams, up to N compressed
-               bytes per archive (0 reads the whole payload)";
+const USAGE: &str =
+    "usage: xbox-scan [--files] [--archives] [--carve BYTES] [--index PATH] <path>...
+  --files       list every file with its size and format
+  --archives    print each RPF9 header, its table lengths and its payload span
+  --carve N     read each RPF9 payload and count its zlib streams, up to N
+                compressed bytes per archive (0 reads the whole payload)
+  --index PATH  write each archive's stream index (offset, stored, inflated, kind)
+                to PATH: a file for one archive, a directory tree otherwise";
 
 fn size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -43,7 +46,7 @@ fn print_carve(carved: &Carve, budget: u64) {
         "    carved {} of {} payload: {} zlib streams, {} stored, {} inflated",
         size(carved.scanned),
         size(carved.payload()),
-        carved.streams,
+        carved.stream_count(),
         size(carved.stored),
         size(carved.inflated)
     );
@@ -58,7 +61,7 @@ fn print_carve(carved: &Carve, budget: u64) {
     if budget != 0 && carved.limit_reached {
         println!("      (budget reached; the rest of the payload was not read)");
     }
-    for (kind, (streams, inflated)) in &carved.kinds {
+    for (kind, (streams, inflated)) in &carved.kinds() {
         println!(
             "      {:<16} {:>7} streams  {:>10}",
             kind,
@@ -68,7 +71,45 @@ fn print_carve(carved: &Carve, budget: u64) {
     }
 }
 
-fn print_report(report: &Report, show_files: bool, show_archives: bool, budget: Option<u64>) {
+/// Writes one archive's index; a single-file scan treats `target` as the file, a directory scan
+/// mirrors the archive's relative path under `target`.
+fn write_index(report: &Report, entry: &Entry, carved: &Carve, target: &Path) {
+    let mut text = format!(
+        "# archive {}\n# payload 0x{:X}..0x{:X}\n# carved {} of {} bytes\n",
+        entry.path.display(),
+        carved.start,
+        carved.end,
+        carved.scanned,
+        carved.payload()
+    );
+    text.push_str(&carved.index_tsv());
+    let result = if report.directories == 0 {
+        std::fs::write(target, text)
+    } else {
+        let relative = relative(report, &entry.path);
+        let directory = match relative.parent() {
+            Some(parent) => target.join(parent),
+            None => target.to_path_buf(),
+        };
+        let name = relative
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        std::fs::create_dir_all(&directory)
+            .and_then(|_| std::fs::write(directory.join(format!("{name}.streams.tsv")), text))
+    };
+    if let Err(error) = result {
+        println!("    index error: {error}");
+    }
+}
+
+fn print_report(
+    report: &Report,
+    show_files: bool,
+    show_archives: bool,
+    budget: Option<u64>,
+    index: Option<&Path>,
+) {
     println!("{}", report.root.display());
     println!(
         "  {} files in {} directories, {}",
@@ -88,7 +129,10 @@ fn print_report(report: &Report, show_files: bool, show_archives: bool, budget: 
                 "  {:>10}  {:<58} {}",
                 size(entry.size),
                 relative(report, &entry.path).display(),
-                entry.format.unwrap_or("unidentified")
+                entry
+                    .format
+                    .map(|format| format.name())
+                    .unwrap_or("unidentified")
             );
         }
     }
@@ -175,7 +219,12 @@ fn print_report(report: &Report, show_files: bool, show_archives: bool, budget: 
         }
         if let Some(limit) = budget {
             match carve::carve_path(&entry.path, limit) {
-                Ok(Some(carved)) => print_carve(&carved, limit),
+                Ok(Some(carved)) => {
+                    print_carve(&carved, limit);
+                    if let Some(target) = index {
+                        write_index(report, entry, &carved, target);
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => println!("    carve error: {error}"),
             }
@@ -187,6 +236,7 @@ fn main() -> ExitCode {
     let mut show_files = false;
     let mut show_archives = false;
     let mut budget = None;
+    let mut index = None;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
@@ -205,6 +255,14 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+        } else if argument == "--index" {
+            match arguments.next() {
+                Some(path) => index = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("--index needs an output path");
+                    return ExitCode::from(2);
+                }
+            }
         } else if argument == "--help" || argument == "-h" {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -216,13 +274,18 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
+    if index.is_some() && budget.is_none() {
+        budget = Some(0);
+    }
     if budget.is_some() {
         show_archives = true;
     }
     let mut failed = false;
     for path in &paths {
         match scan::scan(path) {
-            Ok(report) => print_report(&report, show_files, show_archives, budget),
+            Ok(report) => {
+                print_report(&report, show_files, show_archives, budget, index.as_deref())
+            }
             Err(error) => {
                 eprintln!("{}: {error}", path.display());
                 failed = true;

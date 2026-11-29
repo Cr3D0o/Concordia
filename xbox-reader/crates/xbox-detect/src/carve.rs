@@ -5,10 +5,12 @@
 //! `78 9C`, `78 DA`) and are stored end to end, with Bink 2 video (`KB2`), texture pools (`RDS5`)
 //! and nested RPF9 archives (`9FPR`) among the other bytes. This walker inflates each stream to
 //! measure it, continues after the bytes the stream consumed, and records the gaps it cannot
-//! attribute as unread. It never writes and never decrypts.
+//! attribute as unread. It keeps a per-stream index so the streams can be read individually. It
+//! never writes to the archive and never decrypts.
 
 use crate::rpf::{self, Header};
 use binary_reader::{BinaryReader, ReadError};
+use flate2::read::ZlibDecoder;
 use flate2::{Decompress, FlushDecompress, Status};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
@@ -19,6 +21,31 @@ const CHUNK: usize = 1 << 20;
 const INFLATE_CHUNK: usize = 64 << 10;
 /// A single stream cannot claim more than this; past it the candidate is treated as unread bytes.
 const MAX_INFLATED: u64 = 32 << 30;
+/// A stream is not larger than a few pages; a bigger stored size is not read on demand.
+const MAX_STORED_STREAM: u64 = 64 << 20;
+
+/// One stored resource: consecutive streams with no gap between them. A resource whose bytes
+/// span several zlib chunks appears as one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resource {
+    /// Index of the first stream in `Carve::streams`.
+    pub first: usize,
+    /// Number of streams in the run.
+    pub streams: usize,
+}
+
+/// One zlib stream found in the payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stream {
+    /// Archive offset of the first compressed byte.
+    pub offset: u64,
+    /// Compressed bytes the stream consumed.
+    pub stored: u64,
+    /// Bytes the stream inflates to.
+    pub inflated: u64,
+    /// First bytes of the inflated data, classified.
+    pub kind: &'static str,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Carve {
@@ -30,7 +57,8 @@ pub struct Carve {
     pub scanned: u64,
     /// Set when a budget stopped the walk before `end`.
     pub limit_reached: bool,
-    pub streams: u64,
+    /// Every stream in archive order.
+    pub streams: Vec<Stream>,
     /// Compressed bytes the streams consumed.
     pub stored: u64,
     /// Bytes the streams inflate to.
@@ -42,8 +70,6 @@ pub struct Carve {
     pub bink2: u64,
     /// `9FPR` headers sitting on 4 KiB boundaries in unread bytes.
     pub nested_archives: Vec<u64>,
-    /// Inflated stream head -> (streams, inflated bytes).
-    pub kinds: BTreeMap<&'static str, (u64, u64)>,
 }
 
 impl Carve {
@@ -51,9 +77,63 @@ impl Carve {
         self.end.saturating_sub(self.start)
     }
 
+    pub fn stream_count(&self) -> usize {
+        self.streams.len()
+    }
+
     /// Whether every payload byte is either a stream, zero padding or counted as unread.
     pub fn accounted(&self) -> u64 {
         self.stored + self.zero_padding + self.unread
+    }
+
+    /// Streams and inflated bytes per kind, in kind order.
+    pub fn kinds(&self) -> BTreeMap<&'static str, (u64, u64)> {
+        let mut kinds: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+        for stream in &self.streams {
+            let entry = kinds.entry(stream.kind).or_default();
+            entry.0 += 1;
+            entry.1 += stream.inflated;
+        }
+        kinds
+    }
+
+    /// Splits the index into maximal zero-gap runs. Most runs are one stored resource, but two
+    /// resources can also be stored back to back without padding, so a decoder should stop as
+    /// soon as its own format parses and not assume the whole run belongs to it.
+    pub fn resources(&self) -> Vec<Resource> {
+        let mut resources = Vec::new();
+        let mut first = 0;
+        for index in 1..=self.streams.len() {
+            let joined = index < self.streams.len()
+                && self.streams[index].offset
+                    == self.streams[index - 1].offset + self.streams[index - 1].stored;
+            if !joined {
+                if index > first {
+                    resources.push(Resource {
+                        first,
+                        streams: index - first,
+                    });
+                }
+                first = index;
+            }
+        }
+        resources
+    }
+
+    pub fn run(&self, resource: Resource) -> &[Stream] {
+        &self.streams[resource.first..resource.first + resource.streams]
+    }
+
+    /// The index as tab-separated rows: offset, stored, inflated, kind.
+    pub fn index_tsv(&self) -> String {
+        let mut text = String::from("# offset\tstored\tinflated\tkind\n");
+        for stream in &self.streams {
+            text.push_str(&format!(
+                "0x{:X}\t{}\t{}\t{}\n",
+                stream.offset, stream.stored, stream.inflated, stream.kind
+            ));
+        }
+        text
     }
 }
 
@@ -137,7 +217,7 @@ impl<'a, S: Read + Seek> Scanner<'a, S> {
         let mut decompressor = Decompress::new(true);
         let mut input = vec![0u8; INFLATE_CHUNK];
         let mut output = vec![0u8; INFLATE_CHUNK];
-        let mut head = Vec::with_capacity(16);
+        let mut head = Vec::with_capacity(32);
         let mut from = at;
         loop {
             if from + 2 > limit {
@@ -154,8 +234,8 @@ impl<'a, S: Read + Seek> Scanner<'a, S> {
                     Err(_) => return Ok(None),
                 };
             let produced = (decompressor.total_out() - before_out) as usize;
-            if head.len() < 16 {
-                let take = produced.min(16 - head.len());
+            if head.len() < 32 {
+                let take = produced.min(32 - head.len());
                 head.extend_from_slice(&output[..take]);
             }
             let consumed = decompressor.total_in() - before_in;
@@ -210,11 +290,21 @@ impl<'a, S: Read + Seek> Scanner<'a, S> {
                     }
                 }
             }
+            let absolute_end = at + length as u64;
             let mut boundary = (at + 4095) & !4095;
-            while boundary + 4 <= at + length as u64 {
-                let index = (boundary - at) as usize;
-                if &bytes[index..index + 4] == b"9FPR" {
-                    gap.nested.push(boundary);
+            while boundary + 4 <= to {
+                if boundary + 4 <= absolute_end {
+                    let index = (boundary - at) as usize;
+                    if &bytes[index..index + 4] == b"9FPR" {
+                        gap.nested.push(boundary);
+                    }
+                } else {
+                    // The boundary straddles the end of this chunk; read its four bytes directly.
+                    let mut magic = [0u8; 4];
+                    self.reader.read_exact_at(boundary, &mut magic)?;
+                    if &magic == b"9FPR" {
+                        gap.nested.push(boundary);
+                    }
                 }
                 boundary += 4096;
             }
@@ -224,19 +314,22 @@ impl<'a, S: Read + Seek> Scanner<'a, S> {
     }
 }
 
+/// Classifies an inflated stream by its first bytes.
 fn kind_of(head: &[u8]) -> &'static str {
     if head.starts_with(b"KB2") {
         "Bink 2 video"
     } else if head.starts_with(&[0x42, 0x40, 0x00, 0x00]) {
-        "graphics page"
+        "mesh blob"
     } else if head.starts_with(b"RBF0") {
         "RBF0"
     } else if head.starts_with(b"RDS5") {
         "TTDB pool"
     } else if head.starts_with(b"PSIN") {
         "PSIN"
-    } else if head.starts_with(b"0DRP") {
+    } else if head.len() >= 0x14 && &head[0x10..0x14] == b"0DRP" {
         "page directory"
+    } else if head.len() >= 0x18 && head[0x14..0x18] == [0x15, 0x00, 0x01, 0x00] {
+        "data page"
     } else if head.starts_with(b"<?xml") || head.starts_with(&[0xEF, 0xBB, 0xBF]) {
         "XML"
     } else if head.starts_with(b"RSC") {
@@ -246,7 +339,7 @@ fn kind_of(head: &[u8]) -> &'static str {
     }
 }
 
-/// Walks the payload and counts what it holds. `max_bytes` 0 reads the whole payload.
+/// Walks the payload and records its streams. `max_bytes` 0 reads the whole payload.
 pub fn carve<S: Read + Seek>(
     reader: &mut BinaryReader<S>,
     header: &Header,
@@ -279,7 +372,7 @@ pub fn carve<S: Read + Seek>(
             at = candidate + 1;
             continue;
         }
-        let Some((stored, inflated, head)) = scanner.stream_at(candidate, end)? else {
+        let Some((stored, inflated, head)) = scanner.stream_at(candidate, scan_end)? else {
             at = candidate + 1;
             continue;
         };
@@ -287,12 +380,14 @@ pub fn carve<S: Read + Seek>(
             let gap = scanner.examine_gap(gap_start, candidate)?;
             result.record_gap(candidate - gap_start, &gap);
         }
-        result.streams += 1;
         result.stored += stored;
         result.inflated += inflated;
-        let entry = result.kinds.entry(kind_of(&head)).or_default();
-        entry.0 += 1;
-        entry.1 += inflated;
+        result.streams.push(Stream {
+            offset: candidate,
+            stored,
+            inflated,
+            kind: kind_of(&head),
+        });
         at = candidate + stored.max(2);
         gap_start = at;
     }
@@ -314,6 +409,51 @@ impl Carve {
             self.unread_ranges += 1;
         }
     }
+}
+
+/// Inflates one indexed stream again, without carrying it during the walk.
+pub fn inflate_stream<S: Read + Seek>(
+    reader: &mut BinaryReader<S>,
+    stream: &Stream,
+    max_inflated: u64,
+) -> Result<Option<Vec<u8>>, ReadError> {
+    if stream.stored == 0 || stream.stored > MAX_STORED_STREAM {
+        return Ok(None);
+    }
+    let mut stored = vec![0u8; stream.stored as usize];
+    reader.read_exact_at(stream.offset, &mut stored)?;
+    let mut decoder = ZlibDecoder::new(&stored[..]);
+    let mut output = Vec::new();
+    decoder
+        .by_ref()
+        .take(max_inflated + 1)
+        .read_to_end(&mut output)?;
+    if output.len() as u64 > max_inflated {
+        return Ok(None);
+    }
+    Ok(Some(output))
+}
+
+/// Inflates several consecutive streams and joins them in archive order, capped at
+/// `max_inflated` bytes; `None` when the cap or a stream's own limit is exceeded.
+pub fn inflate_run<S: Read + Seek>(
+    reader: &mut BinaryReader<S>,
+    streams: &[Stream],
+    max_inflated: u64,
+) -> Result<Option<Vec<u8>>, ReadError> {
+    let total: u64 = streams.iter().map(|stream| stream.inflated).sum();
+    if total > max_inflated {
+        return Ok(None);
+    }
+    let mut joined = Vec::with_capacity(total as usize);
+    for stream in streams {
+        let remaining = max_inflated - joined.len() as u64;
+        match inflate_stream(reader, stream, remaining)? {
+            Some(bytes) => joined.extend_from_slice(&bytes),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(joined))
 }
 
 /// Opens `path` read-only and carves its top-level RPF9 payload. `Ok(None)` when it is not RPF9.
@@ -381,14 +521,60 @@ mod tests {
         let carved = carve(&mut reader, &parsed, 0).unwrap();
         assert_eq!(carved.start, 0x80);
         assert_eq!(carved.end, length - 0x10);
-        assert_eq!(carved.streams, 2);
+        assert_eq!(carved.stream_count(), 2);
         assert_eq!(carved.stored, (first + second) as u64);
         assert_eq!(carved.inflated, 13);
         assert_eq!(carved.zero_padding, 4 + 8);
         assert_eq!((carved.unread, carved.unread_ranges), (3, 1));
-        assert_eq!(carved.kinds.get("other"), Some(&(2, 13)));
+        assert_eq!(carved.kinds().get("other"), Some(&(2, 13)));
+        assert_eq!(carved.streams[0].offset, 0x84);
+        assert_eq!(carved.streams[0].inflated, 5);
+        assert_eq!(carved.streams[1].inflated, 8);
         assert!(!carved.limit_reached);
         assert_eq!(carved.accounted(), carved.scanned);
+    }
+
+    #[test]
+    fn an_indexed_stream_can_be_inflated_again() {
+        let (bytes, _, _) = archive();
+        let length = bytes.len() as u64;
+        let parsed = header(length, 0x80, 0x10);
+        let mut reader = BinaryReader::new(Cursor::new(bytes)).unwrap();
+        let carved = carve(&mut reader, &parsed, 0).unwrap();
+        let first = inflate_stream(&mut reader, &carved.streams[0], 1 << 20)
+            .unwrap()
+            .expect("the first stream");
+        let second = inflate_stream(&mut reader, &carved.streams[1], 1 << 20)
+            .unwrap()
+            .expect("the second stream");
+        assert_eq!(first, b"hello");
+        assert_eq!(second, b"world!!!");
+        assert!(carved
+            .index_tsv()
+            .contains(&format!("0x{:X}\t", carved.streams[0].offset)));
+    }
+
+    #[test]
+    fn inflating_several_streams_joins_them_in_order() {
+        let (bytes, _, _) = archive();
+        let length = bytes.len() as u64;
+        let parsed = header(length, 0x80, 0x10);
+        let mut reader = BinaryReader::new(Cursor::new(bytes)).unwrap();
+        let carved = carve(&mut reader, &parsed, 0).unwrap();
+        let joined = inflate_run(&mut reader, &carved.streams, 1 << 20)
+            .unwrap()
+            .expect("both streams");
+        assert_eq!(joined, b"helloworld!!!");
+    }
+
+    #[test]
+    fn page_directories_are_recognised_at_their_offset() {
+        let mut directory = vec![0u8; 0x20];
+        directory[0x10..0x14].copy_from_slice(b"0DRP");
+        assert_eq!(kind_of(&directory), "page directory");
+        let mut data = vec![0u8; 0x20];
+        data[0x14..0x18].copy_from_slice(&[0x15, 0x00, 0x01, 0x00]);
+        assert_eq!(kind_of(&data), "data page");
     }
 
     #[test]
@@ -399,7 +585,7 @@ mod tests {
         let mut reader = BinaryReader::new(Cursor::new(bytes)).unwrap();
         let carved = carve(&mut reader, &parsed, 4).unwrap();
         assert_eq!(carved.scanned, 4);
-        assert_eq!(carved.streams, 0);
+        assert!(carved.streams.is_empty());
         assert_eq!(carved.zero_padding, 4);
         assert!(carved.limit_reached);
     }
@@ -415,7 +601,7 @@ mod tests {
         let parsed = header(length, 0x80, 0x10);
         let mut reader = BinaryReader::new(Cursor::new(bytes)).unwrap();
         let carved = carve(&mut reader, &parsed, 0).unwrap();
-        assert_eq!(carved.streams, 0);
+        assert_eq!(carved.stream_count(), 0);
         assert_eq!(carved.unread, 66);
     }
 }

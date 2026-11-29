@@ -124,17 +124,18 @@ fn print(report: &Report) {
 /// console modules can be told from missing ones. A package can put the executable above the folder
 /// that holds its DLLs.
 fn directory_files(path: &Path) -> Vec<String> {
-    fn collect(directory: &Path, names: &mut Vec<String>) {
+    fn collect(directory: &Path, depth: usize, names: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(directory) else {
             return;
         };
         for entry in entries.filter_map(|entry| entry.ok()) {
-            if entry
-                .file_type()
-                .map(|kind| kind.is_file())
-                .unwrap_or(false)
-            {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() {
                 names.push(entry.file_name().to_string_lossy().into_owned());
+            } else if kind.is_dir() && depth > 0 {
+                collect(&entry.path(), depth - 1, names);
             }
         }
     }
@@ -143,15 +144,7 @@ fn directory_files(path: &Path) -> Vec<String> {
         return Vec::new();
     };
     let mut names = Vec::new();
-    collect(parent, &mut names);
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return names;
-    };
-    for entry in entries.filter_map(|entry| entry.ok()) {
-        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-            collect(&entry.path(), &mut names);
-        }
-    }
+    collect(parent, 1, &mut names);
     names
 }
 
