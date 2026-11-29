@@ -28,6 +28,26 @@ were not visible, so maintenance status is **unknown** for all of them.
 - FATX: https://free60.org/System-Software/Systems/FATX/ gives `XTAF`; the page contradicts itself on byte order
   (big-endian used for XTAF). The original Xbox `FATX` signature was not verified here.
 
+## RPF9 (GTA VI)
+
+The Xbox Series package uses Rockstar's RPF9 container. Published measurements, all checked against
+this package's 22 archives:
+
+- 64-byte header at offset 0; on disk the magic is `39 46 50 52` (`9FPR`, RPF9 as a little-endian u32).
+- `0x04` is the payload start and the end of table 2; `0x08` is the end of table 1 and the start of
+  table 2; `0x0C` is the trailer size; `0x24` the declared record count; `0x2C` flags whose low byte
+  selects 9- or 10-byte records; `0x40` is a 16-byte sentinel identical in every archive.
+- Both tables are enciphered. No key is published, and this project does not search for one.
+- The payload is plain zlib (`78 01`, `78 5E`, `78 9C`, `78 DA`), plus raw Bink 2 video, AWC audio
+  and nested RPF9 archives on 4 KiB boundaries.
+
+Sources: https://github.com/SentinelInteractive/0x52504639/blob/main/docs/rpf9-container.md,
+https://github.com/nullbrik/RageForge/blob/master/docs/RPF9.md and
+https://github.com/ProjectLeonida/mandy/blob/main/docs/rpf.md (container, header and carving).
+Measured here: every one of the 22 headers passes all eight structural checks; a complete carve of
+`data.rpf` finds 28,358 zlib streams (1.3 GiB inflated) and 41 nested headers, and `common.rpf`
+accounts for all 6.3 MiB of payload.
+
 ## Not yet verified
 
 XPR, XACT wave banks, XEX1, XVD/XVC type values.

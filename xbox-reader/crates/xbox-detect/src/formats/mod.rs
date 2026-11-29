@@ -3,6 +3,7 @@
 mod disc;
 mod generic;
 mod original_xbox;
+mod rockstar;
 mod storage;
 mod xbox360;
 mod xbox_one;
@@ -11,7 +12,7 @@ use crate::{Check, Confidence, Detection, Detector, Field, Format};
 use binary_reader::{BinaryReader, ReadError};
 use std::io::{Read, Seek};
 
-pub fn detectors<S: Read + Seek>() -> [Detector<S>; 8] {
+pub fn detectors<S: Read + Seek>() -> [Detector<S>; 10] {
     [
         original_xbox::xbe,
         xbox360::xex2,
@@ -20,6 +21,8 @@ pub fn detectors<S: Read + Seek>() -> [Detector<S>; 8] {
         disc::xdvdfs,
         xbox_one::xvd,
         storage::fatx,
+        rockstar::rpf9,
+        rockstar::ttdb,
         generic::common,
     ]
 }
@@ -58,6 +61,7 @@ impl Builder {
         });
     }
 
+    #[allow(dead_code)]
     fn note(&mut self, note: &'static str) {
         self.notes.push(note);
     }

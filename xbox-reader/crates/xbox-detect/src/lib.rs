@@ -5,7 +5,12 @@
 //!
 //! A new format is one function of type [`Detector`] added to [`formats::DETECTORS`].
 
+pub mod carve;
 pub mod formats;
+pub mod pe;
+pub mod rpf;
+pub mod runtime;
+pub mod scan;
 
 use binary_reader::{BinaryReader, ReadError};
 use std::io::{Read, Seek};
@@ -25,6 +30,12 @@ pub enum Format {
     Rar,
     WindowsExecutable,
     Elf,
+    Rpf9,
+    Ttdb,
+    RegistryHive,
+    Pri,
+    Png,
+    Xml,
 }
 
 impl Format {
@@ -42,6 +53,12 @@ impl Format {
             Format::Rar => "RAR archive",
             Format::WindowsExecutable => "Windows / PE executable",
             Format::Elf => "ELF executable",
+            Format::Rpf9 => "Rockstar RPF9 archive (GTA VI)",
+            Format::Ttdb => "Rockstar texture dictionary pool (TTDB)",
+            Format::RegistryHive => "Windows registry hive (REGF)",
+            Format::Pri => "Windows MRM resource index (PRI)",
+            Format::Png => "PNG image",
+            Format::Xml => "XML document",
         }
     }
 }
@@ -110,6 +127,16 @@ pub fn identify<S: Read + Seek>(reader: &mut BinaryReader<S>) -> (Vec<Detection>
     }
     detections.sort_by_key(|d| std::cmp::Reverse(d.confidence));
     (detections, errors)
+}
+
+/// The PE header and import table of `path`; `Ok(None)` when it is not a PE image.
+pub fn image(path: &Path) -> Result<Option<pe::Image>, ReadError> {
+    pe::read_path(path)
+}
+
+/// What `path` imports from each module; `Ok(None)` when it is not a PE image.
+pub fn imports(path: &Path) -> Result<Option<Vec<pe::ModuleFunctions>>, ReadError> {
+    pe::functions_path(path)
 }
 
 /// Opens `path` read-only and describes it. Unknown files are still reported, with no detection.

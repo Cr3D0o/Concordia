@@ -100,6 +100,40 @@ fn fatx(magic: &[u8; 4], big_endian: bool) -> Vec<u8> {
     b
 }
 
+fn rpf9() -> Vec<u8> {
+    let mut b = vec![0u8; 0xA0];
+    put(&mut b, 0, b"9FPR");
+    for (offset, value) in [
+        (0x04, 0x80u32),
+        (0x08, 0x60),
+        (0x0C, 0x10),
+        (0x18, 0x0004_7A00),
+        (0x1C, 0x150),
+        (0x20, 0x0001_0006),
+        (0x24, 3),
+        (0x28, 0xD980_04D5),
+        (0x2C, 0x0009_0F01),
+        (0x30, 0x10),
+    ] {
+        put(&mut b, offset, &value.to_le_bytes());
+    }
+    put(
+        &mut b,
+        0x40,
+        &[
+            0x5f, 0x08, 0xda, 0xab, 0xec, 0xbd, 0xd4, 0x02, 0x58, 0xc3, 0x51, 0x68, 0x07, 0x02,
+            0x4c, 0x24,
+        ],
+    );
+    b
+}
+
+fn ttdb() -> Vec<u8> {
+    let mut b = vec![0u8; 0x10];
+    put(&mut b, 0, b"RDS5");
+    b
+}
+
 fn portable_executable() -> Vec<u8> {
     let mut b = vec![0u8; 0x100];
     put(&mut b, 0, b"MZ");
@@ -121,6 +155,8 @@ fn all_fixtures() -> Vec<(Format, Vec<u8>)> {
         (Format::Xvd, xvd()),
         (Format::Fatx, fatx(b"XTAF", true)),
         (Format::WindowsExecutable, portable_executable()),
+        (Format::Rpf9, rpf9()),
+        (Format::Ttdb, ttdb()),
     ]
 }
 
@@ -264,6 +300,19 @@ fn the_original_xbox_fatx_layout_is_never_reported_as_certain() {
 }
 
 #[test]
+fn windows_and_image_files_beside_a_game_are_recognised() {
+    // These carry a signature but no structural check, so they stay at Medium confidence.
+    for (bytes, format) in [
+        (&b"regf\0\0\0\0\0\0\0\0"[..], Format::RegistryHive),
+        (&b"mrm_pri2\0\0\0\0\0\0\0\0"[..], Format::Pri),
+        (&b"\x89PNG\r\n\x1A\n\0\0\0\0"[..], Format::Png),
+        (&b"<?xml version=\"1.0\"?>"[..], Format::Xml),
+    ] {
+        assert_eq!(only(bytes).format, format);
+    }
+}
+
+#[test]
 fn common_archives_are_recognised() {
     for (bytes, format) in [
         (&b"PK\x03\x04rest"[..], Format::Zip),
@@ -273,6 +322,12 @@ fn common_archives_are_recognised() {
     ] {
         assert_eq!(only(bytes).format, format);
     }
+}
+
+#[test]
+fn an_xml_document_may_start_with_a_byte_order_mark() {
+    let detection = only(b"\xEF\xBB\xBF<?xml version=\"1.0\"?><a/>");
+    assert_eq!(detection.format, Format::Xml);
 }
 
 #[test]

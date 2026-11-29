@@ -5,12 +5,15 @@ use crate::{Confidence, Detection, Format};
 use binary_reader::{BinaryReader, ReadError};
 use std::io::{Read, Seek};
 
-const SIMPLE: [(&[u8], Format); 5] = [
+const SIMPLE: [(&[u8], Format); 8] = [
     (b"PK\x03\x04", Format::Zip),
     (b"PK\x05\x06", Format::Zip),
     (b"7z\xBC\xAF\x27\x1C", Format::SevenZip),
     (b"Rar!\x1A\x07", Format::Rar),
     (b"\x7FELF", Format::Elf),
+    (b"regf", Format::RegistryHive),
+    (b"mrm_pri2", Format::Pri),
+    (b"\x89PNG\r\n\x1A\n", Format::Png),
 ];
 
 pub fn common<S: Read + Seek>(
@@ -27,6 +30,19 @@ pub fn common<S: Read + Seek>(
             );
             return Ok(Some(found.finish()));
         }
+    }
+    // XML is text, optionally with a UTF-8 byte-order mark.
+    let xml = if reader.matches_at(0, b"<?xml")? {
+        0
+    } else if reader.matches_at(0, b"\xEF\xBB\xBF<?xml")? {
+        3
+    } else {
+        usize::MAX
+    };
+    if xml != usize::MAX {
+        let mut found = Builder::new(Format::Xml);
+        found.field("Opening tag", xml as u64, 5, "<?xml".into());
+        return Ok(Some(found.finish()));
     }
     if !reader.matches_at(0, b"MZ")? {
         return Ok(None);

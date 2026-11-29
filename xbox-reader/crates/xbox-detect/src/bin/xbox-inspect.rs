@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::process::ExitCode;
-use xbox_detect::{inspect, Report};
+use xbox_detect::{inspect, runtime, Format, Report};
 
 /// Names and values come from untrusted files: control characters must not reach the terminal.
 fn clean(text: &str) -> String {
@@ -60,21 +60,138 @@ fn print(report: &Report) {
             println!("    note: {note}");
         }
     }
+    if report
+        .detections
+        .iter()
+        .any(|detection| detection.format == Format::WindowsExecutable)
+    {
+        match xbox_detect::image(&report.path) {
+            Ok(Some(image)) => {
+                let bits = if image.is_64_bit { "64-bit" } else { "32-bit" };
+                println!(
+                    "  Imports:   {} modules, x86-64 {}",
+                    image.imports.len() + image.unreadable_imports,
+                    if image.is_x86_64() {
+                        bits
+                    } else {
+                        "(not x86-64)"
+                    }
+                );
+                let assessment = runtime::assess_in(&image, &directory_files(&report.path));
+                println!("  Runtime:   {}", assessment.verdict());
+                let per_module = xbox_detect::imports(&report.path)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let functions = |module: &str| {
+                    per_module
+                        .iter()
+                        .find(|imports| imports.module.eq_ignore_ascii_case(module))
+                        .map(|imports| imports.names.len() + imports.ordinals)
+                        .unwrap_or(0)
+                };
+                let local: Vec<String> = assessment
+                    .local()
+                    .map(|module| format!("{} ({})", clean(module), functions(module)))
+                    .collect();
+                if !local.is_empty() {
+                    println!("    game-local: {}", local.join(", "));
+                }
+                let missing: Vec<String> = assessment
+                    .missing()
+                    .map(|module| format!("{} ({})", clean(module), functions(module)))
+                    .collect();
+                if !missing.is_empty() {
+                    println!("    needs a console: {}", missing.join(", "));
+                }
+                if image.unreadable_imports > 0 {
+                    println!("    unreadable import names: {}", image.unreadable_imports);
+                }
+                if image.truncated_imports {
+                    println!("    import table was longer than the reader lists");
+                }
+            }
+            Ok(None) => {}
+            Err(error) => println!("  Import error: {}", clean(&error.to_string())),
+        }
+    }
     for error in &report.errors {
         println!("  Read error: {}", clean(error));
     }
 }
 
+/// Regular file names in the executable's directory and its immediate subdirectories, so shipped
+/// console modules can be told from missing ones. A package can put the executable above the folder
+/// that holds its DLLs.
+fn directory_files(path: &Path) -> Vec<String> {
+    fn collect(directory: &Path, names: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            if entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+            {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    collect(parent, &mut names);
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return names;
+    };
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            collect(&entry.path(), &mut names);
+        }
+    }
+    names
+}
+
 fn main() -> ExitCode {
-    let paths: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut show_functions = false;
+    let mut paths = Vec::new();
+    for argument in std::env::args_os().skip(1) {
+        if argument == "--functions" {
+            show_functions = true;
+        } else {
+            paths.push(argument);
+        }
+    }
     if paths.is_empty() {
-        eprintln!("usage: xbox-inspect <file>...");
+        eprintln!("usage: xbox-inspect [--functions] <file>...");
         return ExitCode::from(2);
     }
     let mut status = ExitCode::SUCCESS;
     for path in &paths {
         match inspect(Path::new(path)) {
-            Ok(report) => print(&report),
+            Ok(report) => {
+                print(&report);
+                if show_functions {
+                    match xbox_detect::imports(&report.path) {
+                        Ok(Some(modules)) => {
+                            for module in &modules {
+                                println!("    {}:", clean(&module.module));
+                                for name in &module.names {
+                                    println!("      {}", clean(name));
+                                }
+                                if module.ordinals > 0 {
+                                    println!("      + {} by ordinal", module.ordinals);
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => eprintln!("  Import error: {}", clean(&error.to_string())),
+                    }
+                }
+            }
             Err(error) => {
                 eprintln!(
                     "{}: {}",
