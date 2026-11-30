@@ -98,6 +98,7 @@ sources; unknown behavior remains unknown.
 | `elvora-platform` | filesystem, software GPU, audio, input |
 | `elvora-runtime` | image/session orchestration and frame production |
 | `elvora-protocol` | versioned launcher messages |
+| `elvora-xbox` | read-only Xbox/GTA VI compatibility and memory-plan bridge |
 | `elvora-engine-driver` | `elvora-engine` executable |
 | `elvora-inspect`, `elvora-run` | development probes |
 
@@ -105,6 +106,11 @@ sources; unknown behavior remains unknown.
 
 See [REPLACEMENT.md](REPLACEMENT.md#milestones). The next gate is M2: load a real `sce_module`
 graph. SELF handling moved into `elvora-self`; M1's relocation/HLE spine is present and tested.
+
+The Xbox path is intentionally separate from the PS5 loader. `elvora-engine xbox <dump>` runs
+`xbox-detect` read-only and reports the PE image's preferred base, entry, protections, TLS and
+relocations. It does not map a PE, execute x86-64, or provide GDK/D3D12.X services. See
+[`docs/elvora-xbox-memory.md`](../../docs/elvora-xbox-memory.md).
 
 ## Risks
 

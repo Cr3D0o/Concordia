@@ -18,10 +18,14 @@ const MAX_NAME: u64 = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
+    /// Section name, trimmed of trailing NUL bytes. It is not necessarily UTF-8.
+    pub name: String,
     pub virtual_address: u32,
     pub virtual_size: u32,
     pub raw_pointer: u32,
     pub raw_size: u32,
+    /// IMAGE_SCN_* flags: code, initialized data, writable, executable, and so on.
+    pub characteristics: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +33,20 @@ pub struct Image {
     /// COFF machine number: 0x8664 is x86-64, 0x14C is x86.
     pub machine: u16,
     pub is_64_bit: bool,
+    /// Preferred virtual base from the optional header.
+    pub image_base: u64,
+    /// Entry point as a relative virtual address.
+    pub entry_rva: u32,
+    /// Total in-memory image size declared by the optional header.
+    pub size_of_image: u32,
+    /// Size of the headers that precede the first section in memory.
+    pub size_of_headers: u32,
+    pub subsystem: u16,
+    pub dll_characteristics: u16,
+    /// TLS directory `(RVA, size)`, when present.
+    pub tls_directory: Option<(u32, u32)>,
+    /// Base relocation directory `(RVA, size)`, when present.
+    pub relocation_directory: Option<(u32, u32)>,
     pub sections: Vec<Section>,
     /// Imported module names, in table order.
     pub imports: Vec<String>,
@@ -66,10 +84,33 @@ struct Descriptor {
 struct Parsed {
     machine: u16,
     is_64_bit: bool,
+    image_base: u64,
+    entry_rva: u32,
+    size_of_image: u32,
+    size_of_headers: u32,
+    subsystem: u16,
+    dll_characteristics: u16,
+    tls_directory: Option<(u32, u32)>,
+    relocation_directory: Option<(u32, u32)>,
     sections: Vec<Section>,
     descriptors: Vec<Descriptor>,
     unreadable: usize,
     truncated: bool,
+}
+
+fn read_directory<S: Read + Seek>(
+    reader: &mut BinaryReader<S>,
+    directories: u64,
+    count: u32,
+    index: u32,
+) -> Result<Option<(u32, u32)>, ReadError> {
+    if index >= count {
+        return Ok(None);
+    }
+    let at = directories + u64::from(index) * 8;
+    let address = reader.u32_le_at(at)?;
+    let size = reader.u32_le_at(at + 4)?;
+    Ok((address != 0 && size != 0).then_some((address, size)))
 }
 
 /// The file offset of an RVA, when it lies in a section's file-backed bytes.
@@ -123,24 +164,37 @@ fn parse<S: Read + Seek>(reader: &mut BinaryReader<S>) -> Result<Option<Parsed>,
     };
     let directories = optional + if is_64_bit { 112 } else { 96 };
     let directory_count = reader.u32_le_at(directories - 4)?;
-    let import = if directory_count > 1 {
-        (
-            reader.u32_le_at(directories + 8)?,
-            reader.u32_le_at(directories + 12)?,
-        )
+    let import = read_directory(reader, directories, directory_count, 1)?.unwrap_or((0, 0));
+    let relocation_directory = read_directory(reader, directories, directory_count, 5)?;
+    let tls_directory = read_directory(reader, directories, directory_count, 9)?;
+    let image_base = if is_64_bit {
+        u64::from_le_bytes(reader.array_at(optional + 24)?)
     } else {
-        (0, 0)
+        u64::from(reader.u32_le_at(optional + 28)?)
     };
+    let entry_rva = reader.u32_le_at(optional + 16)?;
+    let size_of_image = reader.u32_le_at(optional + 56)?;
+    let size_of_headers = reader.u32_le_at(optional + 60)?;
+    let subsystem = u16::from_le_bytes(reader.array_at(optional + 68)?);
+    let dll_characteristics = u16::from_le_bytes(reader.array_at(optional + 70)?);
 
     let table = optional + optional_size;
     let mut sections = Vec::with_capacity(section_count);
     for index in 0..section_count {
         let at = table + index as u64 * 40;
         sections.push(Section {
+            name: String::from_utf8_lossy(
+                &reader
+                    .array_at::<8>(at)?
+                    .map(|byte| byte.to_ascii_lowercase()),
+            )
+            .trim_end_matches('\0')
+            .to_owned(),
             virtual_size: reader.u32_le_at(at + 8)?,
             virtual_address: reader.u32_le_at(at + 12)?,
             raw_size: reader.u32_le_at(at + 16)?,
             raw_pointer: reader.u32_le_at(at + 20)?,
+            characteristics: reader.u32_le_at(at + 36)?,
         });
     }
 
@@ -176,6 +230,14 @@ fn parse<S: Read + Seek>(reader: &mut BinaryReader<S>) -> Result<Option<Parsed>,
     Ok(Some(Parsed {
         machine,
         is_64_bit,
+        image_base,
+        entry_rva,
+        size_of_image,
+        size_of_headers,
+        subsystem,
+        dll_characteristics,
+        tls_directory,
+        relocation_directory,
         sections,
         descriptors,
         unreadable,
@@ -198,6 +260,14 @@ pub fn read<S: Read + Seek>(reader: &mut BinaryReader<S>) -> Result<Option<Image
     Ok(Some(Image {
         machine: parsed.machine,
         is_64_bit: parsed.is_64_bit,
+        image_base: parsed.image_base,
+        entry_rva: parsed.entry_rva,
+        size_of_image: parsed.size_of_image,
+        size_of_headers: parsed.size_of_headers,
+        subsystem: parsed.subsystem,
+        dll_characteristics: parsed.dll_characteristics,
+        tls_directory: parsed.tls_directory,
+        relocation_directory: parsed.relocation_directory,
         sections: parsed.sections,
         imports,
         unreadable_imports: parsed.unreadable,
@@ -302,6 +372,12 @@ mod tests {
         bytes[pe + 20..pe + 22].copy_from_slice(&240u16.to_le_bytes());
         let optional = pe + 24;
         bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        bytes[optional + 16..optional + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[optional + 24..optional + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        bytes[optional + 56..optional + 60].copy_from_slice(&0x1800u32.to_le_bytes());
+        bytes[optional + 60..optional + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[optional + 68..optional + 70].copy_from_slice(&3u16.to_le_bytes());
+        bytes[optional + 70..optional + 72].copy_from_slice(&0x8160u16.to_le_bytes());
         bytes[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
         bytes[optional + 120..optional + 124].copy_from_slice(&0x1000u32.to_le_bytes());
         bytes[optional + 124..optional + 128].copy_from_slice(&0x100u32.to_le_bytes());
@@ -311,6 +387,7 @@ mod tests {
         bytes[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
         bytes[section + 16..section + 20].copy_from_slice(&0x800u32.to_le_bytes());
         bytes[section + 20..section + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 36..section + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
         // Layout: descriptors at RVA 0x1000 (file 0x200), module names at RVA 0x1100 (file 0x300),
         // lookup tables at RVA 0x1300 (file 0x500), hint/name records at RVA 0x1500 (file 0x700).
         let mut descriptor = 0x200;
@@ -358,7 +435,16 @@ mod tests {
         let image = read_bytes(&bytes).expect("a PE image");
         assert!(image.is_64_bit);
         assert!(image.is_x86_64());
+        assert_eq!(image.image_base, 0x1_4000_0000);
+        assert_eq!(image.entry_rva, 0x1000);
+        assert_eq!(image.size_of_image, 0x1800);
+        assert_eq!(image.size_of_headers, 0x200);
+        assert_eq!(image.subsystem, 3);
+        assert_eq!(image.dll_characteristics, 0x8160);
+        assert_eq!(image.relocation_directory, None);
+        assert_eq!(image.tls_directory, None);
         assert_eq!(image.sections.len(), 1);
+        assert_eq!(image.sections[0].characteristics, 0x4000_0040);
         assert_eq!(image.imports, ["d3d12_xs.dll", "KERNEL32.dll"]);
         assert_eq!(image.unreadable_imports, 0);
     }

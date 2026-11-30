@@ -15,6 +15,7 @@ members = [
     "crates/elvora-run",
     "crates/elvora-runtime",
     "crates/elvora-self",
+    "crates/elvora-xbox",
 ]
 
 [workspace.package]

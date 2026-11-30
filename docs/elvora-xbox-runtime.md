@@ -1,0 +1,152 @@
+# Xbox runtime: mapper, x86-64 execution, GDK HLE, graphics and audio/input
+
+This document records what was implemented in the first runtime pass beyond the read-only
+preflight, and — with equal weight — what is still missing. No `GTA6` folder exists in this
+workspace, so no retail title image was mapped or executed. Every claim below is backed by a test
+or by the command output quoted in it.
+
+## Verified command output
+
+```sh
+cd elvora-engine
+python3 /tmp/gen_pe.py            # a synthetic PE32+ dump in /tmp/elvora-xbox-fixture/GTA6
+cargo run -q -p elvora-engine-driver -- xbox-map /tmp/elvora-xbox-fixture/GTA6 --execute 64
+```
+
+```text
+image: /tmp/elvora-xbox-fixture/GTA6/game_scarlett_master.exe
+mapped image: base 0x140000000, entry 0x140001000 (offset 0x1000), image 0x8000, reserved 0x10000
+loaded 1280 file byte(s), zero-filled 3584 byte(s), 2 host page(s)
+  headers 0x140000000-0x140000200 guest R -> host RX (512 file, 0 zero)
+  .text 0x140001000-0x140002000 guest RX -> host RX (256 file, 0 zero)
+  .data 0x140004000-0x140005000 guest RW -> host RW (512 file, 3584 zero)
+host execution: granted
+gdk: XGameRuntimeInitialize -> success (0 unimplemented call(s))
+execute: entry=0x140001000 rip=0x140001008 rax=0x31 instructions=3
+```
+
+`rax=0x31` is 49 from the fixture's `mov eax, 42; add eax, 7; hlt`. The mapping, the section copy,
+the BSS zero-fill, the host-page protections, the GDK bootstrap and the interpreter all ran. The
+title is synthetic; nothing here implies GTA VI boots.
+
+## 1. Host mapper (`elvora-xbox::mapper`)
+
+`map(image_bytes, plan, options)` performs real host work:
+
+1. Reserves one anonymous arena sized from the plan's 64 KiB-aligned `reservation_size`.
+2. Translates guest addresses by subtracting the preferred image base, so the mapping does not
+   depend on the host placing the reservation at that exact address.
+3. Copies each region's file bytes (`file_offset`, `file_size`) and explicitly zero-fills the BSS
+   tail, then verifies by re-reading every region: file bytes must match and everything past them
+   must be zero.
+4. Computes protection per **16 KiB host page** from the plan's **4 KiB guest pages** and applies
+   it with `mprotect`.
+
+Coalescing rules, all tested:
+
+* A host page whose guest pages are all read-only becomes `R`.
+* Any writable guest page makes the host page `RW` (and non-executable).
+* An executable guest page with no writable guest page becomes `RX`.
+* A host page that would need both write and execute is refused with `HostPageConflict` naming
+  the sections; it is never mapped `RWX`. `MapOptions::allow_shared_wx` keeps it `RW`, records the
+  conflict and reports execution as unavailable.
+* If the OS refuses `PROT_EXEC`, the image still maps read/write and `execute_available()` is
+  false. In this run macOS granted it.
+
+The reported `headers … guest R -> host RX` line is the coalescing working as designed: the
+headers and `.text` share one host page, and that page must stay executable.
+
+## 2. x86-64 execution (`elvora-cpu::Interpreter`)
+
+The interpreter now runs a documented subset with a real flags register:
+
+| Area | Supported |
+| --- | --- |
+| Moves | `mov` r/r/m, imm8/imm32/imm64, `movzx`, `movsx`, `movsxd`, `lea` |
+| ALU | `add`, `or`, `adc`, `sbb`, `and`, `sub`, `xor`, `cmp`, `test`, `inc`, `dec`, `not`, `neg` |
+| Control | `jmp`, `jcc` (rel8/rel32), `call`, `ret`, `push`, `pop`, `hlt` |
+| Multiply/divide | one- and two-operand `imul`, `mul`, `div`, `idiv` (32/64-bit) |
+| Shifts | `shl`, `sal`, `shr`, `sar` (imm8 and `cl`) |
+| Addressing | ModR/M, SIB, RIP-relative, disp8/disp32, REX, high-byte registers |
+| Boundary | host dispatch through a patched GOT/IAT token |
+
+Anything else — SSE, `cpuid`, `rdtsc`, string ops, 16-bit operand size — is a `CpuError` naming
+the address and opcode. The interpreter never guesses. Memory access goes through a `Memory`
+trait, so the same core runs the PS5 ELF arena and the mapped Xbox image, and guest protections
+are enforced by the arena rather than assumed.
+
+## 3. Xbox GDK HLE (`elvora-xbox::gdk`)
+
+| Module | Implemented | Deliberately not implemented |
+| --- | --- | --- |
+| `xgameruntime.dll` | initialize/uninitialize, initialized query, title id out-parameter, activate/deactivate, active query | Xbox Live, suspend/resume, user sign-in |
+| `xmem.dll` | bounded guest heap, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics | physical-page, GPU-memory and title-budget APIs |
+| `d3d12_xs.dll` | call accounting and a structured refusal with a stable reason | device, queues, swap chains, root signatures |
+
+`Gdk::call` returns a `GdkStatus`; unsupported exports are recorded, never returned as success.
+An unknown module is an error instead of a silent success. Each call is logged with module,
+function and status, so a startup trace can point at the exact import that stopped it.
+
+Known limitation: the heap is a separate guest region (`0x7f00_0000_0000`), read and written
+through `Gdk::heap_read` / `heap_write`. A unified guest address space that would let x86-64 code
+dereference an `XMemVirtualAlloc` pointer directly is not implemented.
+
+## 4. D3D12.X → Metal and RDNA shaders (`elvora-xbox::graphics`)
+
+Implemented and tested:
+
+* A D3D12.X-shaped command list (`Clear`, `Draw`) lowers onto the engine's `GpuBackend`, so a
+  translated stream produces real pixels on any backend (`lower` is covered by a rasterisation
+  test).
+* An RDNA program container parses up to `s_endpgm` (`0xBF81_0000`) with a bounded scan and
+  explicit empty/unterminated/oversized errors.
+* A scalar shader IR emits compilable Metal Shading Language, with balanced braces asserted.
+
+Not implemented, and refused rather than approximated: decoding RDNA ALU instructions, resource
+binding, root signatures and a `MTLDevice`. `translate_to_msl` therefore rejects any program with
+real instructions and names the first word it cannot lower:
+
+```text
+RDNA instruction 0 (0x7e020a00) has no Metal lowering; this translator implements MSL emission
+for the scalar IR, not RDNA decoding
+```
+
+That is the current hard boundary of the shader path: the emission half exists, the decoder does
+not.
+
+## 5. Audio and input backends (`elvora-platform`)
+
+* `WavSink` writes real 16-bit PCM RIFF/WAVE files (header, clipped conversion, size patching),
+  so mixed audio can be captured and inspected on a headless machine.
+* `Resampler` is a deterministic linear 48 kHz↔44.1 kHz converter.
+* `FilePadSource` reads a small `key=value` pad state file, which is how an external controller
+  bridge or a harness drives the engine; `MergedSource` merges several sources without a
+  disconnected one erasing a live one.
+* `input::xbox::xinput_buttons` maps a pad state onto the XInput mask the GDK gamepad API uses.
+
+These are file-backed backends, not CoreAudio/IOKit device backends. A CoreAudio output unit and
+a GameController HID source are still to be written behind the same traits.
+
+## What still blocks a GTA VI boot
+
+1. PE imports are parsed but the title's IAT is not patched yet, so no GDK call is reached from
+   guest code. The HLE layer is callable, not yet wired to a running title.
+2. The interpreter covers a small subset; a real title will stop within the first few thousand
+   instructions. Every stop is an explicit error with its address.
+3. No relocations are applied, no TLS callbacks run, and no thread or APC scheduling exists.
+4. `d3d12_xs` has no device, so no frame is ever produced by the title.
+5. RDNA decoding and resource binding do not exist, so no title shader can be translated.
+6. There is no unified guest address space for `xmem` allocations.
+7. No GTA VI files are present in this workspace; the retail path is untested.
+
+## Next gates
+
+1. Patch the PE IAT with GDK tokens and dispatch `xmem`/`xgameruntime` from guest code, then run
+   the interpreter until the first unsupported instruction and record it.
+2. Add PE base relocations and TLS callbacks, then a thread and stack allocator.
+3. Extend the interpreter toward the instruction mix an actual startup trace shows, in the order
+   the trace demands.
+4. Replace the `d3d12_xs` refusal with a device object and a command-queue translation onto the
+   existing `GpuBackend`, then add a real Metal backend behind that trait.
+5. Wire output audio to `WavSink` and a CoreAudio unit, and poll a GameController source in the
+   engine loop.

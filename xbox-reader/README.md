@@ -1,14 +1,15 @@
 # Xbox File Reader (macOS)
 
-Reads and identifies Xbox-related files on macOS. It never runs, modifies, decrypts or patches anything.
+Reads and identifies Xbox-related files on macOS. It never runs, modifies, decrypts or patches game files.
 
-**Status: Phase 4 (decoding and extraction).** A Rust library and five command-line tools. No graphical app yet.
+**Status: Phase 4 (decoding and extraction).** A Rust library and six command-line tools. No graphical app yet.
 
 ## Build and run
 
     cargo test
     cargo build --release
     ./target/release/xbox-inspect path/to/file ...
+    ./target/release/xbox-compat path/to/gta6-dump [--out report.txt]
     ./target/release/xbox-scan [--files] [--archives] [--carve BYTES] [--index PATH] path ...
     ./target/release/xbox-stream archive.rpf [--index FILE] [--limit BYTES]
                                              [--first mesh|rbf0|psin] [--mesh N] [--offset HEX] [--xml FILE]
@@ -25,6 +26,12 @@ pure-Rust backend, for reading zlib payload streams.
 - Opens files read-only and reads only the header bytes it needs, so size does not matter.
 - Identifies formats from their contents, never from the file name, with a confidence level and the checks run.
 - Shows the header fields it used, with offsets. Unknown files still show name, size and first bytes.
+- `xbox-compat` gives a read-only macOS compatibility preflight for a GTA VI/Xbox Series dump: it
+  reports the RPF9 archives, the console executable's imported modules and missing providers, the
+  guest memory plan (preferred base, entry, section protections, TLS/relocations), the file paths
+  that already work, and the runtime layers (PE loader, HLE, Metal, shaders, audio, input) that are
+  still missing. It never maps or runs the title. See
+  [docs/macos-compatibility.md](docs/macos-compatibility.md).
 - For a Windows executable, reads its import table and says which imported modules only a console
   provides, which the build ships itself (found in the executable's folder or one level below it),
   and which are missing.
@@ -94,10 +101,14 @@ pure-Rust backend, for reading zlib payload streams.
   system page: 2,922 distinct names on `data.rpf`, and 2,664 of the 2,672 exported meshes carry one.
   A resource without a name is written under its stream offset. Field names in PRD0 and PSIN schemas
   are joaat hashes and no name table is published, so those tables are decoded structurally, not
-  resolved to field names. Textures, audio and video are only identified, not decoded.
+  resolved to field names. TTDB/RDS5 texture-pool headers are identified; no texture, audio or video
+  data is decoded.
   All 1,262 RBF0 streams decode and 2,217 of the 2,241 PSIN streams reach `CHKS`/end-of-file; the
   remaining 24 PSIN section chains end before `CHKS` and their next aligned chunk is not the rest of
   the chain. All 1,012 PSIN files in `script.rpf` decode. `common.rpf` yields 257 XML documents
   (40.6 MiB, all well-formed); the remaining 128 streams are mid-document fragments or binary
   data whose start is not adjacent, so they are not stitched into a guessed document.
 - Formats are in `docs/supported-formats.md`; sources and uncertainties in `docs/research.md`.
+- `xbox-compat` is a preflight, not a compatibility runtime. A full macOS title path still needs an
+  x86-64 helper, PE loader, GDK HLE, Metal GPU backend and RDNA shader translation; the report
+  names the missing modules rather than implying they work.

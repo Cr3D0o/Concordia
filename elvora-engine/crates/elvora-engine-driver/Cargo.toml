@@ -11,10 +11,12 @@ name = "elvora-engine"
 path = "src/main.rs"
 
 [dependencies]
+elvora-cpu = { path = "../elvora-cpu" }
 elvora-elf = { path = "../elvora-elf" }
 elvora-hle = { path = "../elvora-hle" }
 elvora-protocol = { path = "../elvora-protocol" }
 elvora-runtime = { path = "../elvora-runtime" }
 elvora-self = { path = "../elvora-self" }
+elvora-xbox = { path = "../elvora-xbox" }
 serde.workspace = true
 serde_json.workspace = true

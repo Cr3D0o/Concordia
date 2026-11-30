@@ -1,8 +1,8 @@
 # Architecture
 
-    xbox-inspect  xbox-scan  xbox-stream  xbox-render  xbox-extract   (CLI)
-          \          |          |            |            /
-           +---------+----------+------------+-----------+
+    xbox-inspect  xbox-compat  xbox-scan  xbox-stream  xbox-render  xbox-extract   (CLI)
+          \           |           |          |            |            /
+           +----------+-----------+----------+------------+-----------+
                                   |
                              xbox-detect
                                   |
@@ -23,7 +23,10 @@
   buffers, `rbf0` for binary XML). They do not read files and are tested with synthetic fixtures.
 - `asset`: resource-level recovery and text output: drawable names, OBJ, PRD0 meta dumps, PSIN dumps, system-page
   detection.
-- Commands: `xbox-inspect` identifies one or more files; `xbox-scan` walks a folder and can carve archives;
+- `pe`/`compat`/`memory`: bounded PE32+ metadata and import census; the read-only GTA VI compatibility
+  report; and the guest memory plan with 4 KiB pages, 64 KiB allocation granularity, section
+  protections and image/entry/TLS/relocation bounds.
+- Commands: `xbox-inspect` identifies one or more files; `xbox-compat` reports the read-only macOS compatibility boundary for a GTA VI dump, including the title/support DLL split and missing console providers; `xbox-scan` walks a folder and can carve archives;
   `xbox-stream` decodes one resource by kind or offset; `xbox-render` rasterises one page to PNG; `xbox-extract`
   decodes a whole archive into a directory plus `manifest.tsv`. A synthetic integration test builds an RPF9 archive
   with a two-part XML document and a two-part PSIN, runs the extractor and checks the joined files and the manifest's
@@ -48,4 +51,4 @@
   the flat stream walk, but a nested archive that is itself inflated is not recursively walked.
 - A file replaced between the type check and the open is not guarded against beyond a second check on the open handle.
 - Only one disc partition layout is reported per image, and FATX only at the start of a file.
-- Textures, audio and video are identified but not decoded; no TTDB/BCn/BCPack or Bink/AWC decoder exists.
+- TTDB/RDS5 texture-pool headers are identified but no texture is decoded; there is no BCn/BCPack, TTPF, ADAT, AWC or Bink decoder.
