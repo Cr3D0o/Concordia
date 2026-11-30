@@ -149,8 +149,9 @@ enum T {
         case deleteGameFailed, deleteGameForeverTitle, deleteGameNoTrash, deleteGameForever, deleteGameRefusedFolder, deleteGameRefusedLink, deleteGameRefusedShared, deleteGamePartly
         case trashMac, gameBusyUpdating
         case appearance, theme, accent, background, backgroundTheme, backgroundImage, backgroundVideo, chooseFile, gameArtwork
-        case motion, motionFull, motionReduced, sounds, launcherVolume, launcherVolumeDetail, language, storage, rescan, installedSize, about, aboutText, toolkitVersion
-        case profileName, behaviour, hideWhilePlaying, rosettaMissing, rosettaInstall, rosettaInstalled
+        case motion, motionFull, motionReduced, sounds, launcherVolume, launcherVolumeDetail, language, storage, rescan, about, aboutText, toolkitVersion
+        case profileName, behaviour, hideWhilePlaying, rosettaMissing, rosettaInstall
+        case settingsGroupPlay, settingsGroupSystem, settingsSectionSound, settingsSectionWhilePlaying, settingsSectionRecording, settingsSectionSocial, settingsSectionWindow, settingsSectionSync
         case moveToApplications, moveToApplicationsText, moveNow, later, noToolkit
         case emptyLibraryTitle, emptyLibraryText, scanning, allGames, sortName, playTime
         case themeCosmic, themeAurora, themeSunset, themeGlass, hintMove, hintGame, hintSelect, hintBack, hintOptions
