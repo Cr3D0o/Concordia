@@ -36,8 +36,8 @@ final class SettingsSidebarTests: XCTestCase {
         let scale = min(1.45, max(0.68, min(1100.0 / 1600, 700.0 / 900)))
         /// Where a category's row is in the list.
         func row(_ index: Int) -> ClosedRange<CGFloat> {
-            let top = (4 + CGFloat(index) * 58) * scale
-            return top...(top + 52 * scale)
+            let top = SettingsSidebarLayout.top(of: index, categories: model.panelCategories()) * scale
+            return top...(top + SettingsSidebarLayout.rowHeight * scale)
         }
         for index in 1..<count {
             XCTAssertTrue(model.panelCommand(.down))
@@ -57,9 +57,9 @@ final class SettingsSidebarTests: XCTestCase {
     }
 
     /// Where category `index` is in the list at this window size, and whether the list shows it whole.
-    func whole(_ index: Int, in list: NSScrollView, scale: CGFloat) -> (Bool, String) {
-        let top = (4 + CGFloat(index) * 58) * scale
-        let wanted = top...(top + 52 * scale)
+    func whole(_ index: Int, in list: NSScrollView, scale: CGFloat, categories: [PanelCategory]) -> (Bool, String) {
+        let top = SettingsSidebarLayout.top(of: index, categories: categories) * scale
+        let wanted = top...(top + SettingsSidebarLayout.rowHeight * scale)
         let visible = shown(list)
         return (visible.lowerBound <= wanted.lowerBound + 1 && wanted.upperBound <= visible.upperBound + 1, "category \(index) is at \(wanted) but the list shows \(visible)")
     }
@@ -79,7 +79,7 @@ final class SettingsSidebarTests: XCTestCase {
                 screen.wait(0.04)
             }
             screen.wait(1)
-            let (seen, where_) = whole(stop, in: list, scale: scale)
+            let (seen, where_) = whole(stop, in: list, scale: scale, categories: model.panelCategories())
             XCTAssertTrue(seen, "after a held arrow, " + where_)
         }
     }
@@ -96,7 +96,7 @@ final class SettingsSidebarTests: XCTestCase {
         screen.wait(1)
         let list = try sidebar(screen)
         let scale = min(1.45, max(0.68, min(1100.0 / 1600, 700.0 / 900)))
-        let (seen, where_) = whole(count - 1, in: list, scale: scale)
+        let (seen, where_) = whole(count - 1, in: list, scale: scale, categories: model.panelCategories())
         XCTAssertTrue(seen, "as Settings opens, " + where_)
     }
 
@@ -113,7 +113,7 @@ final class SettingsSidebarTests: XCTestCase {
         for index in 1..<count {
             XCTAssertTrue(model.panelCommand(.down))
             screen.wait(0.25)
-            let (seen, where_) = whole(index, in: list, scale: scale)
+            let (seen, where_) = whole(index, in: list, scale: scale, categories: model.panelCategories())
             XCTAssertTrue(seen, "going down, " + where_)
         }
     }
@@ -136,7 +136,7 @@ final class SettingsSidebarTests: XCTestCase {
         XCTAssertGreaterThan(shown(list).lowerBound, 60, "the list did not scroll by hand")
         XCTAssertTrue(model.panelCommand(.down))
         screen.wait(0.8)
-        var (seen, where_) = whole(1, in: list, scale: scale)
+        var (seen, where_) = whole(1, in: list, scale: scale, categories: model.panelCategories())
         XCTAssertTrue(seen, "after the wheel went down and the arrow moved, " + where_)
         // And the other way: the selection far down, the wheel back at the top.
         while model.panelCategory != count - 2 {
@@ -150,7 +150,7 @@ final class SettingsSidebarTests: XCTestCase {
         XCTAssertLessThan(shown(list).lowerBound, 5, "the list did not scroll back by hand")
         XCTAssertTrue(model.panelCommand(.down))
         screen.wait(0.8)
-        (seen, where_) = whole(count - 1, in: list, scale: scale)
+        (seen, where_) = whole(count - 1, in: list, scale: scale, categories: model.panelCategories())
         XCTAssertTrue(seen, "after the wheel went up and the arrow moved, " + where_)
     }
 }

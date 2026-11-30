@@ -17,8 +17,9 @@ final class DesktopParityTests: XCTestCase {
     func testTheLauncherVolumeIsOverTheSoundsAndTheMusic() throws {
         let model = try LauncherFixture.model { $0.sounds = true }
         let behaviour = try rows(model, "behaviour")
-        let ids = behaviour.map(\.id)
+        let ids = behaviour.filter { !$0.section }.map(\.id)
         XCTAssertEqual(Array(ids.prefix(3)), ["launcherVolume", "sounds", "music"])
+        XCTAssertTrue(behaviour.contains { $0.section && $0.title == "Sound" }, "the sound settings have their heading")
         guard case .stepper(let value, let range, _, _, let set) = try row(behaviour, "launcherVolume").kind else { return XCTFail("not a stepper") }
         XCTAssertEqual(value, 100)
         XCTAssertEqual(range, 0...100)

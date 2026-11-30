@@ -159,16 +159,16 @@ enum PreviewRenderer {
             }
         }
         render(preferences, found, root, still, output.appendingPathComponent("together.png")) { model in
-            model.overlay = .settings; model.panelCategory = 4; model.panelInRows = true; model.panelRow = 2
+            model.overlay = .settings; model.panelCategory = model.panelCategories().firstIndex { $0.id == "together" } ?? 0; model.panelInRows = true; model.panelRow = 2
         }
         render(preferences, found, root, still, output.appendingPathComponent("together-code.png")) { model in
             model.togetherStep = .deviceCode(code: "K7QM-2XZP", url: URL(string: "https://anytogether.net/link?code=K7QM-2XZP")!)
-            model.overlay = .settings; model.panelCategory = 4; model.panelInRows = true; model.panelRow = 2
+            model.overlay = .settings; model.panelCategory = model.panelCategories().firstIndex { $0.id == "together" } ?? 0; model.panelInRows = true; model.panelRow = 2
         }
         render(preferences, found, root, still, output.appendingPathComponent("together-in.png")) { model in
             model.togetherUser = TogetherUser(id: "u1", handle: "robin", displayName: "Robin", avatar: nil)
             model.togetherConnected = true
-            model.overlay = .settings; model.panelCategory = 4; model.panelInRows = true; model.panelRow = 2
+            model.overlay = .settings; model.panelCategory = model.panelCategories().firstIndex { $0.id == "together" } ?? 0; model.panelInRows = true; model.panelRow = 2
         }
         for (name, row) in [("together-edit", 4), ("together-privacy", 11)] {
             render(preferences, found, root, still, output.appendingPathComponent("\(name).png")) { model in
@@ -176,7 +176,7 @@ enum PreviewRenderer {
                 model.togetherConnected = true
                 model.previewOwnProfile(TogetherOwnProfile(handle: "robin", displayName: "Robin", bio: "Platinum hunter", avatar: nil, country: "TR",
                                                            handleChangeAt: Date().addingTimeInterval(12 * 86_400), privacy: .standard))
-                model.overlay = .settings; model.panelCategory = 4; model.panelInRows = true; model.panelRow = row
+                model.overlay = .settings; model.panelCategory = model.panelCategories().firstIndex { $0.id == "together" } ?? 0; model.panelInRows = true; model.panelRow = row
             }
         }
         render(preferences, found, root, still, output.appendingPathComponent("friends.png")) { model in

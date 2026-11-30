@@ -57,6 +57,12 @@ extension AppModel {
                          let light = PadLight.allCases[index]
                          self?.preferences.controllerLight = light == .theme ? nil : light.rawValue
                      }),
+            PanelRow(id: "vibration", title: TU.text(.controllerVibration), detail: TU.text(.controllerVibrationDetail), symbol: "gamecontroller",
+                     kind: .toggle(preferences.controllerVibration ?? true) { [weak self] value in
+                         self?.preferences.controllerVibration = value ? nil : false
+                         // Turned on from the pad: a pulse at once says what it feels like.
+                         if value { Feel.shared.vibrate(.select) }
+                     }),
             PanelRow(id: "padConfirm", title: TP.text(.confirm), detail: TP.text(.confirmDetail), symbol: "circle.circle",
                      kind: .choice(options: [TP.text(.confirmCross), TP.text(.confirmCircle)], selected: preferences.confirmCircle == true ? 1 : 0) { [weak self] index in
                          self?.preferences.confirmCircle = index == 1 ? true : nil

@@ -41,6 +41,8 @@ struct PanelRow: Identifiable {
     var cycle: Int?
     /// A stepper whose number can be typed: at the keyboard, Return or a click opens a field.
     var typable = false
+    /// A compact heading inside a settings list: a section's name, not a setting of its own.
+    var section = false
 
     /// A stepper's value `delta` steps on from `value`: held at the ends, or round for a cycle.
     func stepped(_ value: Int, by delta: Int) -> Int {
@@ -111,6 +113,8 @@ struct PanelCategory: Identifiable {
     let title: String
     let symbol: String
     let rows: [PanelRow]
+    /// The sidebar group this category sits under; empty for a category shown on its own.
+    var group = ""
 }
 
 extension AppModel {
@@ -217,12 +221,17 @@ extension AppModel {
         }
         return categories.compactMap { category in
             let rows = category.rows.filter { row in
-                // A blank line or a lone value says nothing to find.
-                guard !row.title.isEmpty else { return false }
+                // A blank line, a section's name or a lone value says nothing to find.
+                guard !row.section, !row.title.isEmpty else { return false }
                 return matches([category.title, row.title, row.detail ?? ""].joined(separator: " "))
             }
-            return rows.isEmpty ? nil : PanelCategory(id: category.id, title: category.title, symbol: category.symbol, rows: rows)
+            return rows.isEmpty ? nil : PanelCategory(id: category.id, title: category.title, symbol: category.symbol, rows: rows, group: category.group)
         }
+    }
+
+    /// A compact heading inside a settings list (not a setting, and never found by itself).
+    static func settingsSection(_ id: String, _ title: String) -> PanelRow {
+        PanelRow(id: id, title: title, kind: .info(""), section: true)
     }
 
     private func allSettingsCategories() -> [PanelCategory] {
@@ -231,6 +240,7 @@ extension AppModel {
         let designs = self.designs
         let custom = designs.firstIndex { $0.id == preferences.customTheme }
         var appearance: [PanelRow] = [
+            Self.settingsSection("appearance-theme", T.text(.theme)),
             PanelRow(id: "theme", title: T.text(.theme), symbol: "paintpalette", kind: .choice(options: Theme.allCases.map(\.title) + designs.map(\.name), selected: custom.map { Theme.allCases.count + $0 } ?? preferences.theme.rawValue) { [weak self] index in
                 if index < Theme.allCases.count {
                     self?.preferences.theme = Theme(rawValue: index) ?? .cosmic
@@ -248,6 +258,7 @@ extension AppModel {
         appearance += [
             PanelRow(id: "themes", title: T.text(.themes), detail: T.text(.themesDetail), symbol: "square.grid.2x2", kind: .action(destructive: false) { [weak self] in self?.open(.themes) }),
             PanelRow(id: "studio", title: T.text(.themeStudio), detail: T.text(.themeStudioDetail), symbol: "wand.and.stars", kind: .action(destructive: false) { [weak self] in self?.openStudio() }),
+            Self.settingsSection("appearance-background", T.text(.background)),
             PanelRow(id: "backdrop", title: T.text(.background), symbol: "photo.on.rectangle", kind: .choice(options: [lookStyle.isGlass && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency && preferences.reduceTransparency != true && (preferences.glassTransparency ?? 1) > 0 ? TG.text(.desktop) : T.text(.backgroundTheme), T.text(.backgroundImage), T.text(.backgroundVideo)], selected: [Preferences.Backdrop.theme, .image, .video].firstIndex(of: preferences.backdrop) ?? 0) { [weak self] index in
                 let backdrop = [Preferences.Backdrop.theme, .image, .video][index]
                 if backdrop != .theme && (self?.preferences.backdropFile == nil || self?.preferences.backdrop != backdrop) {
@@ -270,6 +281,7 @@ extension AppModel {
                 self?.preferences.menuMusicFile = nil
             }))
         }
+        appearance.append(Self.settingsSection("appearance-window", T.text(.settingsSectionWindow)))
         if lookStyle.isGlass {
             // Only Glass has transparency to reduce, as on Windows and Linux.
             appearance.append(PanelRow(id: "transparency", title: TG.text(.reduceTransparency), detail: TG.text(.reduceTransparencyDetail), symbol: "square.stack",
@@ -307,7 +319,6 @@ extension AppModel {
             }),
             PanelRow(id: "prepare", title: TPrep.text(.prepareNewGames), detail: TPrep.text(.prepareNewGamesDetail), symbol: "arrow.down.circle",
                      kind: .toggle(preparesNewGames) { [weak self] value in self?.preferences.prepareNewGames = value ? nil : false }),
-            PanelRow(id: "clones", title: T.text(.installedSize), kind: .info("")),
             // Emulator games, the library's last row, as on Windows and Linux.
             retroLibraryRow(),
         ]
@@ -315,9 +326,13 @@ extension AppModel {
         let language = PanelRow(id: "language", title: T.text(.language), symbol: "globe", kind: .choice(options: Language.allCases.map(\.displayName), selected: Language.allCases.firstIndex(of: preferences.language) ?? 0) { [weak self] index in
             self?.preferences.language = Language.allCases[index]
         })
+        // Language stays one row: it sits at the end of Appearance rather than taking a category.
+        appearance.append(Self.settingsSection("appearance-language", T.text(.language)))
+        appearance.append(language)
 
         // The name and picture are the profile's: Settings → Profiles.
         var behaviour: [PanelRow] = [
+            Self.settingsSection("behaviour-sound", T.text(.settingsSectionSound)),
             // Over the two below, as on Windows and Linux.
             PanelRow(id: "launcherVolume", title: T.text(.launcherVolume), detail: T.text(.launcherVolumeDetail), symbol: "speaker.wave.3",
                      kind: .stepper(value: launcherVolume, range: 0...100, step: 5, format: Self.percent) { [weak self] value in
@@ -332,15 +347,13 @@ extension AppModel {
                      kind: .stepper(value: musicVolume, range: 0...100, step: 10, format: Self.percent) { [weak self] value in
                          self?.preferences.musicVolume = value
                      }),
-            PanelRow(id: "vibration", title: TU.text(.controllerVibration), detail: TU.text(.controllerVibrationDetail), symbol: "gamecontroller",
-                     kind: .toggle(preferences.controllerVibration ?? true) { [weak self] value in
-                         self?.preferences.controllerVibration = value ? nil : false
-                         // Turned on from the pad: a pulse at once says what it feels like.
-                         if value { Feel.shared.vibrate(.select) }
-                     }),
+            Self.settingsSection("behaviour-playing", T.text(.settingsSectionWhilePlaying)),
             PanelRow(id: "hide", title: T.text(.hideWhilePlaying), symbol: "eye.slash", kind: .toggle(preferences.hideWhilePlaying) { [weak self] value in self?.preferences.hideWhilePlaying = value }),
             PanelRow(id: "hiddenTrophies", title: T.text(.alwaysShowHiddenTrophies), detail: T.text(.alwaysShowHiddenTrophiesDetail), symbol: "trophy",
                      kind: .toggle(preferences.alwaysShowHiddenTrophies == true) { [weak self] value in self?.preferences.alwaysShowHiddenTrophies = value ? true : nil }),
+            PanelRow(id: "pauseOnMenu", title: TH.text(.pauseOnMenu), detail: TH.text(.pauseOnMenuDetail), symbol: "pause.circle",
+                     kind: .toggle(preferences.pauseOnMenu ?? true) { [weak self] value in self?.preferences.pauseOnMenu = value ? nil : false }),
+            Self.settingsSection("behaviour-social", T.text(.settingsSectionSocial)),
             PanelRow(id: "discord", title: T.text(.discordPresence), detail: T.text(.discordPresenceDetail), symbol: "person.2.wave.2", kind: .toggle(preferences.discordPresence ?? true) { [weak self] value in
                 self?.preferences.discordPresence = value
                 if value { self?.discordOn() } else { self?.discordOff() }
@@ -350,6 +363,7 @@ extension AppModel {
                          self?.preferences.discordJoin = value ? nil : false
                          self?.updateDiscord()
                      }),
+            Self.settingsSection("behaviour-recording", T.text(.settingsSectionRecording)),
             PanelRow(id: "clips", title: T.text(.clips), detail: T.format(.clipsDetail, clipSeconds), symbol: "record.circle", kind: .toggle(preferences.clips == true) { [weak self] value in
                 self?.clipsChanged(value)
             }),
@@ -357,8 +371,7 @@ extension AppModel {
                      kind: .choice(options: ReplayBudget.lengths.map(TH.length), selected: ReplayBudget.lengths.firstIndex(of: clipSeconds) ?? 1) { [weak self] index in
                          self?.setClipLength(ReplayBudget.lengths[index])
                      }),
-            PanelRow(id: "pauseOnMenu", title: TH.text(.pauseOnMenu), detail: TH.text(.pauseOnMenuDetail), symbol: "pause.circle",
-                     kind: .toggle(preferences.pauseOnMenu ?? true) { [weak self] value in self?.preferences.pauseOnMenu = value ? nil : false }),
+            Self.settingsSection("behaviour-sync", T.text(.settingsSectionSync)),
         ] + saveSyncRows() + [
             PanelRow(id: "checkUpdates", title: T.text(.checkUpdates), detail: T.text(.checkUpdatesDetail), symbol: "arrow.down.circle", kind: .toggle(preferences.checkUpdates ?? true) { [weak self] value in
                 self?.preferences.checkUpdates = value
@@ -367,10 +380,9 @@ extension AppModel {
         ]
         // Now playing, after Discord's two rows, as on Windows and Linux.
         if let discord = behaviour.firstIndex(where: { $0.id == "discordJoin" }) { behaviour.insert(contentsOf: nowPlayingSettingsRows(), at: discord + 1) }
+        // An installed Rosetta needs no row: the setting is only the way to install it.
         if rosettaMissing {
             behaviour.append(PanelRow(id: "rosetta", title: T.text(.rosettaInstall), detail: T.text(.rosettaMissing), symbol: "cpu", kind: .action(destructive: false) { [weak self] in self?.installRosetta() }))
-        } else {
-            behaviour.append(PanelRow(id: "rosetta", title: T.text(.rosettaInstalled), symbol: "checkmark.seal", kind: .info("")))
         }
 
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
@@ -426,50 +438,64 @@ extension AppModel {
         about.append(PanelRow(id: "quit", title: T.text(.quit), symbol: "power", kind: .action(destructive: true) { NSApp.terminate(nil) }))
 
         var advanced: [PanelRow] = [
+            Self.settingsSection("advanced-screenshots", T.text(.screenshots)),
             PanelRow(id: "screenshots", title: T.text(.screenshotsFolder), detail: screenshotsFolder.abbreviatedPath, symbol: "camera", kind: .action(destructive: false) { [weak self] in self?.chooseScreenshotsFolder() }),
-            PanelRow(id: "showScreenshots", title: T.text(.showScreenshots), symbol: "photo.on.rectangle.angled", kind: .action(destructive: false) { [weak self] in self?.showScreenshots() }),
-            PanelRow(id: "screenshotsHint", title: T.text(.screenshotsHint), kind: .info("")),
+            PanelRow(id: "showScreenshots", title: T.text(.showScreenshots), detail: T.text(.screenshotsHint), symbol: "photo.on.rectangle.angled", kind: .action(destructive: false) { [weak self] in self?.showScreenshots() }),
+            Self.settingsSection("advanced-phone", T.text(.phones)),
+            // The phone server, and where a phone without Bonjour finds it, as on Windows and Linux.
+            PanelRow(id: "phoneServer", title: T.text(.phoneServer), detail: T.text(.phoneServerDetail), symbol: "iphone.gen3.radiowaves.left.and.right",
+                     kind: .toggle(phoneServerOn) { [weak self] value in self?.setPhoneServer(value) }),
         ]
-        // The phone server, and where a phone without Bonjour finds it, as on Windows and Linux.
-        advanced.append(PanelRow(id: "phoneServer", title: T.text(.phoneServer), detail: T.text(.phoneServerDetail), symbol: "iphone.gen3.radiowaves.left.and.right",
-                                 kind: .toggle(phoneServerOn) { [weak self] value in self?.setPhoneServer(value) }))
         if let port = remote?.controlPort {
             advanced.append(PanelRow(id: "phoneAddress", title: T.text(.phoneAddress), kind: .info("\(Host.current().localizedName ?? "Mac") · \(port)")))
         }
-        advanced.append(PanelRow(id: "phones", title: T.text(.phones), kind: .info(phones.isEmpty ? T.text(.phonesNone)
-            : connectedPhones.isEmpty ? "" : T.format(.phonesConnectedCount, connectedPhones.count))))
-        for device in phones {
-            let online = connectedPhones.contains(device.id)
-            // The device's kind before its name; whether it is connected now is said under it.
-            advanced.append(PanelRow(id: "phone-" + device.id, title: AppModel.phoneTitle(device.name), detail: T.text(online ? .phoneRemoveOnline : .phoneRemove),
-                                     symbol: AppModel.phoneSymbol(device.name), kind: .action(destructive: true) { [weak self] in
-                self?.removePhone(device.id)
-            }))
+        if phones.isEmpty {
+            // Only with the server on is there a phone list to talk about.
+            if phoneServerOn { advanced.append(PanelRow(id: "phones", title: T.text(.phonesNone), kind: .info(""))) }
+        } else {
+            advanced.append(PanelRow(id: "phones", title: T.text(.phones), detail: T.format(.phonesConnectedCount, connectedPhones.count), kind: .info(""), section: true))
+            for device in phones {
+                let online = connectedPhones.contains(device.id)
+                // The device's kind before its name; whether it is connected now is said under it.
+                advanced.append(PanelRow(id: "phone-" + device.id, title: AppModel.phoneTitle(device.name), detail: T.text(online ? .phoneRemoveOnline : .phoneRemove),
+                                         symbol: AppModel.phoneSymbol(device.name), kind: .action(destructive: true) { [weak self] in
+                    self?.removePhone(device.id)
+                }))
+            }
         }
         if phoneServerOn { advanced += browserPlayRows() }
 
+        // Five groups instead of one long list: the account and what Concordia adds, the play
+        // settings, how the launcher looks, and the system underneath.
+        let groupConcordia = "Concordia"
+        let groupPlay = T.text(.settingsGroupPlay)
+        let groupAppearance = T.text(.appearance)
+        let groupSystem = T.text(.settingsGroupSystem)
         var categories = [
-            PanelCategory(id: "profiles", title: TPro.text(.profilesCategory), symbol: "person.crop.circle", rows: profileRows()),
-            PanelCategory(id: "appearance", title: T.text(.appearance), symbol: "paintbrush", rows: appearance),
-            PanelCategory(id: "library", title: T.text(.storage), symbol: "square.grid.2x2", rows: library),
-            PanelCategory(id: "language", title: T.text(.language), symbol: "globe", rows: [language]),
-            PanelCategory(id: "behaviour", title: T.text(.behaviour), symbol: "slider.horizontal.3", rows: behaviour),
-            PanelCategory(id: "power", title: TPow.text(.title), symbol: "battery.75percent", rows: powerRows()),
-            PanelCategory(id: "controllers", title: TP.text(.title), symbol: "gamecontroller", rows: controllerRows()),
-            PanelCategory(id: "display", title: T.text(.displayDefaults), symbol: "macwindow", rows: displayDefaultRows()),
-            PanelCategory(id: "presets", title: TPresets.text(.title), symbol: "dial.medium", rows: gamePresetRows()),
-            PanelCategory(id: "shortcuts", title: TH.text(.shortcuts), symbol: "command", rows: shortcutRows()),
-            PanelCategory(id: "together", title: "Concordia", symbol: "person.2.circle", rows: togetherRows()),
-            PanelCategory(id: "broadcast", title: TB.text(.title), symbol: "dot.radiowaves.left.and.right", rows: broadcastSettingsRows()),
-            PanelCategory(id: "engine", title: TE.text(.engineTitle), symbol: "gearshape.2", rows: engineRows()),
-            PanelCategory(id: "advanced", title: T.text(.advanced), symbol: "wrench.and.screwdriver", rows: advanced),
-            PanelCategory(id: "steam", title: TSteam.text(.title), symbol: "gamecontroller.fill", rows: steamRows()),
-            // Players rarely need the system fonts: they come last, just before About.
-            PanelCategory(id: "fonts", title: TF.text(.title), symbol: "textformat", rows: fontRows()),
+            PanelCategory(id: "profiles", title: TPro.text(.profilesCategory), symbol: "person.crop.circle", rows: profileRows(), group: groupConcordia),
+            PanelCategory(id: "together", title: "Concordia", symbol: "person.2.circle", rows: togetherRows(), group: groupConcordia),
+            PanelCategory(id: "broadcast", title: TB.text(.title), symbol: "dot.radiowaves.left.and.right", rows: broadcastSettingsRows(), group: groupConcordia),
+            PanelCategory(id: "library", title: T.text(.storage), symbol: "square.grid.2x2", rows: library, group: groupPlay),
+            PanelCategory(id: "display", title: T.text(.displayDefaults), symbol: "macwindow", rows: displayDefaultRows(), group: groupPlay),
+            PanelCategory(id: "presets", title: TPresets.text(.title), symbol: "dial.medium", rows: gamePresetRows(), group: groupPlay),
+            PanelCategory(id: "controllers", title: TP.text(.title), symbol: "gamecontroller", rows: controllerRows(), group: groupPlay),
+            PanelCategory(id: "steam", title: TSteam.text(.title), symbol: "gamecontroller.fill", rows: steamRows(), group: groupPlay),
+            PanelCategory(id: "appearance", title: T.text(.appearance), symbol: "paintbrush", rows: appearance, group: groupAppearance),
+            // Players rarely need the system fonts: beside Appearance, not last.
+            PanelCategory(id: "fonts", title: TF.text(.title), symbol: "textformat", rows: fontRows(), group: groupAppearance),
+            PanelCategory(id: "behaviour", title: T.text(.behaviour), symbol: "slider.horizontal.3", rows: behaviour, group: groupSystem),
+            PanelCategory(id: "power", title: TPow.text(.title), symbol: "battery.75percent", rows: powerRows(), group: groupSystem),
+            PanelCategory(id: "shortcuts", title: TH.text(.shortcuts), symbol: "command", rows: shortcutRows(), group: groupSystem),
+            PanelCategory(id: "engine", title: TE.text(.engineTitle), symbol: "gearshape.2", rows: engineRows(), group: groupSystem),
+            PanelCategory(id: "advanced", title: T.text(.advanced), symbol: "wrench.and.screwdriver", rows: advanced, group: groupSystem),
             PanelCategory(id: "about", title: T.text(.about), symbol: "info.circle", rows: about),
         ]
-        // Settings › Emulators while Emulator games is on, before About, as on Windows and Linux.
-        if listsRetroGames { categories.insert(standaloneEmulatorSettings(), at: categories.count - 1) }
+        // Settings › Emulators while Emulator games is on, among the play settings.
+        if listsRetroGames {
+            var emulators = standaloneEmulatorSettings()
+            emulators.group = groupPlay
+            categories.insert(emulators, at: categories.firstIndex { $0.id == "appearance" } ?? categories.count)
+        }
         return categories
     }
 
@@ -1105,6 +1131,29 @@ struct OnlineNowLine: View {
     }
 }
 
+/// Settings' sidebar geometry: one place for the category rows and the tests that follow the
+/// selection through them.
+enum SettingsSidebarLayout {
+    static let top: CGFloat = 4
+    static let rowHeight: CGFloat = 52
+    static let rowSpacing: CGFloat = 8
+    static let groupLabelHeight: CGFloat = 15
+    static let groupTop: CGFloat = 18
+    static let groupGap: CGFloat = 4
+
+    /// The top of category `index`'s row from the top of the list, before scaling.
+    static func top(of index: Int, categories: [PanelCategory]) -> CGFloat {
+        var y = top
+        for i in 0...index {
+            if !categories[i].group.isEmpty && (i == 0 || categories[i - 1].group != categories[i].group) {
+                y += (i == 0 ? 0 : groupTop) + groupLabelHeight + groupGap
+            }
+            if i < index { y += rowHeight + rowSpacing }
+        }
+        return y
+    }
+}
+
 /// The settings screen: categories on the left, their rows on the right.
 struct SettingsPanel: View {
     var title = T.text(.settings)
@@ -1131,18 +1180,19 @@ struct SettingsPanel: View {
                 }
                 if let live { OnlineNowLine(text: live).padding(.top, 4 * scale).padding(.bottom, 26 * scale) }
                 if searchable {
-                    SettingsSearchField().padding(.top, -12 * scale).padding(.bottom, 8 * scale)
+                    SettingsSearchField().padding(.top, 8 * scale).padding(.bottom, 14 * scale)
                 }
                 if previewRender {
                     categoryRows(categories)
+                        .padding(.vertical, SettingsSidebarLayout.top * scale)
                     Spacer()
                 } else {
-                    // Seventeen categories and the search field are taller than a small window:
-                    // the list scrolls, keeping the selected category in view.
+                    // The groups and their categories are taller than a small window: the list
+                    // scrolls, keeping the selected category in view.
                     ScrollViewReader { proxy in
                         ScrollView(.vertical, showsIndicators: false) {
-                            VStack(alignment: .leading, spacing: 6 * scale) { categoryRows(categories) }
-                                .padding(.vertical, 4 * scale)
+                            VStack(alignment: .leading, spacing: 0) { categoryRows(categories) }
+                                .padding(.vertical, SettingsSidebarLayout.top * scale)
                         }
                         // By the category, not its place: a search that leaves other categories
                         // moves the list too. To the middle, as every other list does (the ends
@@ -1162,9 +1212,31 @@ struct SettingsPanel: View {
             .frame(width: 330 * scale)
             .padding(.trailing, 36 * scale)
             if let current {
-                RowList(rows: current.rows, focusedRow: model.panelInRows ? model.focusedRow(in: current.rows) : nil)
-                    .id(current.id + (searchable ? "?" + model.settingsQuery : ""))
-                    .transition(.opacity.combined(with: .offset(x: 18 * scale)))
+                VStack(alignment: .leading, spacing: 0) {
+                    if !current.group.isEmpty {
+                        Text(current.group.uppercased())
+                            .font(.display(11.5 * scale, .semibold))
+                            .tracking(1.3 * scale)
+                            .foregroundStyle(.white.opacity(0.38))
+                            .padding(.bottom, 7 * scale)
+                    }
+                    HStack(spacing: 12 * scale) {
+                        Image(systemName: current.symbol)
+                            .font(.system(size: 20 * scale, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.7))
+                            .frame(width: 26 * scale)
+                        Text(current.title)
+                            .font(.display(27 * scale, .medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .padding(.bottom, 16 * scale)
+                    RowList(rows: current.rows, focusedRow: model.panelInRows ? model.focusedRow(in: current.rows) : nil)
+                }
+                .frame(maxHeight: .infinity, alignment: .topLeading)
+                .id(current.id + (searchable ? "?" + model.settingsQuery : ""))
+                .transition(.opacity.combined(with: .offset(x: 18 * scale)))
             } else if searchable, !model.settingsQuery.isEmpty {
                 VStack(spacing: 14 * scale) {
                     Image(systemName: "magnifyingglass").font(.system(size: 30 * scale, weight: .light)).foregroundStyle(.white.opacity(0.45))
@@ -1186,6 +1258,19 @@ struct SettingsPanel: View {
 
     @ViewBuilder private func categoryRows(_ categories: [PanelCategory]) -> some View {
         ForEach(Array(categories.enumerated()), id: \.element.id) { index, category in
+            // A group's name over its first category, so the list reads as a few sections.
+            if !category.group.isEmpty, index == 0 || categories[index - 1].group != category.group {
+                Text(category.group.uppercased())
+                    .font(.display(11.5 * scale, .semibold))
+                    .tracking(1.3 * scale)
+                    .foregroundStyle(.white.opacity(0.36))
+                    .padding(.leading, 18 * scale)
+                    .frame(height: SettingsSidebarLayout.groupLabelHeight * scale, alignment: .bottomLeading)
+                    .padding(.top, (index == 0 ? 0 : SettingsSidebarLayout.groupTop) * scale)
+                    .padding(.bottom, SettingsSidebarLayout.groupGap * scale)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+            }
             let selected = index == model.panelCategory
             let focused = selected && !model.panelInRows && !(searchable && model.settingsSearchFocused)
             HStack(spacing: 14 * scale) {
@@ -1195,7 +1280,8 @@ struct SettingsPanel: View {
             }
             .foregroundStyle(focused ? Color.black : .white.opacity(selected ? 1 : 0.7))
             .padding(.horizontal, 18 * scale)
-            .frame(height: 52 * scale)
+            .frame(height: SettingsSidebarLayout.rowHeight * scale)
+            .padding(.bottom, SettingsSidebarLayout.rowSpacing * scale)
             .background(FocusFill(RoundedRectangle(cornerRadius: 12 * scale, style: .continuous), focused: focused, idle: Color.white.opacity(selected ? 0.12 : 0), rim: selected))
             .contentShape(Rectangle())
             .id("category-" + category.id)
@@ -1341,12 +1427,13 @@ struct RowList: View {
     }
 
     private var content: some View {
-        VStack(spacing: 8 * scale) {
+        VStack(spacing: 10 * scale) {
             ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                 RowView(row: row, focused: focusedRow == index, editing: focusedRow == index && model.rowEditor.isEditing(row.id))
                     .id(row.id)
                     .hoverTick("row-\(row.id)")
                     .onTapGesture {
+                        guard !row.section else { return }
                         if model.overlayHasCategories { model.panelInRows = true }
                         model.settingsSearchFocused = false
                         model.settingsTyping = false
@@ -1366,7 +1453,7 @@ struct RowList: View {
     /// How far the list scrolls to bring the focused row to the middle, from the usual row height.
     private func previewShift(_ height: CGFloat) -> CGFloat {
         guard let focusedRow else { return 0 }
-        let row = 66 * scale
+        let row = 70 * scale
         let total = CGFloat(rows.count) * row + 12 * scale
         return min(max(0, (CGFloat(focusedRow) + 0.5) * row + 6 * scale - height / 2), max(0, total - height))
     }
@@ -1419,7 +1506,25 @@ struct RowView: View {
     @Environment(\.scale) private var scale
     @Environment(\.previewRender) private var previewRender
 
+    @ViewBuilder
     var body: some View {
+        if row.section {
+            Text(row.title.uppercased())
+                .font(.display(12 * scale, .semibold))
+                .tracking(1.2 * scale)
+                .foregroundStyle(.white.opacity(0.45))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 18 * scale)
+                .padding(.top, 12 * scale)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(row.title)
+                .accessibilityAddTraits(.isHeader)
+        } else {
+            content
+        }
+    }
+
+    private var content: some View {
         let foreground: Color = focused ? .black : .white
         HStack(spacing: 14 * scale) {
             if let picture = row.picture, let image = NSImage(data: picture) {
