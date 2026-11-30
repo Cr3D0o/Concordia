@@ -95,6 +95,6 @@ pure-Rust backend, for reading zlib payload streams.
   All 1,262 RBF0 streams decode and 2,217 of the 2,241 PSIN streams reach `CHKS`/end-of-file; the
   remaining 24 PSIN section chains end before `CHKS` and their next aligned chunk is not the rest of
   the chain. All 1,012 PSIN files in `script.rpf` decode. `common.rpf` yields 257 XML documents
-  (40.6 MiB, all well-formed); 128 further streams are mid-document XML/text fragments whose start
-  is not adjacent, so they are not stitched into a guessed document.
+  (40.6 MiB, all well-formed); the remaining 128 streams are mid-document fragments or binary
+  data whose start is not adjacent, so they are not stitched into a guessed document.
 - Formats are in `docs/supported-formats.md`; sources and uncertainties in `docs/research.md`.

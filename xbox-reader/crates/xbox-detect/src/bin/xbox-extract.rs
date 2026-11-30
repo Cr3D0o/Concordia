@@ -1,8 +1,8 @@
 //! `xbox-extract <archive.rpf> --out DIR`: decodes the carved resources of one RPF9 archive
 //! into files. Graphics pages become OBJ meshes named from the drawable's recovered
-//! `name.#dr` string, `RBF0` resources become XML, `PSIN` files become section/schema dumps and
-//! PRD0 type 0x7A meta resources become structural dumps. Everything written is recorded in
-//! `manifest.tsv`.
+//! `name.#dr` string, `RBF0` resources become XML, `PSIN` files become section/schema dumps,
+//! PRD0 type 0x7A meta resources become structural dumps and XML/text resources are reassembled
+//! from their 64 KiB parts. Everything written is recorded in `manifest.tsv`.
 
 use binary_reader::BinaryReader;
 use std::collections::{BTreeMap, HashMap};
@@ -231,8 +231,10 @@ fn joined(
 
 /// A stream that begins an XML document (with or without a UTF-8 byte order mark).
 fn xml_start(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"<?xml")
-        || bytes.starts_with(&[0xEF, 0xBB, 0xBF, b'<', b'?', b'x', b'm', b'l'])
+    bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(bytes)
+        .starts_with(b"<?xml")
 }
 
 fn main() -> ExitCode {

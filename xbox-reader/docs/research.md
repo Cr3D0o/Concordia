@@ -98,7 +98,7 @@ Measured on `data.rpf` after carving:
 - **Names.** Drawable system pages carry lowercase `name.#dr` strings (also `.#td`, `.#dd`, `.#ft`).
   A full scan finds 3,175 matches and 2,922 distinct names, all in `other` streams. Each system page
   is stored immediately before its graphics page (for example system page `0x9CC010` and graphics
-  page `0x9CCAB0`), so a graphics page can be exported under its authored name: 2,661 of the 2,671
+  page `0x9CCAB0`), so a graphics page can be exported under its authored name: 2,664 of the 2,672
   exported meshes carry one. A resource without a name is written under its stream offset.
 - **PRD0 meta resources (type 0x7A).** All 15,767 page-directory streams parse. The 0x60-byte header
   holds a 0x50000000-based page-map pointer and struct/enum/block table pointers; tables are 32-byte
@@ -141,17 +141,21 @@ Sources: https://github.com/TrinitronClient/GTA6-Asset-Info/blob/main/formats/02
   exports 2,672 meshes (2,664 named), recovering three named pages and dropping two unnamed chance
   pages that the old greedy scan had accepted.
 - **XML reassembly.** `common.rpf` has 954 zlib streams and 257 XML starts. Chaining each start
-  through full 64 KiB parts yields 257 documents covering 809 streams, 40.6 MiB total; all 257 parse
+  through full 64 KiB parts yields 257 documents covering 826 streams, 40.6 MiB total; all 257 parse
   with Python's `ElementTree`. The other 128 streams are mid-document XML/text fragments or binary
   data whose start is not adjacent, so they are left as raw streams rather than stitched wrongly.
 - **Real-file validation.** `xbox-inspect` was run on files from the package: `gameos.xvd` (XVD,
   High), `Bink2Scarlett.dll` and `Catalog000.bin` (PE, High, import/runtime assessment),
-  `resources.pri` (PRI, Medium), `MicrosoftGame.Config` and `layout_3202719e-...-xs.xml` (XML,
-  Medium), `xbs_logo_150.png` (PNG, Medium), `microsoft_gameconfig.bin` (REGF, Medium),
+  `resources.pri` (PRI, Medium), `MicrosoftGame.Config` and a `layout_*_xs.xml` file (XML, Medium),
+  `xbs_logo_150.png` (PNG, Medium), `microsoft_gameconfig.bin` (REGF, Medium),
   `common.rpf`, `textures.rpf` and `appdata0.rpf` (RPF9, High; all 8 structural checks).
 - **Unresolved stream-count gap.** This walk finds 28,358 zlib streams in `data.rpf`; the published
   count is 28,509. The 151-stream difference is not explained by anything measured and is recorded
   as unresolved rather than adjusted to match.
+- **CLI re-checks without the drive.** After the external volume unmounted, the standalone
+  `--offset` PSIN path and `--yaw`/`--pitch` rendering were run against synthetic RPF9 archives: the
+  PSIN decoded with all six sections, and the two camera settings produced different PNGs. The real
+  archives were not re-run for these two paths.
 
 ## PortWatch toolkit (https://portwatch-vi.xyz/)
 
