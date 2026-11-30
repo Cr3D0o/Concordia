@@ -255,7 +255,7 @@ pub fn functions<S: Read + Seek>(
                 } else {
                     unreadable += 1;
                 }
-                at += entry_size as u64;
+                at += entry_size;
             }
             if names.len() + ordinals + unreadable == MAX_THUNKS {
                 truncated = true;

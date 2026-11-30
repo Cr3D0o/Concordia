@@ -97,16 +97,14 @@ impl Carve {
         kinds
     }
 
-    /// Splits the index into maximal zero-gap runs. Most runs are one stored resource, but two
-    /// resources can also be stored back to back without padding, so a decoder should stop as
-    /// soon as its own format parses and not assume the whole run belongs to it.
+    /// Splits the index into maximal continuation runs. Most runs are one stored resource, but two
+    /// resources can also be stored back to back, so a decoder should stop as soon as its own
+    /// format parses and not assume the whole run belongs to it.
     pub fn resources(&self) -> Vec<Resource> {
         let mut resources = Vec::new();
         let mut first = 0;
         for index in 1..=self.streams.len() {
-            let joined = index < self.streams.len()
-                && self.streams[index].offset
-                    == self.streams[index - 1].offset + self.streams[index - 1].stored;
+            let joined = index < self.streams.len() && continues(&self.streams, index - 1);
             if !joined {
                 if index > first {
                     resources.push(Resource {
@@ -456,6 +454,18 @@ pub fn inflate_run<S: Read + Seek>(
     Ok(Some(joined))
 }
 
+/// Whether the stream after `index` is a continuation of it: it starts on the 16-byte boundary
+/// after the stream's stored bytes and is not itself a resource head. RPF9 chains its 64 KiB
+/// parts this way, with the bytes between parts zero-filled; joining on an exact zero gap misses
+/// every part whose compressed size is not already 16-byte aligned.
+pub fn continues(streams: &[Stream], index: usize) -> bool {
+    let Some(next) = streams.get(index + 1) else {
+        return false;
+    };
+    let end = streams[index].offset + streams[index].stored;
+    next.offset == (end + 15) & !15 && next.kind == "other"
+}
+
 /// Opens `path` read-only and carves its top-level RPF9 payload. `Ok(None)` when it is not RPF9.
 pub fn carve_path(path: &Path, max_bytes: u64) -> Result<Option<Carve>, ReadError> {
     let mut reader = BinaryReader::open(path)?;
@@ -565,6 +575,32 @@ mod tests {
             .unwrap()
             .expect("both streams");
         assert_eq!(joined, b"helloworld!!!");
+    }
+
+    #[test]
+    fn a_continuation_starts_on_the_next_16_byte_boundary() {
+        let stream = |offset, stored, kind| Stream {
+            offset,
+            stored,
+            inflated: 0,
+            kind,
+        };
+        let aligned = [
+            stream(0x100, 0x12, "mesh blob"),
+            stream(0x120, 0x10, "other"),
+        ];
+        assert!(continues(&aligned, 0));
+        let overlapping = [
+            stream(0x100, 0x12, "mesh blob"),
+            stream(0x112, 0x10, "other"),
+        ];
+        assert!(!continues(&overlapping, 0));
+        let head = [
+            stream(0x100, 0x10, "mesh blob"),
+            stream(0x110, 0x10, "PSIN"),
+        ];
+        assert!(!continues(&head, 0));
+        assert!(!continues(&head, 1));
     }
 
     #[test]

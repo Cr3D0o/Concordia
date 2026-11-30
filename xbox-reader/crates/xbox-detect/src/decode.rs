@@ -184,7 +184,13 @@ pub fn graphics_page(bytes: &[u8]) -> Vec<PageMesh> {
                 continue;
             }
         }
-        at += 4;
+        // The vertex blobs are contiguous and 16-byte aligned; the first thing that is not a
+        // blob is the index buffer, whose bytes may contain a chance `0x4042` further on.
+        if blobs.is_empty() {
+            at += 4;
+        } else {
+            break;
+        }
     }
     let Some((_, last_end)) = blobs.last() else {
         return Vec::new();
@@ -274,13 +280,13 @@ fn meshlets_at(
         }
         let start = records[meshlet].0;
         let mut triangle = [0u32; 3];
-        for corner in 0..3 {
+        for (corner, vertex) in triangle.iter_mut().enumerate() {
             let local = ((word >> (7 * corner)) & 0x7F) as u64;
             let entry = start + local;
             if entry >= remap_count as u64 {
                 return None;
             }
-            triangle[corner] = remapped[entry as usize];
+            *vertex = remapped[entry as usize];
         }
         if triangle[0] == triangle[1] || triangle[1] == triangle[2] || triangle[0] == triangle[2] {
             continue;

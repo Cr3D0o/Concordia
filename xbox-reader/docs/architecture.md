@@ -1,21 +1,48 @@
 # Architecture
 
-    xbox-inspect (CLI)  ->  xbox-detect  ->  binary-reader  ->  file (read-only)
+    xbox-inspect  xbox-scan  xbox-stream  xbox-render  xbox-extract   (CLI)
+          \          |          |            |            /
+           +---------+----------+------------+-----------+
+                                  |
+                             xbox-detect
+                                  |
+                            binary-reader
+                                  |
+                             file (read-only)
 
 - `binary-reader`: every read is bounds-checked with checked arithmetic; only requested bytes are read; no write API.
   Refuses anything that is not a regular file (checked before opening, so a pipe cannot hang it).
 - `xbox-detect`: one function per format (`Detector`), listed in `formats::detectors()`. Each returns the fields it
   read, the checks it ran, and notes about assumptions. Confidence: High = signature and all checks; Medium = signature
   only or a failed check, or an unverified layout; Low = a very weak signature.
+- `carve`: walks the RPF9 payload, inflates each zlib stream and records `offset`, `stored`, `inflated` and `kind`.
+  A resource stored in 64 KiB parts continues at the next 16-byte boundary after the previous part's stored bytes
+  (`carve::continues`); the 0–15 bytes between parts are zero padding. Joining on an exact zero gap misses every part
+  whose compressed size is not already 16-byte aligned.
+- `decode`: pure functions over inflated bytes (`graphics_page` for `0x4042` mesh blobs and their meshlet index
+  buffers, `rbf0` for binary XML). They do not read files and are tested with synthetic fixtures.
+- `asset`: resource-level recovery and text output: drawable names, OBJ, PRD0 meta dumps, PSIN dumps, system-page
+  detection.
+- Commands: `xbox-inspect` identifies one or more files; `xbox-scan` walks a folder and can carve archives;
+  `xbox-stream` decodes one resource by kind or offset; `xbox-render` rasterises one page to PNG; `xbox-extract`
+  decodes a whole archive into a directory plus `manifest.tsv`.
 
 ## Decisions
 
 - Two crates, not seven. `xbox-metadata`, `xbox360-metadata` and `xvd-metadata` split off when there is metadata to
   parse (Phase 2); integrity checks live with each detector until they are shared.
-- No dependencies yet. `unsafe` is forbidden for the workspace.
-- Swift bridge: not chosen. The Rust core works on its own first; UniFFI and a C interface are compared in Phase 3.
+- One dependency: `flate2` with its pure-Rust backend for zlib payload streams. `unsafe` is forbidden for the workspace.
+- No GUI. The Rust core is usable from the command line; a graphical browser is not needed to read or extract assets.
+- Decoders reject truncated or foreign input instead of guessing. Multi-chunk resources are joined only while the
+  decoder still reports truncation/incompleteness, so a following unrelated stream is not absorbed.
 
 ## Known limits
 
+- The RPF9 table of contents is enciphered; names, extents and the directory tree are unavailable. This is why
+  multi-chunk resources are joined by adjacency and why 24 PSIN files remain incomplete rather than being resolved
+  through the archive index.
+- Raw-deflate bodies (no zlib header) are not carved. A nested RPF9 archive stored raw in the payload is covered by
+  the flat stream walk, but a nested archive that is itself inflated is not recursively walked.
 - A file replaced between the type check and the open is not guarded against beyond a second check on the open handle.
 - Only one disc partition layout is reported per image, and FATX only at the start of a file.
+- Textures, audio and video are identified but not decoded; no TTDB/BCn/BCPack or Bink/AWC decoder exists.

@@ -13,11 +13,12 @@ use xbox_detect::carve::{self, Stream};
 use xbox_detect::decode;
 
 const USAGE: &str = "usage: xbox-extract <archive.rpf> --out DIR [--limit BYTES]
-                     [--max-bytes N] [--only mesh,rbf0,psi,meta,raw]
+                     [--max-bytes N] [--only mesh,rbf0,psi,meta,xml,raw]
   --out DIR        directory to write decoded files and manifest.tsv
   --limit N        carve only N compressed payload bytes (0 or omitted: the whole payload)
   --max-bytes N    stop after writing roughly N decoded bytes
-  --only KINDS     comma-separated subset of mesh, rbf0, psi, meta, raw (default: all but raw)";
+  --only KINDS     comma-separated subset of mesh, rbf0, psi, meta, xml, raw
+                   (default: all but raw)";
 
 /// A single resource is never inflated past this; the largest real page is a few MiB.
 const MAX_RESOURCE: u64 = 256 << 20;
@@ -73,6 +74,7 @@ struct Options {
     rbf0: bool,
     psi: bool,
     meta: bool,
+    xml: bool,
     raw: bool,
 }
 
@@ -83,6 +85,7 @@ impl Options {
             rbf0: true,
             psi: true,
             meta: true,
+            xml: true,
             raw: false,
         }
     }
@@ -92,9 +95,10 @@ impl Options {
         for kind in kinds.split(',').map(str::trim) {
             match kind {
                 "mesh" | "meshes" => self.mesh = true,
-                "rbf0" | "xml" => self.rbf0 = true,
+                "rbf0" => self.rbf0 = true,
                 "psi" | "psin" => self.psi = true,
                 "meta" => self.meta = true,
+                "xml" => self.xml = true,
                 "raw" => self.raw = true,
                 "all" => *self = Options::all(),
                 _ => return false,
@@ -199,7 +203,7 @@ fn inflate(
     carve::inflate_stream(reader, stream, MAX_RESOURCE).map_err(|error| error.to_string())
 }
 
-/// Inflates `head`, then appends zero-gap continuation chunks while `stop` says so.
+/// Inflates `head`, then appends 16-byte-aligned continuation chunks while `stop` says so.
 fn joined(
     reader: &mut BinaryReader<std::fs::File>,
     streams: &[Stream],
@@ -211,14 +215,8 @@ fn joined(
         None => return Ok((Vec::new(), 1)),
     };
     let mut chunk = head;
-    while merge(&bytes) {
+    while merge(&bytes) && carve::continues(streams, chunk) {
         let next = chunk + 1;
-        if next >= streams.len()
-            || streams[next].offset != streams[chunk].offset + streams[chunk].stored
-            || streams[next].kind != "other"
-        {
-            break;
-        }
         match inflate(reader, &streams[next])? {
             Some(more) => bytes.extend_from_slice(&more),
             None => break,
@@ -229,6 +227,12 @@ fn joined(
         }
     }
     Ok((bytes, chunk - head + 1))
+}
+
+/// A stream that begins an XML document (with or without a UTF-8 byte order mark).
+fn xml_start(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"<?xml")
+        || bytes.starts_with(&[0xEF, 0xBB, 0xBF, b'<', b'?', b'x', b'm', b'l'])
 }
 
 fn main() -> ExitCode {
@@ -345,6 +349,51 @@ fn main() -> ExitCode {
             };
             chunks = joined;
             bytes
+        } else if stream.kind == "PSIN" && options.psi {
+            let (bytes, joined) = match joined(&mut reader, streams, index, |bytes| {
+                !asset::psin(bytes).is_some_and(|psin| psin.is_complete(bytes.len()))
+            }) {
+                Ok(result) => result,
+                Err(error) => {
+                    eprintln!("stream 0x{:X}: {error}", stream.offset);
+                    index += 1;
+                    continue;
+                }
+            };
+            chunks = joined;
+            bytes
+        } else if stream.kind == "XML" && options.xml {
+            // XML and text resources are stored as 64 KiB parts; a part that is not exactly
+            // 64 KiB ends the document. A following document starts with its own declaration.
+            let mut bytes = match inflate(&mut reader, stream) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => Vec::new(),
+                Err(error) => {
+                    eprintln!("stream 0x{:X}: {error}", stream.offset);
+                    index += 1;
+                    continue;
+                }
+            };
+            while bytes.len() % (64 << 10) == 0 && carve::continues(streams, index + chunks - 1) {
+                let next = index + chunks;
+                let more = match inflate(&mut reader, &streams[next]) {
+                    Ok(Some(more)) => more,
+                    Ok(None) => break,
+                    Err(error) => {
+                        eprintln!("stream 0x{:X}: {error}", streams[next].offset);
+                        break;
+                    }
+                };
+                if xml_start(&more) {
+                    break;
+                }
+                bytes.extend_from_slice(&more);
+                chunks += 1;
+                if bytes.len() as u64 >= MAX_RESOURCE {
+                    break;
+                }
+            }
+            bytes
         } else {
             match inflate(&mut reader, stream) {
                 Ok(Some(bytes)) => bytes,
@@ -362,6 +411,11 @@ fn main() -> ExitCode {
             continue;
         }
 
+        let names = if asset::is_system_page(&bytes) {
+            asset::names(&bytes)
+        } else {
+            Vec::new()
+        };
         let name = pending.take();
         let mut handled = false;
         if stream.kind == "mesh blob" && options.mesh {
@@ -412,7 +466,7 @@ fn main() -> ExitCode {
                 handled = true;
             }
         } else if stream.kind == "PSIN" && options.psi {
-            if let Some(psin) = asset::psin(&bytes) {
+            if let Some(psin) = asset::psin(&bytes).filter(|psin| psin.is_complete(bytes.len())) {
                 let text = psin.text();
                 if !output.room(text.len() as u64) {
                     output.stopped = true;
@@ -434,6 +488,19 @@ fn main() -> ExitCode {
                 }
                 handled = true;
             }
+        } else if xml_start(&bytes) && options.xml {
+            let stem = format!("{:08x}", stream.offset);
+            if !output.room(bytes.len() as u64) {
+                output.stopped = true;
+                break;
+            }
+            if let Err(error) =
+                output.write("xml", &stem, "xml", "xml", None, stream, chunks, &bytes)
+            {
+                eprintln!("{}: {error}", archive.display());
+                return ExitCode::FAILURE;
+            }
+            handled = true;
         } else if stream.kind == "RBF0" && options.rbf0 {
             if let Ok(tree) = decode::rbf0(&bytes) {
                 let text = tree.xml();
@@ -459,7 +526,7 @@ fn main() -> ExitCode {
             }
         }
         if !handled && options.raw && output.room(bytes.len() as u64) {
-            let stem = output.stem(None, stream.offset);
+            let stem = output.stem(names.first().map(String::as_str), stream.offset);
             if let Err(error) =
                 output.write("raw", &stem, "bin", "raw", None, stream, chunks, &bytes)
             {
@@ -467,11 +534,8 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        if asset::is_system_page(&bytes) {
-            let names = asset::names(&bytes);
-            if let Some(first) = names.first() {
-                pending = Some(first.clone());
-            }
+        if let Some(first) = names.first() {
+            pending = Some(first.clone());
         }
     }
 

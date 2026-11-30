@@ -1,19 +1,20 @@
 //! `xbox-stream <archive.rpf>`: carves an RPF9 payload, can write its stream index, and decodes
-//! the first mesh page (`0x4042` blobs with meshlet indices) or RBF0 resource it finds.
+//! one mesh page (`0x4042` blobs with meshlet indices), RBF0 resource or PSIN dump.
 
 use binary_reader::BinaryReader;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use xbox_detect::asset;
 use xbox_detect::carve::{self, Carve, Stream};
 use xbox_detect::decode;
 
 const USAGE: &str = "usage: xbox-stream <archive.rpf> [--index FILE] [--limit BYTES]
-                     [--first mesh|rbf0] [--mesh N] [--offset HEX] [--xml FILE]
+                     [--first mesh|rbf0|psin] [--mesh N] [--offset HEX] [--xml FILE]
   --index FILE   write the stream index (offset, stored, inflated, kind)
   --limit N      carve only N compressed payload bytes (0 or omitted: the whole payload)
-  --first KIND   decode the first graphics page or the first RBF0 resource
+  --first KIND   decode the first graphics page, RBF0 resource or PSIN file
   --mesh N       within a graphics page, decode blob N (default 0)
-  --offset HEX   decode the resource whose first stream is at this archive offset
+  --offset HEX   decode the mesh, RBF0 or PSIN whose first stream is at this archive offset
   --xml FILE     write the decoded RBF0 tree to FILE";
 
 const MAX_JOINED: u64 = 256 << 20;
@@ -250,16 +251,36 @@ fn main() -> ExitCode {
             Err(error) => println!("index error: {error}"),
         }
     }
-    let Some(kind) = first else {
-        return ExitCode::SUCCESS;
-    };
-    let wanted = match kind.as_str() {
-        "mesh" | "graphics" => "mesh blob",
-        "rbf0" => "RBF0",
-        _ => {
-            eprintln!("unknown stream kind {kind}; use mesh or rbf0");
-            return ExitCode::from(2);
+    let streams = &carved.streams;
+    let wanted = if let Some(kind) = first.as_deref() {
+        match kind {
+            "mesh" | "graphics" => "mesh blob",
+            "rbf0" => "RBF0",
+            "psin" => "PSIN",
+            _ => {
+                eprintln!("unknown stream kind {kind}; use mesh, rbf0 or psin");
+                return ExitCode::from(2);
+            }
         }
+    } else if let Some(offset) = offset {
+        match streams.iter().find(|stream| stream.offset == offset) {
+            Some(stream) if stream.kind == "mesh blob" => "mesh blob",
+            Some(stream) if stream.kind == "RBF0" => "RBF0",
+            Some(stream) if stream.kind == "PSIN" => "PSIN",
+            Some(stream) => {
+                eprintln!(
+                    "stream 0x{offset:X} is {}; use mesh, rbf0 or psin",
+                    stream.kind
+                );
+                return ExitCode::from(2);
+            }
+            None => {
+                eprintln!("no stream starts at 0x{offset:X}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        return ExitCode::SUCCESS;
     };
     let mut reader = match BinaryReader::open(&archive) {
         Ok(reader) => reader,
@@ -269,7 +290,6 @@ fn main() -> ExitCode {
         }
     };
     let mut decoded = false;
-    let streams = &carved.streams;
     for head in 0..streams.len() {
         if streams[head].kind != wanted {
             continue;
@@ -283,11 +303,7 @@ fn main() -> ExitCode {
             let mut last = head;
             let mut chunk = head;
             while chunk <= last {
-                if chunk > head
-                    && (streams[chunk].kind != "other"
-                        || streams[chunk].offset
-                            != streams[chunk - 1].offset + streams[chunk - 1].stored)
-                {
+                if chunk > head && !carve::continues(streams, chunk - 1) {
                     break;
                 }
                 let bytes = match carve::inflate_stream(&mut reader, &streams[chunk], 64 << 20) {
@@ -307,11 +323,7 @@ fn main() -> ExitCode {
                         break;
                     }
                     Err(decode::RbfError::Truncated) => {
-                        if last + 1 < streams.len()
-                            && streams[last + 1].kind == "other"
-                            && streams[last + 1].offset
-                                == streams[last].offset + streams[last].stored
-                        {
+                        if carve::continues(streams, last) {
                             last += 1;
                         }
                     }
@@ -325,23 +337,55 @@ fn main() -> ExitCode {
                 }
                 chunk += 1;
             }
+        } else if wanted == "PSIN" {
+            let mut joined = Vec::new();
+            let mut chunk = head;
+            loop {
+                match carve::inflate_stream(&mut reader, &streams[chunk], MAX_JOINED) {
+                    Ok(Some(bytes)) => joined.extend_from_slice(&bytes),
+                    Ok(None) => break,
+                    Err(error) => {
+                        eprintln!("stream 0x{:X}: {error}", streams[chunk].offset);
+                        break;
+                    }
+                }
+                if let Some(psin) = asset::psin(&joined) {
+                    if psin.is_complete(joined.len()) {
+                        println!(
+                            "\nPSIN 0x{:X}  {} chunks  {} bytes",
+                            streams[head].offset,
+                            chunk - head + 1,
+                            joined.len()
+                        );
+                        print!("{}", psin.text());
+                        decoded = true;
+                        break;
+                    }
+                }
+                if !carve::continues(streams, chunk) {
+                    eprintln!(
+                        "PSIN 0x{:X}: section chain still incomplete after {} bytes",
+                        streams[head].offset,
+                        joined.len()
+                    );
+                    break;
+                }
+                chunk += 1;
+                if joined.len() as u64 >= MAX_JOINED {
+                    break;
+                }
+            }
         } else {
-            // A graphics page is one run through its zero-gap continuation chunks; parse once
+            // A graphics page is one run through its 16-byte-aligned continuation chunks; parse once
             // the whole run is joined, because the first chunk can end after a complete blob.
             let mut last = head;
-            while last + 1 < streams.len()
-                && streams[last + 1].kind == "other"
-                && streams[last + 1].offset == streams[last].offset + streams[last].stored
-            {
+            while last + 1 < streams.len() && carve::continues(streams, last) {
                 last += 1;
             }
             let mut joined = Vec::new();
             let mut chunks = 0;
             for chunk in head..=last {
-                if chunk > head
-                    && streams[chunk].offset
-                        != streams[chunk - 1].offset + streams[chunk - 1].stored
-                {
+                if chunk > head && !carve::continues(streams, chunk - 1) {
                     break;
                 }
                 match carve::inflate_stream(&mut reader, &streams[chunk], MAX_JOINED) {
@@ -375,7 +419,7 @@ fn main() -> ExitCode {
         }
     }
     if !decoded {
-        eprintln!("no decodable {kind} stream found");
+        eprintln!("no decodable {wanted} stream found");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

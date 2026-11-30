@@ -383,7 +383,8 @@ pub struct PsinEnum {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Psin {
-    pub version: u32,
+    /// Type of the first block-table row (not a version): 22 is a u64 pool, 0x100 a hash.
+    pub first_block: u32,
     pub table_bytes: u32,
     pub sections: Vec<PsinSection>,
     pub structs: Vec<PsinStruct>,
@@ -405,7 +406,7 @@ pub fn psin(bytes: &[u8]) -> Option<Psin> {
     }
     let first = u32_be_at(bytes, 4)? as usize;
     let mut psin = Psin {
-        version: u32_at(bytes, 8)?,
+        first_block: u32_at(bytes, 8)?,
         table_bytes: u32_at(bytes, 12)?,
         ..Psin::default()
     };
@@ -525,13 +526,21 @@ pub fn psin(bytes: &[u8]) -> Option<Psin> {
 }
 
 impl Psin {
+    /// Whether the section chain reaches the end of the bytes exactly. A larger PSIN split
+    /// across 64 KiB streams is only complete once its last section ends at the joined end.
+    pub fn is_complete(&self, length: usize) -> bool {
+        self.sections
+            .last()
+            .is_some_and(|section| section.offset + section.total == length)
+    }
+
     /// A readable dump of the section chain and the schema tables.
     pub fn text(&self) -> String {
         let mut text = String::new();
         let _ = writeln!(
             text,
-            "PSIN v{}  first table {} bytes  {} sections  {} instance blocks",
-            self.version,
+            "PSIN first block type 0x{:08X}  first table {} bytes  {} sections  {} instance blocks",
+            self.first_block,
             self.table_bytes,
             self.sections.len(),
             self.instance_blocks
@@ -701,7 +710,7 @@ mod tests {
     #[test]
     fn decodes_the_psin_section_chain_and_schema_counts() {
         let file = psin(&psin_file()).expect("a PSIN file");
-        assert_eq!(file.version, 22);
+        assert_eq!(file.first_block, 22);
         assert_eq!(
             file.sections
                 .iter()
@@ -713,7 +722,15 @@ mod tests {
         assert_eq!(file.structs[0].size, 0x40);
         assert_eq!(file.structs[0].members.len(), 1);
         assert_eq!(file.instance_blocks, 2);
-        assert!(file.text().contains("PSIN v22"));
+        assert!(file.text().contains("PSIN first block type 0x00000016"));
+    }
+
+    #[test]
+    fn a_section_chain_is_complete_only_when_it_reaches_the_end() {
+        let bytes = psin_file();
+        let file = psin(&bytes).expect("a PSIN file");
+        assert!(file.is_complete(bytes.len()));
+        assert!(!file.is_complete(bytes.len() + 1));
     }
 
     #[test]

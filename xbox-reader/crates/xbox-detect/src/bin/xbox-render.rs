@@ -14,12 +14,14 @@ use xbox_detect::carve;
 use xbox_detect::decode;
 
 const USAGE: &str = "usage: xbox-render <archive.rpf> [--out FILE] [--mesh N] [--list]
-                     [--width N] [--height N] [--limit BYTES]
+                     [--width N] [--height N] [--yaw DEG] [--pitch DEG] [--limit BYTES]
   --out FILE     PNG path (default mesh.png)
   --mesh N       render the Nth page with triangles (default: the largest)
   --list         list candidate pages and exit
   --width N      output width (default 1100)
   --height N     output height (default 1100)
+  --yaw DEG      rotate the model around its vertical axis (default 39)
+  --pitch DEG    tilt the camera (default 26)
   --limit N      carve only N compressed payload bytes (0 or omitted: all)";
 
 const MAX_PAGE: u64 = 192 << 20;
@@ -86,23 +88,15 @@ fn find_page(
         if consumed[head] || streams[head].kind != "mesh blob" {
             continue;
         }
-        // A graphics page continues through zero-gap chunks that are not a resource head.
+        // A graphics page continues through 16-byte-aligned chunks that are not a resource head.
         let mut last = head;
-        while last + 1 < streams.len()
-            && !consumed[last + 1]
-            && streams[last + 1].kind == "other"
-            && streams[last + 1].offset == streams[last].offset + streams[last].stored
-        {
+        while last + 1 < streams.len() && !consumed[last + 1] && carve::continues(streams, last) {
             last += 1;
         }
         let mut joined = Vec::new();
         let mut chunks = 0usize;
         for chunk in head..=last {
-            if chunk > head
-                && (consumed[chunk]
-                    || streams[chunk].offset
-                        != streams[chunk - 1].offset + streams[chunk - 1].stored)
-            {
+            if chunk > head && (consumed[chunk] || !carve::continues(streams, chunk - 1)) {
                 break;
             }
             match carve::inflate_stream(reader, &streams[chunk], MAX_PAGE) {
@@ -200,14 +194,14 @@ impl Canvas {
 
     fn triangle(
         &mut self,
-        a: [f32; 2],
-        b: [f32; 2],
-        c: [f32; 2],
-        za: f32,
-        zb: f32,
-        zc: f32,
+        a: ([f32; 2], f32),
+        b: ([f32; 2], f32),
+        c: ([f32; 2], f32),
         color: [u8; 3],
     ) {
+        let (a, za) = a;
+        let (b, zb) = b;
+        let (c, zc) = c;
         let mut area = edge(a, b, c);
         if !area.is_finite() || area.abs() < 1e-9 {
             return;
@@ -281,7 +275,13 @@ impl Canvas {
     }
 }
 
-fn render(page: &decode::PageMesh, width: usize, height: usize) -> Canvas {
+fn render(
+    page: &decode::PageMesh,
+    width: usize,
+    height: usize,
+    yaw_degrees: f32,
+    pitch_degrees: f32,
+) -> Canvas {
     let mesh = &page.mesh;
     let mut center = [0.0f32; 3];
     for axis in 0..3 {
@@ -289,8 +289,8 @@ fn render(page: &decode::PageMesh, width: usize, height: usize) -> Canvas {
     }
     let canvas_width = width * SUPERSAMPLE;
     let canvas_height = height * SUPERSAMPLE;
-    let yaw = 0.68f32;
-    let pitch = 0.46f32;
+    let yaw = yaw_degrees.to_radians();
+    let pitch = pitch_degrees.to_radians();
     let (sin_yaw, cos_yaw) = yaw.sin_cos();
     let (sin_pitch, cos_pitch) = pitch.sin_cos();
     let light = normalize([-0.45, -0.6, 0.68]).unwrap_or([0.0, 0.0, 1.0]);
@@ -361,7 +361,7 @@ fn render(page: &decode::PageMesh, width: usize, height: usize) -> Canvas {
             (21.0 + 188.0 * intensity).min(255.0) as u8,
             (26.0 + 170.0 * intensity).min(255.0) as u8,
         ];
-        canvas.triangle(pa.0, pb.0, pc.0, pa.1, pb.1, pc.1, color);
+        canvas.triangle(pa, pb, pc, color);
     }
     canvas
 }
@@ -417,6 +417,8 @@ fn main() -> ExitCode {
     let mut list = false;
     let mut width = 1100usize;
     let mut height = 1100usize;
+    let mut yaw = 39.0f32;
+    let mut pitch = 26.0f32;
     let mut limit = 0u64;
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
@@ -449,6 +451,24 @@ fn main() -> ExitCode {
                 .and_then(|value| value.to_string_lossy().parse::<usize>().ok())
             {
                 Some(value) => height = value.max(64),
+                None => return usage(),
+            }
+        } else if argument == "--yaw" {
+            match arguments
+                .next()
+                .and_then(|value| value.to_string_lossy().parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+            {
+                Some(value) => yaw = value,
+                None => return usage(),
+            }
+        } else if argument == "--pitch" {
+            match arguments
+                .next()
+                .and_then(|value| value.to_string_lossy().parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+            {
+                Some(value) => pitch = value,
                 None => return usage(),
             }
         } else if argument == "--limit" {
@@ -504,7 +524,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let triangles = candidate.page.triangles.len();
-    let canvas = render(&candidate.page, width, height);
+    let canvas = render(&candidate.page, width, height, yaw, pitch);
     let (width, height, rgb) = canvas.downsample();
     if let Err(error) = write_png(&out, width, height, &rgb) {
         eprintln!("{}: {error}", out.display());
