@@ -292,9 +292,7 @@ fn place_segments(data: &[u8], headers: &mut [Header], records: &[Record]) -> Re
     let recorded: Vec<usize> = headers
         .iter()
         .enumerate()
-        .filter(|(index, header)| {
-            placed[*index] && header.vaddr == 0 && header.kind != PT_LOAD
-        })
+        .filter(|(index, header)| placed[*index] && header.vaddr == 0 && header.kind != PT_LOAD)
         .map(|(index, _)| index)
         .collect();
     if let Some(last) = recorded
@@ -339,9 +337,11 @@ fn place_segments(data: &[u8], headers: &mut [Header], records: &[Record]) -> Re
         if headers[index].size == 0 || placed[index] {
             continue;
         }
-        if let Some((record_index, _)) = records.iter().enumerate().find(|(record_index, record)| {
-            !used[*record_index] && record.size == headers[index].size
-        }) {
+        if let Some((record_index, _)) =
+            records.iter().enumerate().find(|(record_index, record)| {
+                !used[*record_index] && record.size == headers[index].size
+            })
+        {
             used[record_index] = true;
             headers[index].source = records[record_index].segment;
         }
@@ -417,9 +417,7 @@ fn place_segments(data: &[u8], headers: &mut [Header], records: &[Record]) -> Re
         if headers[index].kind == PT_LOAD && headers[index].size == 0 {
             continue;
         }
-        if headers[index].source > length
-            || headers[index].size > length - headers[index].source
-        {
+        if headers[index].source > length || headers[index].size > length - headers[index].source {
             return refuse(format!("segment {index} does not fit the file"));
         }
     }
@@ -454,11 +452,9 @@ fn check_decrypted(data: &[u8], headers: &[Header]) -> Result<(), Refused> {
 }
 
 fn region_containing(regions: &[Region], offset: u64, size: u64) -> Option<usize> {
-    regions
-        .iter()
-        .position(|region| {
-            region.old <= offset && offset.saturating_add(size) <= region.old + region.size
-        })
+    regions.iter().position(|region| {
+        region.old <= offset && offset.saturating_add(size) <= region.old + region.size
+    })
 }
 
 /// Unwraps a decrypted SELF or fSELF container into a clean ELF.
@@ -571,12 +567,10 @@ pub fn unwrap(data: &[u8]) -> Result<Vec<u8>, Refused> {
         } else {
             headers[index].host
         };
-        let region = host
-            .and_then(|host| load_regions[host])
-            .or_else(|| {
-                region_containing(&regions, headers[index].source, headers[index].size)
-                    .map(|position| regions[position].id)
-            });
+        let region = host.and_then(|host| load_regions[host]).or_else(|| {
+            region_containing(&regions, headers[index].source, headers[index].size)
+                .map(|position| regions[position].id)
+        });
         headers[index].placed = region
             .and_then(|id| {
                 regions
@@ -638,7 +632,12 @@ mod tests {
 
     /// A SELF: magic, a record per segment with bytes, the inner ELF at 0x100 with its program
     /// headers, and bytes from 0x400 on.
-    fn container(segments: &[Segment], elf_class: u8, program_offset: u64, length: usize) -> Vec<u8> {
+    fn container(
+        segments: &[Segment],
+        elf_class: u8,
+        program_offset: u64,
+        length: usize,
+    ) -> Vec<u8> {
         let end = segments
             .iter()
             .filter_map(|segment| segment.at.map(|at| (at + segment.size) as usize))

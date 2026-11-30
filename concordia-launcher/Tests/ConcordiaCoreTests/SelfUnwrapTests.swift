@@ -17,10 +17,12 @@ final class SelfUnwrapTests: XCTestCase {
     /// A SELF: magic, a record per segment with bytes (flag 0x800, its index in bits 20 and up),
     /// the inner ELF at 0x100 with its program headers, the bytes from 0x400 on (each byte its
     /// offset's low bits, so nothing looks encrypted and every move shows).
-    static func container(_ segments: [Segment], elfClass: UInt8 = 2, programOffset: UInt64 = 0x40, length: Int? = nil) -> [UInt8] {
+    static func container(_ segments: [Segment], elfClass: UInt8 = 2, programOffset: UInt64 = 0x40, length: Int? = nil, lowEntropy: Bool = false) -> [UInt8] {
         let end = segments.compactMap { segment in segment.at.map { Int($0 + segment.size) } }.max() ?? 0x400
         var data = [UInt8](repeating: 0, count: max(length ?? 0, end, 0x400))
-        for index in 0x400 ..< data.count { data[index] = UInt8(truncatingIfNeeded: index * 7 + index / 251) }
+        for index in 0x400 ..< data.count {
+            data[index] = lowEntropy ? UInt8(index % 32) : UInt8(truncatingIfNeeded: index * 7 + index / 251)
+        }
         SelfUnwrap.put32(&data, 0, SelfUnwrap.selfMagic)
         var record = 0x40
         for (index, segment) in segments.enumerated() {
@@ -168,7 +170,7 @@ final class SelfUnwrapTests: XCTestCase {
             Segment(vaddr: 0, size: 0x300, align: 0x4000, at: 0x400),
             Segment(vaddr: 0x4300, size: 0x120, memory: 0x2000, align: 0x4000, at: 0x700),
             Segment(type: 2, vaddr: 0x4310, size: 0x40, at: nil),
-        ])
+        ], lowEntropy: true)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("concordia-backend-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
