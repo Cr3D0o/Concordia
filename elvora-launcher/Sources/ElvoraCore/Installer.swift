@@ -412,14 +412,19 @@ public final class Installer: @unchecked Sendable {
         let current = resources.appendingPathComponent(recordName)
         let legacy = resources.appendingPathComponent(legacyRecordName)
         let manager = FileManager.default
-        let file = manager.fileExists(atPath: current.path) ? current : manager.fileExists(atPath: legacy.path) ? legacy : nil
-        guard let file,
-              manager.fileExists(atPath: bundle.appendingPathComponent("Contents/MacOS/eboot").path),
-              let data = try? Data(contentsOf: file) else { return nil }
+        guard manager.fileExists(atPath: bundle.appendingPathComponent("Contents/MacOS/eboot").path) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let record = try? decoder.decode(InstallRecord.self, from: data)
-        if file == legacy, record != nil { try? manager.moveItem(at: legacy, to: current) }
+        func read(_ file: URL) -> InstallRecord? {
+            guard let data = try? Data(contentsOf: file) else { return nil }
+            return try? decoder.decode(InstallRecord.self, from: data)
+        }
+        if let record = read(current) { return record }
+        guard let record = read(legacy) else { return nil }
+        // The current file is missing or unreadable: put the old one in its place so the next
+        // launch does not have to look for it again.
+        try? manager.removeItem(at: current)
+        try? manager.moveItem(at: legacy, to: current)
         return record
     }
 

@@ -21,11 +21,21 @@ public enum LegacyBrand {
         guard let pictures = pictures ?? manager.urls(for: .picturesDirectory, in: .userDomainMask).first else { return }
         let old = pictures.appendingPathComponent(oldName, isDirectory: true)
         let new = pictures.appendingPathComponent(newName, isDirectory: true)
-        guard manager.fileExists(atPath: old.path), !manager.fileExists(atPath: new.path) else { return }
-        do {
-            try manager.moveItem(at: old, to: new)
-        } catch {
-            try? manager.copyItem(at: old, to: new)
+        guard manager.fileExists(atPath: old.path) else { return }
+        if !manager.fileExists(atPath: new.path) {
+            do {
+                try manager.moveItem(at: old, to: new)
+            } catch {
+                try? manager.copyItem(at: old, to: new)
+            }
+            return
+        }
+        // A new-build launch can make the destination first: bring over the shots only it lacks.
+        guard let shots = try? manager.contentsOfDirectory(at: old, includingPropertiesForKeys: nil) else { return }
+        for shot in shots {
+            let destination = new.appendingPathComponent(shot.lastPathComponent)
+            guard !manager.fileExists(atPath: destination.path) else { continue }
+            try? manager.copyItem(at: shot, to: destination)
         }
     }
 

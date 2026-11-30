@@ -70,12 +70,33 @@ public enum GameLibrary {
         let manager = FileManager.default
         let current = root.appendingPathComponent(storeName, isDirectory: true)
         let legacy = root.appendingPathComponent(legacyStoreName, isDirectory: true)
-        guard !manager.fileExists(atPath: current.path), manager.fileExists(atPath: legacy.path) else { return current }
-        do {
-            try manager.moveItem(at: legacy, to: current)
-            return current
-        } catch {
-            return legacy
+        guard manager.fileExists(atPath: legacy.path) else { return current }
+        if !manager.fileExists(atPath: current.path) {
+            do {
+                try manager.moveItem(at: legacy, to: current)
+                return current
+            } catch {
+                return legacy
+            }
+        }
+        // Both exist after an interrupted move or a new install: keep the new store, but bring
+        // over anything only the old one has (a save, an add-on) so nothing is stranded.
+        mergeMissing(from: legacy, into: current)
+        return current
+    }
+
+    private static func mergeMissing(from old: URL, into new: URL) {
+        let manager = FileManager.default
+        guard let children = try? manager.contentsOfDirectory(at: old, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
+        for child in children {
+            let destination = new.appendingPathComponent(child.lastPathComponent)
+            guard manager.fileExists(atPath: destination.path) else {
+                try? manager.copyItem(at: child, to: destination)
+                continue
+            }
+            let oldIsFolder = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let newIsFolder = (try? destination.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if oldIsFolder && newIsFolder { mergeMissing(from: child, into: destination) }
         }
     }
 

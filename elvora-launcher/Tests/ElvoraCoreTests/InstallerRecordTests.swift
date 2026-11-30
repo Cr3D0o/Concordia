@@ -39,6 +39,14 @@ final class InstallerRecordTests: XCTestCase {
         XCTAssertEqual(Installer.record(of: bundle)?.titleID, "PPSA00001")
     }
 
+    func testFallsBackWhenTheCurrentRecordIsUnreadable() throws {
+        try write(Installer.legacyRecordName)
+        try Data("not a record".utf8).write(to: bundle.appendingPathComponent("Contents/Resources/\(Installer.recordName)"))
+
+        XCTAssertEqual(Installer.record(of: bundle)?.titleID, "PPSA00001")
+        XCTAssertEqual(Installer.record(of: bundle)?.titleID, "PPSA00001", "the fallback replaced the unreadable file")
+    }
+
     func testNoRecordWithoutTheExecutable() throws {
         try write(Installer.recordName)
         try FileManager.default.removeItem(at: bundle.appendingPathComponent("Contents/MacOS/eboot"))

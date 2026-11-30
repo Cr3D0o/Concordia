@@ -312,7 +312,7 @@ extension AppModel {
     }
 
     func loadTogetherProfile() {
-        guard togetherUser != nil else { return }
+        guard Self.onlineEnabled, togetherUser != nil else { return }
         Task {
             guard let profile = try? await together.myProfile() else { return }
             keepProfile(profile)
@@ -577,7 +577,7 @@ extension AppModel {
 
     /// Keeps the session live: friends see the launcher online, and a sign-out elsewhere ends it here.
     func startTogetherSocket() {
-        guard togetherUser != nil, togetherSocket == nil else { return }
+        guard Self.onlineEnabled, togetherUser != nil, togetherSocket == nil else { return }
         refreshStorageInfo()
         let socket = TogetherSocket(client: together, onEvent: { event in
             Task { @MainActor [weak self] in

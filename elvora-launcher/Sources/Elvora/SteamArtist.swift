@@ -214,46 +214,6 @@ private struct CosmicField: View {
     }
 }
 
-/// Elvora's geometric E, the same three-bar mark as the app icon.
-private struct ElvoraMark: View {
-    let size: CGFloat
-    var glow = true
-
-    var body: some View {
-        ZStack {
-            if glow {
-                ElvoraGlyph().fill(SteamArtist.bright.opacity(0.16))
-                    .frame(width: size * 1.1, height: size * 1.1).blur(radius: size * 0.12)
-            }
-            ElvoraGlyph().fill(SteamArtist.white)
-                .frame(width: size, height: size)
-                .shadow(color: .black.opacity(0.45), radius: size * 0.03, y: size * 0.02)
-        }
-        .frame(width: size * 1.24, height: size * 1.24)
-    }
-}
-
-private struct ElvoraGlyph: Shape {
-    func path(in rect: CGRect) -> Path {
-        let w = rect.width
-        let h = rect.height
-        // The app icon's stepped E as one solid mark: an offset stem and three arms, so it stays
-        // legible from a 30 pt Steam badge up to the 300 pt portrait.
-        let corner = w * 0.012
-        let bars = [
-            CGRect(x: rect.minX + w * 0.18, y: rect.minY + h * 0.22, width: w * 0.14, height: h * 0.56),
-            CGRect(x: rect.minX + w * 0.26, y: rect.minY + h * 0.22, width: w * 0.56, height: h * 0.14),
-            CGRect(x: rect.minX + w * 0.10, y: rect.minY + h * 0.43, width: w * 0.72, height: h * 0.14),
-            CGRect(x: rect.minX + w * 0.26, y: rect.minY + h * 0.64, width: w * 0.56, height: h * 0.14),
-        ]
-        var path = Path()
-        for bar in bars {
-            path.addRoundedRect(in: bar, cornerSize: CGSize(width: corner, height: corner))
-        }
-        return path
-    }
-}
-
 private struct Wordmark: View {
     let text: String
     let size: CGFloat

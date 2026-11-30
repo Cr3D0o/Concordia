@@ -35,6 +35,21 @@ final class GameLibraryStoreTests: XCTestCase {
         XCTAssertEqual(GameLibrary.store(in: root).path, current.path)
     }
 
+    func testBringsMissingFilesFromAnOldStoreIntoAnExistingOne() throws {
+        let current = root.appendingPathComponent(GameLibrary.storeName)
+        let old = root.appendingPathComponent(GameLibrary.legacyStoreName)
+        try FileManager.default.createDirectory(at: current.appendingPathComponent("Data"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: old.appendingPathComponent("Data"), withIntermediateDirectories: true)
+        try Data("new".utf8).write(to: current.appendingPathComponent("Data/save.bin"))
+        try Data("old".utf8).write(to: old.appendingPathComponent("Data/old-save.bin"))
+
+        let store = GameLibrary.store(in: root)
+
+        XCTAssertEqual(store.path, current.path)
+        XCTAssertEqual(try String(contentsOf: current.appendingPathComponent("Data/save.bin"), encoding: .utf8), "new")
+        XCTAssertEqual(try String(contentsOf: current.appendingPathComponent("Data/old-save.bin"), encoding: .utf8), "old")
+    }
+
     func testSkipsBothOldAndNewStoresWhenScanning() {
         XCTAssertTrue(GameLibrary.isStorePath(".Elvora/Data/save.bin"))
         XCTAssertTrue(GameLibrary.isStorePath(".Concordia/Games/game.app"))

@@ -65,4 +65,16 @@ final class LegacyBrandTests: XCTestCase {
         XCTAssertEqual(try read(moved), "shot")
         XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
     }
+
+    func testBringsOldScreenshotsIntoAnExistingNewFolder() throws {
+        let old = support.appendingPathComponent(LegacyBrand.oldName)
+        let fresh = support.appendingPathComponent(LegacyBrand.newName)
+        try write("old shot", to: old.appendingPathComponent("PPSA00001-1.png"))
+        try write("new shot", to: fresh.appendingPathComponent("PPSA00002-1.png"))
+
+        LegacyBrand.migrateScreenshots(in: support)
+
+        XCTAssertEqual(try read(fresh.appendingPathComponent("PPSA00001-1.png")), "old shot")
+        XCTAssertEqual(try read(fresh.appendingPathComponent("PPSA00002-1.png")), "new shot")
+    }
 }
