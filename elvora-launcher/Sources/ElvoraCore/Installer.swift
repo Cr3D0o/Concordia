@@ -37,7 +37,8 @@ public struct Toolkit: Sendable {
 
 }
 
-/// What the launcher records in an installed bundle (Contents/Resources/elvora-install.json).
+/// What the launcher records in an installed bundle (Contents/Resources/elvora-install.json;
+/// `concordia-install.json` in bundles from before the rename, read and moved by `Installer.record`).
 public struct InstallRecord: Codable, Sendable {
     public let source: String
     public let titleID: String
@@ -400,13 +401,26 @@ public final class Installer: @unchecked Sendable {
         }
     }
 
+    /// The file an installed bundle carries its record in.
+    public static let recordName = "elvora-install.json"
+    /// What bundles made before the rename carry. Read once, then moved to `recordName`, so an
+    /// unlocked game stays unlocked instead of looking like a fresh dump.
+    public static let legacyRecordName = "concordia-install.json"
+
     public static func record(of bundle: URL) -> InstallRecord? {
-        let file = bundle.appendingPathComponent("Contents/Resources/elvora-install.json")
-        guard FileManager.default.fileExists(atPath: bundle.appendingPathComponent("Contents/MacOS/eboot").path),
+        let resources = bundle.appendingPathComponent("Contents/Resources")
+        let current = resources.appendingPathComponent(recordName)
+        let legacy = resources.appendingPathComponent(legacyRecordName)
+        let manager = FileManager.default
+        let file = manager.fileExists(atPath: current.path) ? current : manager.fileExists(atPath: legacy.path) ? legacy : nil
+        guard let file,
+              manager.fileExists(atPath: bundle.appendingPathComponent("Contents/MacOS/eboot").path),
               let data = try? Data(contentsOf: file) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(InstallRecord.self, from: data)
+        let record = try? decoder.decode(InstallRecord.self, from: data)
+        if file == legacy, record != nil { try? manager.moveItem(at: legacy, to: current) }
+        return record
     }
 
     public func cancel() {
@@ -785,7 +799,7 @@ public final class Installer: @unchecked Sendable {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(InstallRecord(source: game.folder.path, titleID: game.titleID, toolkit: toolkit.version, date: Date(), update: game.update?.version, relinkerFlags: flags.isEmpty ? nil : flags.map(\.rawValue), customRelinkerOptions: custom.isEmpty ? nil : custom)).write(to: resources.appendingPathComponent("elvora-install.json"))
+        try encoder.encode(InstallRecord(source: game.folder.path, titleID: game.titleID, toolkit: toolkit.version, date: Date(), update: game.update?.version, relinkerFlags: flags.isEmpty ? nil : flags.map(\.rawValue), customRelinkerOptions: custom.isEmpty ? nil : custom)).write(to: resources.appendingPathComponent(Self.recordName))
 
         // 5. Nothing in the bundle keeps a download's marks, then it takes the old one's place.
         progress(.finish, 0)

@@ -1,8 +1,8 @@
 // The few calls of libarchive the launcher uses to read a game's zip (GameArchives.swift). macOS
 // ships libarchive in /usr/lib and its SDK carries libarchive.tbd, but not archive.h, so these
 // are its declarations as libarchive 3 has them (BSD-2-Clause, https://libarchive.org).
-#ifndef CONCORDIA_CARCHIVE_SHIM_H
-#define CONCORDIA_CARCHIVE_SHIM_H
+#ifndef ELVORA_CARCHIVE_SHIM_H
+#define ELVORA_CARCHIVE_SHIM_H
 
 #include <stddef.h>
 #include <stdint.h>

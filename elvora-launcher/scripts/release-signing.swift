@@ -13,7 +13,7 @@ import Security
 //     scripts/release-signing.swift verify <SHA256SUMS> <SHA256SUMS.sig> <release-signing.pub>
 //     scripts/release-signing.swift backup <name>              (a second copy in the login Keychain)
 //
-// The key path is CONCORDIA_RELEASE_KEY when that is set, otherwise
+// The key path is ELVORA_RELEASE_KEY (or the old CONCORDIA_RELEASE_KEY) when set, otherwise
 // elvora-launcher/.release/release-signing.key. The key is 32 raw bytes, mode 0600,
 // and never goes into git.
 
@@ -37,7 +37,7 @@ let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingL
 
 func keyURL(_ argument: String?) -> URL {
     if let argument { return URL(fileURLWithPath: argument) }
-    if let path = ProcessInfo.processInfo.environment["CONCORDIA_RELEASE_KEY"], !path.isEmpty { return URL(fileURLWithPath: path) }
+    if let path = ProcessInfo.processInfo.environment["ELVORA_RELEASE_KEY"] ?? ProcessInfo.processInfo.environment["CONCORDIA_RELEASE_KEY"], !path.isEmpty { return URL(fileURLWithPath: path) }
     return root.appendingPathComponent(".release/release-signing.key")
 }
 

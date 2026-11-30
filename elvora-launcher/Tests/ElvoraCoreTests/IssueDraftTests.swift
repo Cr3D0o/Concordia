@@ -99,7 +99,7 @@ final class IssueDraftTests: XCTestCase {
     func testTheEngineIssueGoesUpstreamWithItsOwnForm() throws {
         let draft = IssueDraft.engine(report())
         let components = try XCTUnwrap(URLComponents(url: draft.url, resolvingAgainstBaseURL: false))
-        XCTAssertEqual(components.path, "/Credo/issues/new")
+        XCTAssertEqual(components.path, "/Cr3D0o/Elvora/issues/new")
         let names = Set((components.queryItems ?? []).map(\.name))
         // Their form's "title" field is the issue title's parameter too: one value fills both.
         XCTAssertEqual(names, ["template", "title", "summary", "commit", "system", "steps", "log", "notes"])

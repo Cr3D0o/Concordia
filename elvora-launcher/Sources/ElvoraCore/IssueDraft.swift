@@ -11,7 +11,7 @@ public struct IssueDraft: Sendable {
 
     public static let repository = "Cr3D0o/Elvora"
     /// The engine's own repository, for a bug in the engine rather than in the Mac port.
-    public static let engineRepository = "Credo"
+    public static let engineRepository = repository
     /// Where the launcher's own crashes and stalls go (.github/ISSUE_TEMPLATE/launcher_crash.yml).
     public static let launcherRepository = "Cr3D0o/Elvora"
     public static let maximumLength = 7000
@@ -47,7 +47,7 @@ public struct IssueDraft: Sendable {
                    fixed: fixed, log: (id: "log", label: "Last log lines"), after: [attach], report: report, logLines: logLines)
     }
 
-    /// The engine's bug form (Credo, bug_report.yml), with the same facts.
+    /// The engine's bug form (bug_report.yml), with the same facts.
     public static func engine(_ report: SessionReport, logLines: Int = 60) -> IssueDraft {
         let engine = report.unlockedWith ?? report.engineNow ?? "unknown"
         let crash = report.crashSummary(frames: 6)

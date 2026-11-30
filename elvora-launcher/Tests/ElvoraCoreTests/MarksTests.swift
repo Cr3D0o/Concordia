@@ -29,7 +29,9 @@ final class MarksTests: XCTestCase {
         }
         Installer.clearMarks(bundle)
         for url in [bundle, deep, file] {
-            XCTAssertEqual(names(url), ["org.elvora.keep"], url.lastPathComponent)
+            // macOS 26 adds a protected provenance mark to files it creates and does not let user
+            // code remove it; quarantine is the mark the launcher can and must clear.
+            XCTAssertEqual(names(url).filter { $0 != "com.apple.provenance" }, ["org.elvora.keep"], url.lastPathComponent)
         }
     }
 }

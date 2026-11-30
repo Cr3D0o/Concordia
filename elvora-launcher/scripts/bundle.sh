@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds Elvora.app: the SwiftUI launcher, its fonts, texts and phone page, the WebRTC
 # frameworks, and the Rust unlock helper. No engine toolkit is required to boot; set
-# CONCORDIA_TOOLKIT to a toolkit folder to carry one inside the app for unlocking games.
+# ELVORA_TOOLKIT (or CONCORDIA_TOOLKIT) to a toolkit folder to carry one inside the app for unlocking games.
 #
 #     scripts/bundle.sh [output/Elvora.app]
 set -eu
@@ -10,7 +10,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 configuration="${CONFIGURATION:-release}"
 app="${1:-$root/dist/Elvora.app}"
-version="${CONCORDIA_VERSION:-$(git describe --tags --always 2>/dev/null | sed 's/^v//')}"
+version="${ELVORA_VERSION:-${CONCORDIA_VERSION:-$(git describe --tags --always 2>/dev/null | sed 's/^v//')}}"
 # A commit hash is not a bundle version; use a numeric fallback until a tag exists.
 case "$version" in
     [0-9]*.[0-9]*) ;;
@@ -65,10 +65,11 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$scratch/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 
-if [ -n "${CONCORDIA_TOOLKIT:-}" ]; then
-    [ -x "$CONCORDIA_TOOLKIT/relinker" ] || { echo "CONCORDIA_TOOLKIT has no relinker: $CONCORDIA_TOOLKIT" >&2; exit 1; }
+toolkit="${ELVORA_TOOLKIT:-${CONCORDIA_TOOLKIT:-}}"
+if [ -n "$toolkit" ]; then
+    [ -x "$toolkit/relinker" ] || { echo "ELVORA_TOOLKIT has no relinker: $toolkit" >&2; exit 1; }
     mkdir -p "$app/Contents/Resources/toolkit"
-    ditto "$CONCORDIA_TOOLKIT" "$app/Contents/Resources/toolkit"
+    ditto "$toolkit" "$app/Contents/Resources/toolkit"
 fi
 
 cat > "$app/Contents/Info.plist" <<EOF
@@ -90,7 +91,7 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
     <key>GCSupportsControllerUserInteraction</key><true/>
-    <key>NSMicrophoneUsageDescription</key><string>Elvora sends your voice to your friends in Elvora parties and calls while your microphone is on.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Elvora uses your microphone only while you record a clip.</string>
     <key>NSAppleEventsUsageDescription</key><string>Elvora asks Spotify and Music what is playing and sends them play, pause, next and previous for the Now playing card in the menu over a game.</string>
     <key>NSLocalNetworkUsageDescription</key><string>Elvora finds your phone on this network so it can be used as a controller.</string>
     <key>NSBonjourServices</key><array><string>_elvora-remote._tcp</string></array>

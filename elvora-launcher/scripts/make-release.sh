@@ -5,7 +5,7 @@
 #
 #     scripts/make-release.sh <version>       e.g. scripts/make-release.sh 0.1.1
 #
-# The private key is .release/release-signing.key (or CONCORDIA_RELEASE_KEY); its public half
+# The private key is .release/release-signing.key (or ELVORA_RELEASE_KEY; CONCORDIA_RELEASE_KEY still works); its public half
 # is release/release-signing.pub and Sources/ElvoraCore/ReleaseKeys.swift. To build and
 # publish in one step, use scripts/publish-release.sh.
 set -eu
@@ -21,7 +21,7 @@ case "$version" in
     *) echo "a release version looks like 0.1.1, not $version" >&2; exit 2 ;;
 esac
 
-key="${CONCORDIA_RELEASE_KEY:-$root/.release/release-signing.key}"
+key="${ELVORA_RELEASE_KEY:-${CONCORDIA_RELEASE_KEY:-$root/.release/release-signing.key}}"
 pub="$root/release/release-signing.pub"
 embedded="$root/Sources/ElvoraCore/ReleaseKeys.swift"
 [ -f "$key" ] || { echo "no release key at $key; run scripts/release-signing.swift generate <name>" >&2; exit 1; }
@@ -44,7 +44,7 @@ fi
 
 out="$root/dist/releases/$version"
 echo "building Elvora $version"
-CONCORDIA_VERSION="$version" "$root/scripts/bundle.sh" "$root/dist/Elvora.app" >/dev/null
+ELVORA_VERSION="$version" "$root/scripts/bundle.sh" "$root/dist/Elvora.app" >/dev/null
 
 rm -rf "$out"
 mkdir -p "$out"

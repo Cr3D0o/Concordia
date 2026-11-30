@@ -10,7 +10,23 @@ public enum LegacyBrand {
     /// Call once before the first model is made.
     public static func migrate() {
         migrateSupportFolder()
+        migrateScreenshots()
         migratePreferences()
+    }
+
+    /// The gallery looked in ~/Pictures/Concordia before the rename. Move it once so the
+    /// screenshots taken then are still in the gallery; a folder already at the new name wins.
+    static func migrateScreenshots(in pictures: URL? = nil) {
+        let manager = FileManager.default
+        guard let pictures = pictures ?? manager.urls(for: .picturesDirectory, in: .userDomainMask).first else { return }
+        let old = pictures.appendingPathComponent(oldName, isDirectory: true)
+        let new = pictures.appendingPathComponent(newName, isDirectory: true)
+        guard manager.fileExists(atPath: old.path), !manager.fileExists(atPath: new.path) else { return }
+        do {
+            try manager.moveItem(at: old, to: new)
+        } catch {
+            try? manager.copyItem(at: old, to: new)
+        }
     }
 
     static func migrateSupportFolder(in support: URL? = nil) {
