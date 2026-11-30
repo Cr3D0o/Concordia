@@ -55,13 +55,16 @@ pure-Rust backend, for reading zlib payload streams.
   from the drawable's recovered `name.#dr` string, every `RBF0` becomes XML, every `PSIN` becomes its
   section chain and `LSCH`/`LENM` schema, every PRD0 type 0x7A meta resource becomes a dump of its
   struct, member, enum and block tables, and XML/text resources are reassembled from their 64 KiB
-  parts into `xml/`. `manifest.tsv` records each file with its stream offset, sizes and chunk count.
+  parts into `xml/`. `manifest.tsv` records each file with its stream offset, its total stored and
+  inflated bytes across every joined chunk, and its chunk count.
   `--only` selects categories (including `xml`), `--max-bytes` caps the output, and `--raw` also
   writes every remaining stream verbatim (including each drawable's system page).
 - The whole pipeline streams: the archive is carved with 1 MiB buffers, one resource is inflated at
   a time, and only the best page is kept. Measured peak RSS on the real 459 MiB `data.rpf` is 12.5 MiB
   to scan and decode all 3,366 pages, about 51 MiB to render one at 1100x1100 with 2x supersampling,
   and 373 MiB to write all 289.4 MiB of decoded files (the largest single resource is 14.9 MiB).
+  Chunked XML and multi-chunk PSIN extraction are covered end to end by a synthetic integration
+  test that runs the real binary and checks the joined files and manifest totals.
   The current release writes 21,918 files from `data.rpf` (2,672 meshes, 15,767 meta dumps, 2,217
   PSIN dumps and 1,262 RBF0 trees), 257 XML documents from `common.rpf` and 1,012 PSIN dumps from
   `script.rpf`; all 257 XML documents parse with a standard XML parser.

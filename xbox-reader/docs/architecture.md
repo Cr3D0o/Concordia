@@ -25,7 +25,9 @@
   detection.
 - Commands: `xbox-inspect` identifies one or more files; `xbox-scan` walks a folder and can carve archives;
   `xbox-stream` decodes one resource by kind or offset; `xbox-render` rasterises one page to PNG; `xbox-extract`
-  decodes a whole archive into a directory plus `manifest.tsv`.
+  decodes a whole archive into a directory plus `manifest.tsv`. A synthetic integration test builds an RPF9 archive
+  with a two-part XML document and a two-part PSIN, runs the extractor and checks the joined files and the manifest's
+  total stored/inflated sizes per resource.
 
 ## Decisions
 
