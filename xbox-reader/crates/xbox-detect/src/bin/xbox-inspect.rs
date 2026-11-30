@@ -2,14 +2,8 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use xbox_detect::compat::clean;
 use xbox_detect::{inspect, runtime, Format, Report};
-
-/// Names and values come from untrusted files: control characters must not reach the terminal.
-fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
-        .collect()
-}
 
 fn print(report: &Report) {
     println!("{}", clean(&report.file_name));
@@ -77,18 +71,16 @@ fn print(report: &Report) {
                         "(not x86-64)"
                     }
                 );
-                let assessment = runtime::assess_in(&image, &directory_files(&report.path));
+                let assessment = runtime::assess_in(&image, &runtime::nearby_files(&report.path));
                 println!("  Runtime:   {}", assessment.verdict());
                 let per_module = xbox_detect::imports(&report.path)
                     .ok()
                     .flatten()
                     .unwrap_or_default();
                 let functions = |module: &str| {
-                    per_module
-                        .iter()
-                        .find(|imports| imports.module.eq_ignore_ascii_case(module))
-                        .map(|imports| imports.names.len() + imports.ordinals)
-                        .unwrap_or(0)
+                    runtime::functions_for(&per_module, module)
+                        .map(|count| count.to_string())
+                        .unwrap_or_else(|| "unknown".to_string())
                 };
                 let local: Vec<String> = assessment
                     .local()
@@ -118,34 +110,6 @@ fn print(report: &Report) {
     for error in &report.errors {
         println!("  Read error: {}", clean(error));
     }
-}
-
-/// Regular file names in the executable's directory and its immediate subdirectories, so shipped
-/// console modules can be told from missing ones. A package can put the executable above the folder
-/// that holds its DLLs.
-fn directory_files(path: &Path) -> Vec<String> {
-    fn collect(directory: &Path, depth: usize, names: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(directory) else {
-            return;
-        };
-        for entry in entries.filter_map(|entry| entry.ok()) {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_file() {
-                names.push(entry.file_name().to_string_lossy().into_owned());
-            } else if kind.is_dir() && depth > 0 {
-                collect(&entry.path(), depth - 1, names);
-            }
-        }
-    }
-
-    let Some(parent) = path.parent() else {
-        return Vec::new();
-    };
-    let mut names = Vec::new();
-    collect(parent, 1, &mut names);
-    names
 }
 
 fn main() -> ExitCode {

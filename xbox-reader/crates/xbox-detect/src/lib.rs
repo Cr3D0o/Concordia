@@ -7,8 +7,10 @@
 
 pub mod asset;
 pub mod carve;
+pub mod compat;
 pub mod decode;
 pub mod formats;
+pub mod memory;
 pub mod pe;
 pub mod rpf;
 pub mod runtime;

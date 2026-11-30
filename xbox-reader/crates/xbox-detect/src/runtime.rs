@@ -13,7 +13,9 @@
 //! providers that do not exist. [`assess_in`] takes the executable's directory into account;
 //! [`assess`] ignores it.
 
-use crate::pe::Image;
+use crate::pe::{self, Image};
+use std::fs;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -186,6 +188,41 @@ pub fn assess_in(image: &Image, directory_files: &[String]) -> Assessment {
     })
 }
 
+/// Regular file names in the executable's directory and its immediate subdirectories, so shipped
+/// console modules can be told from missing ones. A package can put the executable above the folder
+/// that holds its DLLs.
+pub fn nearby_files(path: &Path) -> Vec<String> {
+    fn collect(directory: &Path, depth: usize, names: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            } else if kind.is_dir() && depth > 0 {
+                collect(&entry.path(), depth - 1, names);
+            }
+        }
+    }
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    collect(parent, 1, &mut names);
+    names
+}
+
+/// Number of functions a module is asked for, or `None` when the module has no readable table.
+pub fn functions_for(modules: &[pe::ModuleFunctions], module: &str) -> Option<usize> {
+    modules
+        .iter()
+        .find(|entry| entry.module.eq_ignore_ascii_case(module))
+        .map(|entry| entry.names.len() + entry.ordinals)
+}
+
 pub fn assess_with<F: Fn(&str) -> bool>(image: &Image, present: F) -> Assessment {
     let mut assessment = Assessment::default();
     let mut seen: Vec<String> = Vec::new();
@@ -222,6 +259,14 @@ mod tests {
         Image {
             machine: 0x8664,
             is_64_bit: true,
+            image_base: 0x1_4000_0000,
+            entry_rva: 0x1000,
+            size_of_image: 0x2000,
+            size_of_headers: 0x200,
+            subsystem: 3,
+            dll_characteristics: 0,
+            tls_directory: None,
+            relocation_directory: None,
             sections: Vec::new(),
             imports: imports.iter().map(|name| name.to_string()).collect(),
             unreadable_imports: 0,
