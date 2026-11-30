@@ -164,7 +164,9 @@ impl Output {
         extension: &str,
         kind: &'static str,
         name: Option<&str>,
-        stream: &Stream,
+        offset: u64,
+        stored: u64,
+        inflated: u64,
         chunks: usize,
         bytes: &[u8],
     ) -> std::io::Result<()> {
@@ -188,9 +190,9 @@ impl Output {
         self.manifest.push_str(&format!(
             "{relative}\t{kind}\t{}\t0x{:X}\t{}\t{}\t{chunks}\n",
             name.unwrap_or("-"),
-            stream.offset,
-            stream.stored,
-            stream.inflated
+            offset,
+            stored,
+            inflated
         ));
         Ok(())
     }
@@ -227,6 +229,16 @@ fn joined(
         }
     }
     Ok((bytes, chunk - head + 1))
+}
+
+/// Total compressed and inflated bytes across the streams a resource occupies. A resource stored
+/// in several parts must report all of them, not only the first part.
+fn span(streams: &[Stream], first: usize, chunks: usize) -> (u64, u64) {
+    streams[first..first + chunks]
+        .iter()
+        .fold((0, 0), |(stored, inflated), stream| {
+            (stored + stream.stored, inflated + stream.inflated)
+        })
 }
 
 /// A stream that begins an XML document (with or without a UTF-8 byte order mark).
@@ -407,6 +419,7 @@ fn main() -> ExitCode {
                 }
             }
         };
+        let (stored, inflated) = span(streams, index, chunks);
         index += chunks;
         if bytes.is_empty() || bytes.iter().all(|byte| *byte == 0) {
             output.blank += 1;
@@ -435,7 +448,9 @@ fn main() -> ExitCode {
                     "obj",
                     "mesh",
                     name.as_deref(),
-                    stream,
+                    stream.offset,
+                    stored,
+                    inflated,
                     chunks,
                     text.as_bytes(),
                 ) {
@@ -458,7 +473,9 @@ fn main() -> ExitCode {
                     "meta.txt",
                     "meta",
                     None,
-                    stream,
+                    stream.offset,
+                    stored,
+                    inflated,
                     chunks,
                     text.as_bytes(),
                 ) {
@@ -481,7 +498,9 @@ fn main() -> ExitCode {
                     "psin.txt",
                     "psi",
                     None,
-                    stream,
+                    stream.offset,
+                    stored,
+                    inflated,
                     chunks,
                     text.as_bytes(),
                 ) {
@@ -496,9 +515,18 @@ fn main() -> ExitCode {
                 output.stopped = true;
                 break;
             }
-            if let Err(error) =
-                output.write("xml", &stem, "xml", "xml", None, stream, chunks, &bytes)
-            {
+            if let Err(error) = output.write(
+                "xml",
+                &stem,
+                "xml",
+                "xml",
+                None,
+                stream.offset,
+                stored,
+                inflated,
+                chunks,
+                &bytes,
+            ) {
                 eprintln!("{}: {error}", archive.display());
                 return ExitCode::FAILURE;
             }
@@ -517,7 +545,9 @@ fn main() -> ExitCode {
                     "xml",
                     "rbf0",
                     None,
-                    stream,
+                    stream.offset,
+                    stored,
+                    inflated,
                     chunks,
                     text.as_bytes(),
                 ) {
@@ -529,9 +559,18 @@ fn main() -> ExitCode {
         }
         if !handled && options.raw && output.room(bytes.len() as u64) {
             let stem = output.stem(names.first().map(String::as_str), stream.offset);
-            if let Err(error) =
-                output.write("raw", &stem, "bin", "raw", None, stream, chunks, &bytes)
-            {
+            if let Err(error) = output.write(
+                "raw",
+                &stem,
+                "bin",
+                "raw",
+                None,
+                stream.offset,
+                stored,
+                inflated,
+                chunks,
+                &bytes,
+            ) {
                 eprintln!("{}: {error}", archive.display());
                 return ExitCode::FAILURE;
             }
