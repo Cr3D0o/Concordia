@@ -9,6 +9,17 @@ struct OnboardingView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8 * scale) {
+                Text("ELVORA")
+                    .font(.display(20 * scale, .medium))
+                    .tracking(8 * scale)
+                    .foregroundStyle(.white)
+                Text("EXECUTION · COMPATIBILITY · RUNTIME")
+                    .font(.display(9 * scale, .medium))
+                    .tracking(2.4 * scale)
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+            .padding(.bottom, 34 * scale)
             HStack(spacing: 10 * scale) {
                 ForEach(0..<3) { step in
                     Capsule()

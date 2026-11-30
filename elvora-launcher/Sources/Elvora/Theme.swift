@@ -17,7 +17,7 @@ extension LookStyle {
 
     var defaultAccent: AccentColor {
         switch self {
-        case .cosmic: return .blue
+        case .cosmic: return .white
         case .aurora: return .mint
         case .sunset: return .coral
         case .glass: return .ice
@@ -59,7 +59,7 @@ enum AccentColor: String, Codable, CaseIterable, Identifiable {
         case .coral: return Color(red: 1.0, green: 0.50, blue: 0.40)
         case .violet: return Color(red: 0.66, green: 0.52, blue: 1.0)
         case .gold: return Color(red: 1.0, green: 0.80, blue: 0.36)
-        case .white: return Color(white: 0.94)
+        case .white: return Color(red: 0.910, green: 0.914, blue: 0.929)
         case .ice: return Color(red: 0.54, green: 0.85, blue: 1.0)
         }
     }

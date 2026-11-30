@@ -1203,8 +1203,6 @@ extension AppModel {
             return pickerCommand(command)
         case .addProfile:
             return modeChoiceCommand(command)
-        case .signIn:
-            return signInCommand(command)
         case .gallery:
             galleryCommand(command)
             return true

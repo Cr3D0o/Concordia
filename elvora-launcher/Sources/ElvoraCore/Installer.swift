@@ -213,12 +213,12 @@ public final class Installer: @unchecked Sendable {
             hash = hash &* 0x100_0000_01B3
         }
         let name = game.titleID.filter { $0.isLetter || $0.isNumber } + "-" + String(hash & 0xFF_FFFF, radix: 16)
-        return root.appendingPathComponent(GameLibrary.storeName).appendingPathComponent("Games").appendingPathComponent(name + ".app")
+        return GameLibrary.store(in: root).appendingPathComponent("Games").appendingPathComponent(name + ".app")
     }
 
     /// Where an installed game's files and saves live, outside its bundle.
     public static func dataFolder(for game: Game, root: URL) -> URL {
-        root.appendingPathComponent(GameLibrary.storeName).appendingPathComponent("Data")
+        GameLibrary.store(in: root).appendingPathComponent("Data")
             .appendingPathComponent(bundle(for: game, root: root).deletingPathExtension().lastPathComponent)
     }
 
@@ -330,7 +330,7 @@ public final class Installer: @unchecked Sendable {
     /// Where an uninstall puts what it removes until it is gone, in the store of the games folder
     /// `root`.
     public static func removingFolder(root: URL) -> URL {
-        root.appendingPathComponent(GameLibrary.storeName).appendingPathComponent("Removing")
+        GameLibrary.store(in: root).appendingPathComponent("Removing")
     }
 
     /// The first half of an uninstall, at once (after `uninstall` kept the saves, which are in
@@ -389,7 +389,7 @@ public final class Installer: @unchecked Sendable {
     /// bundle may hold the player's saves: they are taken out first (`rescueSaves`), and one they
     /// cannot be taken out of stays until they can.
     public static func removeLeftovers(root: URL) {
-        let store = root.appendingPathComponent(GameLibrary.storeName)
+        let store = GameLibrary.store(in: root)
         let fileManager = FileManager.default
         try? fileManager.removeItem(at: store.appendingPathComponent("Work"))
         let games = store.appendingPathComponent("Games")
@@ -475,7 +475,7 @@ public final class Installer: @unchecked Sendable {
 
     /// Where the relinker's output of a game is kept for the next unlock, in the store.
     public static func keptRelink(for game: Game, root: URL) -> URL {
-        root.appendingPathComponent(GameLibrary.storeName).appendingPathComponent("Relinked")
+        GameLibrary.store(in: root).appendingPathComponent("Relinked")
             .appendingPathComponent(bundle(for: game, root: root).deletingPathExtension().lastPathComponent)
     }
 
@@ -609,7 +609,7 @@ public final class Installer: @unchecked Sendable {
     public func run(root: URL) throws -> URL {
         let fileManager = FileManager.default
         let bundle = Installer.bundle(for: game, root: root)
-        let store = root.appendingPathComponent(GameLibrary.storeName)
+        let store = GameLibrary.store(in: root)
         let work = store.appendingPathComponent("Work").appendingPathComponent(UUID().uuidString)
         defer { try? fileManager.removeItem(at: work) }
         let partial = bundle.deletingPathExtension().appendingPathExtension("partial")
@@ -1046,7 +1046,7 @@ public final class Installer: @unchecked Sendable {
             let path = item.resolvingSymlinksInPath().standardizedFileURL.path
             guard path.hasPrefix(base + "/") else { continue }
             let relative = String(path.dropFirst(base.count + 1))
-            if relative == GameLibrary.storeName || relative.hasPrefix(GameLibrary.storeName + "/") { enumerator.skipDescendants(); continue }
+            if GameLibrary.isStorePath(relative) { enumerator.skipDescendants(); continue }
             let values = try item.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
             if values.isDirectory == true {
                 try fileManager.createDirectory(at: target.appendingPathComponent(relative), withIntermediateDirectories: true)

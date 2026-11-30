@@ -84,7 +84,9 @@ final class CustomOptionsTests: XCTestCase {
     func testEveryOptionOfTheRelinkerIsPlaced() throws {
         var root = URL(fileURLWithPath: #filePath)
         for _ in 0..<6 { root.deleteLastPathComponent() }
-        let source = try String(contentsOf: root.appendingPathComponent("core/relinker/cli/src/CliArgs.cpp"), encoding: .utf8)
+        let cli = root.appendingPathComponent("core/relinker/cli/src/CliArgs.cpp")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: cli.path), "needs the separate core/relinker checkout next to this repository")
+        let source = try String(contentsOf: cli, encoding: .utf8)
         let usage = try XCTUnwrap(source.range(of: "const char* Usage()").map { source[$0.lowerBound...] }?.prefix { $0 != "}" })
         let listed = Set(try NSRegularExpression(pattern: #""  (--[a-z][a-z0-9-]*)"#).matches(in: String(usage), range: NSRange(usage.startIndex..., in: usage))
             .map { String(usage[Range($0.range(at: 1), in: usage)!]) })

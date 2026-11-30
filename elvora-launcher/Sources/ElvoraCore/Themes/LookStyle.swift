@@ -23,7 +23,8 @@ public enum LookStyle: Int, CaseIterable, Identifiable, Sendable, Codable {
     /// Deep, middle and bright tones the background blends.
     public var palette: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>) {
         switch self {
-        case .cosmic: return (SIMD3(0.012, 0.024, 0.090), SIMD3(0.040, 0.150, 0.420), SIMD3(0.420, 0.640, 1.000))
+        // Elvora's own look: AMOLED black, a graphite middle and an off-white glow.
+        case .cosmic: return (SIMD3(0.031, 0.035, 0.043), SIMD3(0.075, 0.082, 0.094), SIMD3(0.910, 0.914, 0.929))
         case .aurora: return (SIMD3(0.006, 0.030, 0.045), SIMD3(0.020, 0.300, 0.300), SIMD3(0.560, 1.000, 0.780))
         case .sunset: return (SIMD3(0.060, 0.010, 0.040), SIMD3(0.520, 0.110, 0.220), SIMD3(1.000, 0.640, 0.330))
         case .glass: return (SIMD3(0.016, 0.063, 0.110), SIMD3(0.110, 0.310, 0.450), SIMD3(0.812, 0.937, 1.000))

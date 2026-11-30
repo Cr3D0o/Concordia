@@ -176,7 +176,6 @@ extension AppModel {
         case .joinOrHost:
             guard let choice = joinChoice else { return [] }
             return [PanelCategory(id: "joinOrHost", title: choice.game.name, symbol: "person.2.wave.2", rows: joinOrHostRows(choice))]
-        case .signIn: return [PanelCategory(id: "signin", title: "Elvora", symbol: "person.2.circle", rows: signInRows())]
         case .gameFiles: return [PanelCategory(id: "files", title: gameFilesTitle, symbol: "archivebox", rows: gameFilesRows())]
         default: return []
         }

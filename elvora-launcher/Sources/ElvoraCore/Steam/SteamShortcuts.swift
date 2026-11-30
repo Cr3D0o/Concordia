@@ -160,7 +160,8 @@ public struct ShortcutsFile {
     /// Elvora's: tagged Elvora and started with --steam (which the launcher's entries always
     /// are), so a shortcut someone made by hand is never taken for one.
     public static func isOurs(_ shortcut: VdfMap) -> Bool {
-        shortcut.strings("tags").contains(SteamShortcuts.tag)
+        let tags = shortcut.strings("tags")
+        return (tags.contains(SteamShortcuts.tag) || tags.contains(SteamShortcuts.legacyTag))
             && (shortcut.string("LaunchOptions") ?? "").split(separator: " ").contains(Substring(SteamShortcuts.launchFlag))
     }
 
@@ -232,6 +233,8 @@ public struct SteamShortcuts {
 
     /// The tag every Elvora shortcut carries, a collection in the Steam library.
     public static let tag = "Elvora"
+    /// The collection old shortcuts carried; still recognised, so they are replaced, not duplicated.
+    public static let legacyTag = "Concordia"
     /// The option every Elvora shortcut starts the launcher with.
     public static let launchFlag = "--steam"
     public static let backupSuffix = ".elvora-backup"

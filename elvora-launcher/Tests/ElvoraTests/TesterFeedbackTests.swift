@@ -127,7 +127,7 @@ final class SettingsSearchTests: XCTestCase {
         XCTAssertFalse(model.settingsTyping)
         XCTAssertTrue(model.panelInRows, "Return goes to the first setting found")
         let rows = try XCTUnwrap(model.panelCategories().first?.rows)
-        XCTAssertEqual(rows[model.focusedRow(in: rows)].id, "vibration")
+        XCTAssertEqual(rows[model.focusedRow(in: rows)].id, "padVibrate")
         // ○ goes back to the categories found, then clears the search.
         XCTAssertTrue(model.handle(.back))
         XCTAssertFalse(model.panelInRows)

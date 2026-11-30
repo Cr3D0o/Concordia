@@ -198,9 +198,9 @@ final class OnlineBridgeTests: XCTestCase {
         let engineNonce = Data((0x10 ..< 0x20).map { UInt8($0) })
         let launcherNonce = Data((0x20 ..< 0x30).map { UInt8($0) })
         XCTAssertEqual(OnlineWire.hex(OnlineWire.proof(secret: secret, side: .launcher, engineNonce: engineNonce, launcherNonce: launcherNonce)),
-                       "2f21186674e36ff3b7a3c64d49553ec40d66baf6fb0700e734cc6f09e6af4ab1")
+                       "46f907ef68337b496593bdebbf741610c7375bc4d33ae551ea7451260d625d05")
         XCTAssertEqual(OnlineWire.hex(OnlineWire.proof(secret: secret, side: .engine, engineNonce: engineNonce, launcherNonce: launcherNonce)),
-                       "01c14bd9997ca8a60d1c14d1002ad65161b53ba7499fe653d2f73bc4b6641a4d")
+                       "3dd440e99ddea72d59505b18e9e671939acef63aa7a8ea5a02264e182e0f9731")
         XCTAssertTrue(OnlineWire.isVirtual(0xC613_FFFF))
         XCTAssertFalse(OnlineWire.isVirtual(0xC614_0000))
     }

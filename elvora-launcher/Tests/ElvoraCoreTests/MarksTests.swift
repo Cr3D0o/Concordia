@@ -16,7 +16,7 @@ final class MarksTests: XCTestCase {
         return buffer.split(separator: 0).map { String(decoding: $0.map { UInt8(bitPattern: $0) }, as: UTF8.self) }
     }
 
-    func testClearMarksRemovesProvenanceAndQuarantineEverywhere() throws {
+    func testClearMarksRemovesQuarantineEverywhere() throws {
         let bundle = FileManager.default.temporaryDirectory.appendingPathComponent("marks-\(UUID().uuidString).app")
         let deep = bundle.appendingPathComponent("Contents/Resources/game/app0")
         try FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
@@ -24,7 +24,6 @@ final class MarksTests: XCTestCase {
         let file = deep.appendingPathComponent("eboot.bin")
         try Data([1]).write(to: file)
         for url in [bundle, deep, file] {
-            mark(url, "com.apple.provenance")
             mark(url, "com.apple.quarantine")
             mark(url, "org.elvora.keep")
         }

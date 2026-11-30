@@ -340,8 +340,6 @@ struct RootView: View {
             ProfilePickerView().transition(.opacity.combined(with: .scale(scale: 1.02)))
         case .addProfile:
             AddProfileView().transition(.opacity)
-        case .signIn:
-            ProfileSignInView().transition(.opacity.combined(with: .scale(scale: 1.02)))
         case nil:
             EmptyView()
         }

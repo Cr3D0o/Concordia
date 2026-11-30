@@ -2,15 +2,14 @@ import ElvoraCore
 import AppKit
 import SwiftUI
 
-/// The pictures Elvora's Steam shortcuts wear, drawn offscreen in the Cosmic look: the deep blue
-/// field with its glow, the dust and the waves of the app icon, the ring and play mark, the name.
-/// A game's own come from its sce_sys art (pic0 as the backdrop, icon0 as the cover) with the
-/// same finish. The Windows and Linux launcher draws the same pictures (lib/ui/steam_art.dart).
+/// The pictures Elvora's Steam shortcuts wear, in the same AMOLED black and off-white as the app
+/// icon: the E mark, a quiet field and the name. A game's own come from its sce_sys art (pic0 as
+/// the backdrop, icon0 as the cover) with the same finish.
 @MainActor
 enum SteamArtist {
-    static let deep = Color(red: 0.012, green: 0.024, blue: 0.090)
-    static let middle = Color(red: 0.040, green: 0.150, blue: 0.420)
-    static let bright = Color(red: 0.420, green: 0.640, blue: 1.000)
+    static let deep = Color(red: 0.031, green: 0.035, blue: 0.043)
+    static let middle = Color(red: 0.075, green: 0.082, blue: 0.094)
+    static let bright = Color(red: 0.910, green: 0.914, blue: 0.929)
     static let white = Color(red: 0.957, green: 0.965, blue: 0.984)
 
     /// Elvora's own five pictures.
@@ -20,11 +19,11 @@ enum SteamArtist {
             ZStack {
                 CosmicField(accent: accent, seed: 1)
                 VStack(spacing: 0) {
-                    Spacer().frame(height: 240)
-                    PlayMark(radius: 132)
-                    Spacer().frame(height: 60)
-                    Wordmark(text: "Elvora", size: 88)
-                    Caption(text: "PS5 GAMES · NATIVELY").padding(.top, 26)
+                    Spacer().frame(height: 210)
+                    ElvoraMark(size: 300)
+                    Spacer().frame(height: 70)
+                    Wordmark(text: "ELVORA", size: 82, tracking: 10)
+                    Caption(text: "EXECUTION · COMPATIBILITY · RUNTIME", size: 14, tracking: 3).padding(.top, 26)
                     Spacer()
                 }
             }
@@ -33,10 +32,10 @@ enum SteamArtist {
             ZStack {
                 CosmicField(accent: accent, seed: 2)
                 HStack(spacing: 0) {
-                    PlayMark(radius: 112).frame(width: 500)
+                    ElvoraMark(size: 220).frame(width: 500)
                     VStack(alignment: .center, spacing: 18) {
-                        Wordmark(text: "Elvora", size: 104)
-                        Caption(text: "PS5 GAMES · NATIVELY")
+                        Wordmark(text: "ELVORA", size: 92, tracking: 10)
+                        Caption(text: "EXECUTION · COMPATIBILITY · RUNTIME", size: 12.5, tracking: 2.2)
                     }
                     .frame(width: 420)
                     Spacer(minLength: 0)
@@ -48,18 +47,27 @@ enum SteamArtist {
                 CosmicField(accent: accent, seed: 3)
                 Circle().stroke(white.opacity(0.07), lineWidth: 46).frame(width: 720, height: 720).position(x: 1530, y: 330)
                 Circle().stroke(accent.opacity(0.10), lineWidth: 46).frame(width: 500, height: 500).position(x: 1530, y: 330)
+                HStack(spacing: 42) {
+                    ElvoraMark(size: 210, glow: false)
+                    VStack(alignment: .leading, spacing: 14) {
+                        Wordmark(text: "ELVORA", size: 78, tracking: 9)
+                        Caption(text: "EXECUTION · COMPATIBILITY · RUNTIME")
+                    }
+                }
+                .padding(.leading, 120)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         art[.logo] = png(.logo, opaque: false) {
-            HStack(spacing: 40) {
-                PlayMark(radius: 140, glow: false)
-                Wordmark(text: "Elvora", size: 200)
+            HStack(spacing: 46) {
+                ElvoraMark(size: 190, glow: false)
+                Wordmark(text: "ELVORA", size: 150, tracking: 18)
             }
         }
         art[.icon] = png(.icon, opaque: false) {
             ZStack {
                 CosmicField(accent: accent, seed: 4, stars: 18)
-                PlayMark(radius: 76, glow: false)
+                ElvoraMark(size: 150, glow: false)
             }
             .clipShape(RoundedRectangle(cornerRadius: 56, style: .continuous))
         }
@@ -85,7 +93,7 @@ enum SteamArtist {
                     .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(white.opacity(0.18), lineWidth: 2))
                     .shadow(color: .black.opacity(0.6), radius: 22, y: 10)
             } else {
-                PlayMark(radius: side * 0.33).frame(width: side, height: side)
+                ElvoraMark(size: side * 0.62, glow: false).frame(width: side, height: side)
             }
         }
         var art: [SteamArt: Data] = [:]
@@ -138,7 +146,7 @@ enum SteamArtist {
             } else {
                 ZStack {
                     CosmicField(accent: accent, seed: 7, stars: 18)
-                    PlayMark(radius: 76, glow: false)
+                    ElvoraMark(size: 150, glow: false)
                 }
             }
         }
@@ -161,7 +169,8 @@ enum SteamArtist {
     }
 }
 
-/// The Cosmic field: deep blue rising from the bottom, a glow up right, dust, the icon's waves.
+/// The quiet field: AMOLED black rising through graphite, a pale glow up right, dust, and the
+/// icon's orbit lines.
 private struct CosmicField: View {
     let accent: Color
     let seed: UInt64
@@ -172,11 +181,11 @@ private struct CosmicField: View {
             let rect = CGRect(origin: .zero, size: size)
             context.fill(Path(rect), with: .linearGradient(
                 Gradient(stops: [.init(color: SteamArtist.deep, location: 0), .init(color: SteamArtist.middle, location: 0.62),
-                                 .init(color: Color(red: 0.18, green: 0.34, blue: 0.79), location: 1)]),
+                                 .init(color: SteamArtist.deep, location: 1)]),
                 startPoint: CGPoint(x: 0, y: size.height), endPoint: CGPoint(x: size.width, y: 0)))
             let glow = CGPoint(x: size.width * 0.78, y: size.height * 0.18)
             context.fill(Path(rect), with: .radialGradient(
-                Gradient(stops: [.init(color: SteamArtist.bright.opacity(0.42), location: 0), .init(color: accent.opacity(0.10), location: 0.45),
+                Gradient(stops: [.init(color: SteamArtist.bright.opacity(0.16), location: 0), .init(color: accent.opacity(0.06), location: 0.45),
                                  .init(color: accent.opacity(0), location: 1)]),
                 center: glow, startRadius: 0, endRadius: max(size.width, size.height) * 0.6))
             var random = SplitMix(seed: seed)
@@ -205,35 +214,36 @@ private struct CosmicField: View {
     }
 }
 
-/// The ring and play mark of the app icon.
-private struct PlayMark: View {
-    let radius: CGFloat
+/// Elvora's geometric E, the same three-bar mark as the app icon.
+private struct ElvoraMark: View {
+    let size: CGFloat
     var glow = true
 
     var body: some View {
         ZStack {
             if glow {
-                Circle().fill(SteamArtist.bright.opacity(0.30)).frame(width: radius * 2.3, height: radius * 2.3).blur(radius: radius * 0.35)
+                ElvoraGlyph().fill(SteamArtist.bright.opacity(0.16)).frame(width: size * 1.1, height: size * 1.1).blur(radius: size * 0.12)
             }
-            Circle().stroke(SteamArtist.white, lineWidth: radius * 0.12).frame(width: radius * 2, height: radius * 2)
-                .shadow(color: .black.opacity(0.4), radius: radius * 0.06, y: radius * 0.03)
-            PlayTriangle()
-                .fill(SteamArtist.white)
-                .overlay(PlayTriangle().stroke(SteamArtist.white, style: StrokeStyle(lineWidth: radius * 0.13, lineJoin: .round)))
-                .frame(width: radius * 0.63, height: radius * 0.71)
-                .offset(x: radius * 0.07)
+            ElvoraGlyph().fill(SteamArtist.white).frame(width: size, height: size)
+                .shadow(color: .black.opacity(0.45), radius: size * 0.03, y: size * 0.02)
         }
-        .frame(width: radius * 2.4, height: radius * 2.4)
+        .frame(width: size * 1.24, height: size * 1.24)
     }
 }
 
-private struct PlayTriangle: Shape {
+private struct ElvoraGlyph: Shape {
     func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let corner = w * 0.018
+        let stem = CGRect(x: rect.minX + w * 0.18, y: rect.minY + h * 0.22, width: w * 0.14, height: h * 0.56)
+        let top = CGRect(x: rect.minX + w * 0.18, y: rect.minY + h * 0.22, width: w * 0.64, height: h * 0.14)
+        let middle = CGRect(x: rect.minX + w * 0.10, y: rect.minY + h * 0.43, width: w * 0.72, height: h * 0.14)
+        let bottom = CGRect(x: rect.minX + w * 0.18, y: rect.minY + h * 0.64, width: w * 0.64, height: h * 0.14)
         var path = Path()
-        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
-        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-        path.closeSubpath()
+        for bar in [stem, top, middle, bottom] {
+            path.addRoundedRect(in: bar, cornerSize: CGSize(width: corner, height: corner))
+        }
         return path
     }
 }
@@ -242,11 +252,12 @@ private struct Wordmark: View {
     let text: String
     let size: CGFloat
     var lines = 1
+    var tracking: CGFloat = 0
 
     var body: some View {
         Text(text)
-            .font(.system(size: size, weight: .bold))
-            .kerning(size * -0.01)
+            .font(.system(size: size, weight: .semibold))
+            .kerning(tracking)
             .foregroundStyle(SteamArtist.white)
             .multilineTextAlignment(.center)
             .lineLimit(lines)
@@ -257,9 +268,11 @@ private struct Wordmark: View {
 
 private struct Caption: View {
     let text: String
+    var size: CGFloat = 22
+    var tracking: CGFloat = 5
 
     var body: some View {
-        Text(text).font(.system(size: 22, weight: .semibold)).kerning(5).foregroundStyle(SteamArtist.white.opacity(0.62))
+        Text(text).font(.system(size: size, weight: .semibold)).kerning(tracking).foregroundStyle(SteamArtist.white.opacity(0.62)).lineLimit(1)
     }
 }
 
@@ -267,8 +280,8 @@ private struct Caption: View {
 private struct Badge: View {
     var body: some View {
         HStack(spacing: 10) {
-            PlayMark(radius: 15, glow: false).frame(width: 36, height: 36)
-            Text("Elvora").font(.system(size: 26, weight: .bold)).foregroundStyle(SteamArtist.white.opacity(0.85))
+            ElvoraMark(size: 30, glow: false).frame(width: 36, height: 36)
+            Text("ELVORA").font(.system(size: 24, weight: .semibold)).kerning(3).foregroundStyle(SteamArtist.white.opacity(0.85))
         }
     }
 }
@@ -293,7 +306,7 @@ private struct SplitMix {
 enum SteamArtPreview {
     static func run(output: URL, sceSys: URL?) {
         try? FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        let accent = Color(red: 0.31, green: 0.58, blue: 1.0)
+        let accent = Color(red: 0.910, green: 0.914, blue: 0.929)
         func write(_ prefix: String, _ art: [SteamArt: Data?]) {
             for (kind, data) in art { try? data?.write(to: output.appendingPathComponent(prefix + kind.suffix)) }
         }

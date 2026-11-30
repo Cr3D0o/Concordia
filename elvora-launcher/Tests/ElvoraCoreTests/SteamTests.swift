@@ -95,10 +95,10 @@ final class SteamTests: XCTestCase {
         XCTAssertEqual(SteamAppID.crc32(Array("123456789".utf8)), 0xCBF4_3926)
         // Worked out with Python's zlib.crc32((exe + name).encode()) | 0x80000000; the same values
         // as the Windows and Linux launcher's tests.
-        XCTAssertEqual(SteamAppID.shortcut(exe: #""/Applications/Elvora.app/Contents/MacOS/Elvora""#, appName: "Elvora"), 2_551_145_623)
-        XCTAssertEqual(SteamAppID.shortcut(exe: #""C:\Program Files\Elvora\elvora_desktop.exe""#, appName: "Elvora"), 3_980_285_510)
-        XCTAssertEqual(SteamAppID.shortcut(exe: #""/home/deck/Applications/Elvora-Desktop-x86_64.AppImage""#, appName: "Hollow Knight: Silksong"), 3_816_483_209)
-        XCTAssertEqual(SteamAppID.gameID(2_551_145_623), 10_957_087_018_152_099_840)
+        XCTAssertEqual(SteamAppID.shortcut(exe: #""/Applications/Elvora.app/Contents/MacOS/Elvora""#, appName: "Elvora"), 3_774_444_088)
+        XCTAssertEqual(SteamAppID.shortcut(exe: #""C:\Program Files\Elvora\elvora_desktop.exe""#, appName: "Elvora"), 4_183_756_052)
+        XCTAssertEqual(SteamAppID.shortcut(exe: #""/home/deck/Applications/Elvora-Desktop-x86_64.AppImage""#, appName: "Hollow Knight: Silksong"), 4_226_944_063)
+        XCTAssertEqual(SteamAppID.gameID(3_774_444_088), 16_211_113_918_574_100_480)
         let shortcut = SteamPlan.launcher(program: "/Applications/Elvora.app/Contents/MacOS/Elvora")
         XCTAssertEqual(UInt32(bitPattern: shortcut.vdf.int32("appid")!), shortcut.appID)
     }
@@ -141,11 +141,11 @@ final class SteamTests: XCTestCase {
         XCTAssertEqual(entry.string("LaunchOptions"), "--steam --fullscreen")
         XCTAssertEqual(entry.strings("tags"), ["Elvora"])
         XCTAssertEqual(entry.int32("AllowOverlay"), 1)
-        XCTAssertEqual(ShortcutsFile.appID(of: entry), 2_551_145_623)
-        XCTAssertEqual(entry.string("icon"), steam().artPath(2_551_145_623, .icon).path)
-        XCTAssertEqual(change.appIDs, [2_551_145_623])
+        XCTAssertEqual(ShortcutsFile.appID(of: entry), 3_774_444_088)
+        XCTAssertEqual(entry.string("icon"), steam().artPath(3_774_444_088, .icon).path)
+        XCTAssertEqual(change.appIDs, [3_774_444_088])
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: steam().gridFolder.path)),
-                       ["2551145623p.png", "2551145623.png", "2551145623_hero.png", "2551145623_logo.png", "2551145623_icon.png"])
+                       ["3774444088p.png", "3774444088.png", "3774444088_hero.png", "3774444088_logo.png", "3774444088_icon.png"])
         XCTAssertEqual(try BinaryVdf.decode(bytes()).root.map("shortcuts")?.entries.map(\.name), ["0", "1", "2", "3"])
     }
 
@@ -164,7 +164,7 @@ final class SteamTests: XCTestCase {
         for (name, body) in try bodies(before) { XCTAssertEqual(kept[name], body, name) }
         XCTAssertNotNil(kept["Hollow Knight: Silksong"])
         let removed = try steam().remove()
-        XCTAssertEqual(Set(removed.appIDs), [2_551_145_623, SteamPlan.game(program: program, name: "Hollow Knight: Silksong", titleID: "PPSA12544").appID])
+        XCTAssertEqual(Set(removed.appIDs), [3_774_444_088, SteamPlan.game(program: program, name: "Hollow Knight: Silksong", titleID: "PPSA12544").appID])
         XCTAssertEqual(try bytes(), before)
     }
 
@@ -179,7 +179,7 @@ final class SteamTests: XCTestCase {
         XCTAssertEqual(steam().ours().map { $0.string("AppName") }, ["Elvora"])
         let game = SteamPlan.game(program: program, name: "Hollow Knight: Silksong", titleID: "PPSA12544").appID
         XCTAssertFalse(FileManager.default.fileExists(atPath: steam().artPath(game, .hero).path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: steam().artPath(2_551_145_623, .hero).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: steam().artPath(3_774_444_088, .hero).path))
     }
 
     func testRemovingWithNoneOfOursWritesNothing() throws {
@@ -187,7 +187,7 @@ final class SteamTests: XCTestCase {
         XCTAssertEqual(try steam().remove().appIDs, [])
         XCTAssertFalse(FileManager.default.fileExists(atPath: steam().backupFile.path))
         try steam().put(entries())
-        XCTAssertEqual(try steam().remove().appIDs, [2_551_145_623])
+        XCTAssertEqual(try steam().remove().appIDs, [3_774_444_088])
         XCTAssertEqual(try steam().remove().appIDs, [])
         XCTAssertEqual(try bytes(), try Self.fixture("deck_shortcuts.vdf"))
     }
@@ -205,6 +205,11 @@ final class SteamTests: XCTestCase {
         let left = try XCTUnwrap(try BinaryVdf.decode(bytes()).root.map("shortcuts"))
         XCTAssertEqual(left.entries.map(\.name), ["0"])
         XCTAssertEqual(BinaryVdf.encode(left.entries[0].renamed("2")), BinaryVdf.encode(lutris))
+    }
+
+    func testALegacyConcordiaShortcutIsOurs() {
+        let legacy = SteamShortcut(appName: "Concordia", exe: "\"/opt/elvora\"", startDir: "\"/opt\"", launchOptions: "--steam", tags: [SteamShortcuts.legacyTag]).vdf
+        XCTAssertTrue(ShortcutsFile.isOurs(legacy))
     }
 
     func testAShortcutTaggedByHandIsNotOurs() {

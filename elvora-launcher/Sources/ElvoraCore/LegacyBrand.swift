@@ -13,9 +13,9 @@ public enum LegacyBrand {
         migratePreferences()
     }
 
-    private static func migrateSupportFolder() {
+    static func migrateSupportFolder(in support: URL? = nil) {
         let manager = FileManager.default
-        guard let support = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
+        guard let support = support ?? manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
         let old = support.appendingPathComponent(oldName, isDirectory: true)
         let new = support.appendingPathComponent(newName, isDirectory: true)
         guard manager.fileExists(atPath: old.path) else { return }

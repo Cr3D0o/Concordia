@@ -44,14 +44,6 @@ enum ProfilePreviews {
             model.profileFlow.modeChoice = 0
         }
         InputModeState.shared.preview(.keyboard)
-        PreviewRenderer.render(fresh, found, root, still, output.appendingPathComponent("onboarding3-signin.png")) { model in
-            model.onboardingStep = 3
-            model.profileFlow.origin = .firstStart
-            model.profileFlow.pendingID = LauncherProfile.legacyID
-            model.overlay = .signIn
-            model.panelInRows = true
-            model.panelRow = 1
-        }
 
         render("profile-picker", .pad) { model in
             family(model)
@@ -67,14 +59,6 @@ enum ProfilePreviews {
             family(model)
             model.openAddProfile()
             model.profileFlow.modeChoice = 0
-        }
-        render("profile-signin", .keyboard) { model in
-            family(model)
-            model.togetherUser = nil
-            model.profileFlow.origin = .goingOnline
-            model.overlay = .signIn
-            model.panelInRows = true
-            model.panelRow = 2
         }
         render("profile-menu", .pad) { model in
             family(model)

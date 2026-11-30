@@ -88,7 +88,7 @@ public struct RetroHostDownload: Equatable, Sendable {
 /// checking the host"). Nothing is downloaded unasked: `fetch` runs when the player asks for it.
 public struct RetroHostStore: Sendable {
     /// Where the host releases are published.
-    public static let repository = "the emulator host"
+    public static let repository = "Cr3D0o/Elvora"
     public static let defaultRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Elvora/RetroHost")
 

@@ -229,17 +229,11 @@ extension AppModel {
 
     // MARK: Signing in
 
-    /// The sign-in screen for `origin`: the same email code, website code and phone hand-off as
-    /// Settings → Elvora.
+    /// Online profiles are gone from this build; the method stays for the remaining internal
+    /// callers so an old profile cannot open a sign-in screen.
     func beginSignIn(_ origin: ProfileFlow.Origin) {
         guard Self.onlineEnabled else { return }
         profileFlow.origin = origin
-        togetherStep = .idle
-        panelRow = 0
-        panelCategory = 0
-        panelInRows = true
-        panelFocusID = nil
-        withAnimation(Motion.overlay) { overlay = .signIn }
     }
 
     /// A new profile that signs in: its own session from the start, the profile playing kept
@@ -286,7 +280,6 @@ extension AppModel {
         profiles.setMode(current.id, .online)
         profiles.setAccount(current.id, account)
         profilesChanged()
-        if overlay == .signIn { withAnimation(Motion.overlay) { overlay = nil } }
     }
 
     /// The profile's own settings in place of the ones playing; a profile without any yet starts
@@ -665,22 +658,4 @@ extension AppModel {
 }
 
 extension AppModel {
-    /// The sign-in screen's rows: the ways in, without the account rows (nobody is signed in).
-    func signInRows() -> [PanelRow] {
-        togetherRows().filter { !$0.id.hasPrefix("together-server") && $0.id != "together-intro" }
-    }
-
-    /// ○ backs out of the sign-in (a question asked in place answers Cancel first); ← stays.
-    func signInCommand(_ command: Command) -> Bool {
-        if backEndsTyping(command) { return true }
-        switch command {
-        case .back:
-            if !cancelAsk() { cancelSignIn() }
-            return true
-        case .left:
-            return true
-        default:
-            return panelCommand(command)
-        }
-    }
 }

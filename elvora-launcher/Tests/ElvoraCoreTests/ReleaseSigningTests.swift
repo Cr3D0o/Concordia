@@ -7,16 +7,16 @@ import XCTest
 /// checked with CryptoKit. The fixture was made with throwaway keys, over digests that match the
 /// files the tests write.
 final class ReleaseSigningTests: XCTestCase {
-    static let current = "wVXpbIJ+hvG7zdcepJzdNsjw+p+fDJe4gL9f/EPgSgs="
-    static let next = "0yPGEp9wgxjunYjQxooB1uuS7W+u5AEnE6w1ddPvl+Y="
-    static let stray = "P7p3yPKWrRU4dg9cZbgIhHj6JGF2y2CXWcyhWU2U+2E="
+    static let current = "tK23j+/saEr458K+T+WLR9AxPz+YAVJxJLEZbqUwQMc="
+    static let next = "4M9EnZ3qLfPE3cc4EN+kiNPMQNWsl+MAkqDgp2F33OU="
+    static let stray = "Jiq+xh8Xd4g2EfapWjFse+CsMubDP/D++OLv+18CxJ8="
     static let app = Data("Elvora 0.2.17\n".utf8)
     static let toolkit = Data("toolkit\n".utf8)
-    static let sums = Data(("e3d718e5cc33756195df261c6c5961ed3bee73c7787e75ee48e5003ad895250f  Elvora-macOS.zip\n"
+    static let sums = Data(("02984d84c9965077234d8bf32e35a75a68318d56eab5b2b8b2447c16db99d736  Elvora-macOS.zip\n"
                           + "61061033c4741ae85f12fc0ddd9b8a0d19660b551f33d8ef1e098b1ff7b15584  Elvora-toolkit-macos-0.2.17-arm.zip\n").utf8)
-    static let byCurrent = "ed25519 cce11a21706d221a TxbDJzTV/iblnh9RVbw3fC8srUOjebP5DYlR3DHA/mHIAx4DCx94KFq3wTy99b8vl+LA3jj0rZ1IsOuCAHM8Dw=="
-    static let byNext = "ed25519 d78f1fad139dd63a MOdwfXBhuhfz1PSyBkFf4KttC2qJf9LvT7RJnjfpNoC2tZ4qYiY0OOL190ZE5tZjpCcwJtSHNIzG3VL0x+FWAg=="
-    static let byStray = "ed25519 5ad59ed55fd0f65d p3uqocgowpVBZsTWpEY0qng+qGUc5/XlZfGJryrVk4hAYDlhTY+MsPTIwrq6nK3DW1RNFary62hipTvth8hYBA=="
+    static let byCurrent = "ed25519 08ec2d46820a4bbc RM40qmccUUD9SYMlIeuqoQwwlk0uUGGQryPEH1e8mnXG/NyYfPfjLMzaCAvzXe9uIjVxXrL948KLqjelv/+jBQ=="
+    static let byNext = "ed25519 3c120a58ec732328 lrWPmhOkZNZCjMfnpkGb2JeQKQNjW6oucScvTG/RlyNvxKe+EHKrBTNH7Gh4rJwBm/g+371ejmXSEE2a2c6KDg=="
+    static let byStray = "ed25519 cad0e7c7947571e9 sUwPMKMiG1ZYUtMwifgVWRZrir5kx3sxOVuBNhdF/gOMGsiJ7kXHCHJprlVe4shPQLQaZSFqUqe4N28DyuhQDA=="
 
     static func keys(_ lines: String...) -> [ReleaseSigning.Key] {
         ReleaseSigning.keys(from: lines.enumerated().map { "ed25519 \($0.element) key\($0.offset)" }.joined(separator: "\n"))
@@ -34,7 +34,7 @@ final class ReleaseSigningTests: XCTestCase {
     func testOpenSSLSignatureVerifies() throws {
         let sums = try ReleaseSigning.verify(sums: Self.sums, signature: Data(Self.byCurrent.utf8), keys: Self.keys(Self.current))
         XCTAssertEqual(sums.signer, "key0")
-        XCTAssertEqual(sums.digest(for: "Elvora-macOS.zip"), "e3d718e5cc33756195df261c6c5961ed3bee73c7787e75ee48e5003ad895250f")
+        XCTAssertEqual(sums.digest(for: "Elvora-macOS.zip"), "02984d84c9965077234d8bf32e35a75a68318d56eab5b2b8b2447c16db99d736")
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -47,7 +47,7 @@ final class ReleaseSigningTests: XCTestCase {
     }
 
     func testKeyIDsMatchTheScripts() {
-        XCTAssertEqual(Self.keys(Self.current, Self.next, Self.stray).map(\.id), ["cce11a21706d221a", "d78f1fad139dd63a", "5ad59ed55fd0f65d"])
+        XCTAssertEqual(Self.keys(Self.current, Self.next, Self.stray).map(\.id), ["08ec2d46820a4bbc", "3c120a58ec732328", "cad0e7c7947571e9"])
     }
 
     func testRoundTripWithCryptoKit() throws {
@@ -77,9 +77,9 @@ final class ReleaseSigningTests: XCTestCase {
 
     func testWrongKeyIsRefused() {
         XCTAssertEqual(failure { try ReleaseSigning.verify(sums: Self.sums, signature: Data(Self.byStray.utf8), keys: Self.keys(Self.current)) },
-                       "the release is signed with a key this launcher does not trust (5ad59ed55fd0f65d)")
+                       "the release is signed with a key this launcher does not trust (cad0e7c7947571e9)")
         // A signature by another key under the trusted key's ID.
-        let forged = "ed25519 cce11a21706d221a " + Self.byStray.split(separator: " ")[2]
+        let forged = "ed25519 08ec2d46820a4bbc " + Self.byStray.split(separator: " ")[2]
         XCTAssertEqual(failure { try ReleaseSigning.verify(sums: Self.sums, signature: Data(forged.utf8), keys: Self.keys(Self.current)) },
                        "the release's signature does not match its SHA256SUMS")
     }

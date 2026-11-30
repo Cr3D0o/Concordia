@@ -258,7 +258,7 @@ extension Overlay {
     var coversScreen: Bool {
         switch self {
         case .settings, .library, .log, .messages, .profile, .compare, .showcaseEdit, .profileTheme, .feed, .captures, .leaderboard, .crashReport, .cropPicture, .trophies, .gallery, .findPlayers, .gameHub, .controllerTest,
-             .profilePicker, .addProfile, .signIn:
+             .profilePicker, .addProfile:
             return true
         default:
             return false
@@ -357,7 +357,6 @@ enum Overlay: Equatable {
     /// A new profile: its name, then offline or online.
     case addProfile
     /// Signing in to Elvora for a profile (a new one, one going online or signing in again).
-    case signIn
     /// Options (or a right click) on Home: the game's settings, Switch Profile, online or offline.
     case profileMenu
     /// A zip in a games folder to unpack, or Game Settings › Add Update, and the job's progress

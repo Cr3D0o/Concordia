@@ -59,7 +59,30 @@ public enum GameLibrary {
     /// Where the launcher keeps what it makes inside the games folder: on the same volume, so the
     /// installed copies of the game files are APFS clones that take no space.
     public static let storeName = ".Elvora"
-    static let skipped: Set<String> = [storeName, "sce_sys", "sce_module", "sce_modules", "prx", "out", "rel"]
+    /// What the pre-Elvora launcher left inside a games folder. Existing unlocked copies and
+    /// saves move to `storeName` the next time the game is used; scanning skips both.
+    public static let legacyStoreName = ".Concordia"
+    static let skipped: Set<String> = [storeName, legacyStoreName, "sce_sys", "sce_module", "sce_modules", "prx", "out", "rel"]
+
+    /// The launcher's store in a game folder: `.Elvora`, with the old `.Concordia` moved there
+    /// once when only the old one exists. When the move cannot be made, the old folder is used.
+    public static func store(in root: URL) -> URL {
+        let manager = FileManager.default
+        let current = root.appendingPathComponent(storeName, isDirectory: true)
+        let legacy = root.appendingPathComponent(legacyStoreName, isDirectory: true)
+        guard !manager.fileExists(atPath: current.path), manager.fileExists(atPath: legacy.path) else { return current }
+        do {
+            try manager.moveItem(at: legacy, to: current)
+            return current
+        } catch {
+            return legacy
+        }
+    }
+
+    /// Whether a path inside a game folder is either launcher store (never part of the dump).
+    public static func isStorePath(_ relative: String) -> Bool {
+        [storeName, legacyStoreName].contains { relative == $0 || relative.hasPrefix($0 + "/") }
+    }
 
     /// What a look through the games folder found: the games, and the folders that look like a
     /// game still being copied (a sce_sys folder or an eboot.bin, but no whole game yet).
