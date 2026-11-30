@@ -145,7 +145,7 @@ impl CompatibilityReport {
             "import"
         };
         format!(
-            "The dump is readable, but this Mac cannot launch the title yet: {subject} {verb} {missing} distinct console {module_noun} with no macOS provider, and the native PE loader, HLE, Metal backend and RDNA shader path are not implemented. The read-only asset path is usable now."
+            "The dump is readable, but this Mac cannot launch the title yet: {subject} {verb} {missing} distinct console {module_noun} with no macOS provider. The host mapper and an x86-64 interpreter subset exist, but PE IAT binding, base relocations, most GDK coverage, a D3D12.X device and an RDNA decoder do not. The read-only asset path is usable now."
         )
     }
 
@@ -254,8 +254,8 @@ impl CompatibilityReport {
 
         let _ = writeln!(out, "\nRuntime support on macOS:");
         let has_console = self.has_console_program();
-        for (name, detail) in runtime_layers() {
-            let _ = writeln!(out, "  [MISSING] {name} — {detail}");
+        for (readiness, name, detail) in runtime_layers() {
+            let _ = writeln!(out, "  [{}] {name} — {detail}", readiness.label());
         }
         if !has_console {
             let _ = writeln!(
@@ -378,23 +378,31 @@ pub fn clean(text: &str) -> String {
         .collect()
 }
 
-fn runtime_layers() -> [(&'static str, &'static str); 4] {
+fn runtime_layers() -> [(Readiness, &'static str, &'static str); 4] {
     [
         (
+            Readiness::Partial,
             "PE32+ mapper / x86-64 guest execution",
-            "not implemented; needs a separate x86-64 helper under Rosetta 2",
+            "the host mapper reserves, loads and protects the image; the interpreter covers a \
+             documented x86-64 subset, and PE IAT binding and base relocations are still missing",
         ),
         (
+            Readiness::Partial,
             "Xbox GDK HLE (xgameruntime, xmem, d3d12_xs, ...)",
-            "not implemented; the report lists the exact missing modules",
+            "xgameruntime state and an xmem-hosted heap exist; d3d12_xs refuses device creation \
+             with a structured reason instead of faking one",
         ),
         (
+            Readiness::Partial,
             "D3D12.X → Metal and RDNA2 shader translation",
-            "not implemented; no native D3D12 on macOS",
+            "command lists lower onto the engine's GPU backend and a scalar IR emits Metal source; \
+             RDNA decoding and any Metal device are not implemented",
         ),
         (
+            Readiness::Partial,
             "GameInput / CoreAudio",
-            "not implemented; GameController and CoreAudio backends are future work",
+            "file-backed pad and WAV backends exist; GameController and CoreAudio device backends \
+             are future work",
         ),
     ]
 }

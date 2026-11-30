@@ -33,11 +33,48 @@ pub struct MemoryStats {
     pub committed_host_pages: usize,
 }
 
+/// The guest-visible protection of a committed range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protection {
+    /// Readable only.
+    Read,
+    /// Readable and writable.
+    ReadWrite,
+    /// Readable and executable.
+    ///
+    /// macOS may refuse host execute permission for an anonymous mapping (hardened runtime
+    /// without a JIT entitlement). [`GuestArena::commit_protected`] returns the OS error instead
+    /// of pretending the page became executable.
+    ReadExecute,
+}
+
+impl Protection {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Read => "R",
+            Self::ReadWrite => "RW",
+            Self::ReadExecute => "RX",
+        }
+    }
+
+    pub fn is_writable(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+
+    fn native(self) -> libc::c_int {
+        match self {
+            Self::Read => libc::PROT_READ,
+            Self::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
+            Self::ReadExecute => libc::PROT_READ | libc::PROT_EXEC,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CommittedRange {
     start: usize,
     end: usize,
-    writable: bool,
+    protection: Protection,
 }
 
 impl GuestArena {
@@ -102,7 +139,7 @@ impl GuestArena {
         let writable_bytes = self
             .committed
             .iter()
-            .filter(|range| range.writable)
+            .filter(|range| range.protection.is_writable())
             .map(|range| range.end - range.start)
             .sum();
         MemoryStats {
@@ -119,6 +156,29 @@ impl GuestArena {
     /// inside the reservation. A later read-only commit downgrades writable pages in the same
     /// range; a later writable commit restores them.
     pub fn commit(&mut self, offset: usize, len: usize, writable: bool) -> io::Result<()> {
+        self.commit_protected(
+            offset,
+            len,
+            if writable {
+                Protection::ReadWrite
+            } else {
+                Protection::Read
+            },
+        )
+    }
+
+    /// Commits a range with an explicit protection, including executable code pages.
+    ///
+    /// The range must be a multiple of the host page size: a finer guest granule has to be
+    /// coalesced by the caller. A failed `mprotect` (for example macOS refusing `PROT_EXEC` on an
+    /// anonymous mapping) leaves the previous protection in place and returns the OS error; the
+    /// committed-range bookkeeping is only updated after the kernel accepts the change.
+    pub fn commit_protected(
+        &mut self,
+        offset: usize,
+        len: usize,
+        protection: Protection,
+    ) -> io::Result<()> {
         self.check_range(offset, len)?;
         if len == 0
             || !offset.is_multiple_of(host_page_size())
@@ -129,20 +189,19 @@ impl GuestArena {
                 "commit range must be non-empty and page-aligned",
             ));
         }
-        let protection = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
         // SAFETY: the range is inside the reservation and page-aligned, so it addresses only
         // pages this arena owns.
         let result = unsafe {
             libc::mprotect(
                 self.base.as_ptr().add(offset).cast::<libc::c_void>(),
                 len,
-                protection,
+                protection.native(),
             )
         };
         if result != 0 {
             return Err(io::Error::last_os_error());
         }
-        self.record(offset, offset + len, writable);
+        self.record(offset, offset + len, protection);
         Ok(())
     }
 
@@ -193,7 +252,7 @@ impl GuestArena {
             if range.start > cursor {
                 return false;
             }
-            if writable && !range.writable {
+            if writable && !range.protection.is_writable() {
                 return false;
             }
             cursor = range.end;
@@ -204,7 +263,7 @@ impl GuestArena {
         false
     }
 
-    fn record(&mut self, start: usize, end: usize, writable: bool) {
+    fn record(&mut self, start: usize, end: usize, protection: Protection) {
         let mut next = Vec::with_capacity(self.committed.len() + 2);
         for range in self.committed.drain(..) {
             if range.end <= start || range.start >= end {
@@ -215,28 +274,28 @@ impl GuestArena {
                 next.push(CommittedRange {
                     start: range.start,
                     end: start,
-                    writable: range.writable,
+                    protection: range.protection,
                 });
             }
             if range.end > end {
                 next.push(CommittedRange {
                     start: end,
                     end: range.end,
-                    writable: range.writable,
+                    protection: range.protection,
                 });
             }
         }
         next.push(CommittedRange {
             start,
             end,
-            writable,
+            protection,
         });
         next.sort_by_key(|range| range.start);
 
         let mut merged: Vec<CommittedRange> = Vec::with_capacity(next.len());
         for range in next {
             if let Some(last) = merged.last_mut() {
-                if last.end == range.start && last.writable == range.writable {
+                if last.end == range.start && last.protection == range.protection {
                     last.end = range.end;
                     continue;
                 }
@@ -244,6 +303,14 @@ impl GuestArena {
             merged.push(range);
         }
         self.committed = merged;
+    }
+
+    /// The protection of a single committed host page, for diagnostics and tests.
+    pub fn protection_of(&self, offset: usize) -> Option<Protection> {
+        self.committed
+            .iter()
+            .find(|range| offset >= range.start && offset < range.end)
+            .map(|range| range.protection)
     }
 }
 

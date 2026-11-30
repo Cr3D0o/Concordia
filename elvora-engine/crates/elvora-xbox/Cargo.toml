@@ -7,4 +7,7 @@ repository.workspace = true
 description = "Read-only Xbox/GTA VI compatibility and memory-plan bridge for Elvora"
 
 [dependencies]
+elvora-cpu = { path = "../elvora-cpu" }
+elvora-mem = { path = "../elvora-mem" }
+elvora-platform = { path = "../elvora-platform" }
 xbox-detect = { path = "../../../xbox-reader/crates/xbox-detect" }

@@ -90,6 +90,7 @@ dependencies = [
 name = "elvora-engine-driver"
 version = "0.1.0"
 dependencies = [
+ "elvora-cpu",
  "elvora-elf",
  "elvora-hle",
  "elvora-protocol",
@@ -183,6 +184,9 @@ version = "0.1.0"
 name = "elvora-xbox"
 version = "0.1.0"
 dependencies = [
+ "elvora-cpu",
+ "elvora-mem",
+ "elvora-platform",
  "xbox-detect",
 ]
 

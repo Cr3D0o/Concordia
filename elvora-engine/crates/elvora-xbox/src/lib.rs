@@ -1,7 +1,15 @@
 //! Xbox/GTA VI bridge for Elvora.
 //!
-//! This is deliberately read-only. It exposes the Xbox reader's compatibility report and the
-//! title's guest memory plan to the engine process without mapping or executing the PE.
+//! Two halves live here:
+//!
+//! * [`inspect`] is read-only: it exposes the compatibility report and the guest memory plan.
+//! * [`mapper`] is the real host side: it reserves the image, installs section bytes, zero-fills
+//!   BSS and applies host-page protections. [`gdk`] provides the first GDK host modules and
+//!   [`graphics`] lowers translated command lists and emits Metal shader source.
+
+pub mod gdk;
+pub mod graphics;
+pub mod mapper;
 
 use std::io;
 use std::path::Path;
@@ -22,6 +30,51 @@ impl Inspection {
 pub fn inspect(root: &Path) -> io::Result<Inspection> {
     let report = xbox_detect::compat::analyze(root)?;
     Ok(Inspection { report })
+}
+
+#[derive(Debug)]
+pub enum StartupError {
+    Io(String),
+    NotAConsoleImage(String),
+    Plan(String),
+    Map(mapper::MapError),
+}
+
+impl std::fmt::Display for StartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(message) | Self::NotAConsoleImage(message) | Self::Plan(message) => {
+                f.write_str(message)
+            }
+            Self::Map(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for StartupError {}
+
+/// Reads, plans and maps one PE32+ image into a fresh host arena.
+///
+/// Mapping is a host operation: it reserves anonymous memory, copies section bytes and applies
+/// protections. It still does not run the title; execution is a separate, explicit step.
+pub fn map_image(
+    path: &Path,
+    options: mapper::MapOptions,
+) -> Result<mapper::MappedImage, StartupError> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        StartupError::Io(format!("cannot read {}: {error}", clean(&path.display().to_string())))
+    })?;
+    let parsed = xbox_detect::pe::read_path(path)
+        .map_err(|error| StartupError::Io(error.to_string()))?
+        .ok_or_else(|| {
+            StartupError::NotAConsoleImage(format!(
+                "{} is not a PE image",
+                clean(&path.display().to_string())
+            ))
+        })?;
+    let plan = xbox_detect::memory::plan(&parsed)
+        .map_err(|error| StartupError::Plan(error.to_string()))?;
+    mapper::map(&bytes, &plan, options).map_err(StartupError::Map)
 }
 
 #[cfg(test)]

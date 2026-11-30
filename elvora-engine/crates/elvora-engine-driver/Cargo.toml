@@ -11,6 +11,7 @@ name = "elvora-engine"
 path = "src/main.rs"
 
 [dependencies]
+elvora-cpu = { path = "../elvora-cpu" }
 elvora-elf = { path = "../elvora-elf" }
 elvora-hle = { path = "../elvora-hle" }
 elvora-protocol = { path = "../elvora-protocol" }

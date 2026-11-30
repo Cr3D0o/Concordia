@@ -3,7 +3,14 @@
 ## Status
 
 This change adds a verified **read-only Xbox image and memory plan** to Elvora. It does not claim
-that GTA VI runs. No `GTA6` folder exists in this workspace, so no retail title image was mapped or
+that GTA VI runs.
+
+> **Update (2026-11-30):** gates 1 and 2 below are now implemented. `elvora-xbox::mapper`
+> reserves the image, copies section bytes, zero-fills BSS and applies protections at the 4 KiB
+> guest / 16 KiB host page boundary, refusing a host page that would be writable and executable.
+> The read-only plan below is still the input to that mapper. See
+> `docs/elvora-xbox-runtime.md` for the mapper, the x86-64 interpreter subset, the GDK HLE
+> modules, the graphics boundary and the remaining gaps. No `GTA6` folder exists in this workspace, so no retail title image was mapped or
 executed during this pass.
 
 The verified path is:
@@ -62,10 +69,11 @@ and emulate the finer granularity.
 
 ## Next engineering gate
 
-1. Map the planned image at its preferred base in a separate x86-64 helper; fail explicitly if the
-   base is unavailable or relocations cannot be applied.
-2. Add a host reservation/commit backend with 4 KiB guest protection tracking, 64 KiB allocation
-   alignment and deterministic failure when a title budget is exceeded.
+1. ~~Map the planned image in a separate x86-64 helper~~ — done: `elvora-xbox::mapper` maps the
+   image, reports guest→host protection coalescing and refuses host pages that would be `RWX`.
+2. ~~Add a host reservation/commit backend with 4 KiB guest protection tracking~~ — done: the
+   arena now applies `R`, `RW` and `RX` and the mapper tracks 4 KiB guest pages inside 16 KiB
+   host pages. Allocation alignment is 64 KiB; a title memory budget is still not enforced.
 3. Bind the first boot-critical HLE imports (`xmem`, console identity, file/package services) and
    log the first unsupported call with its exact identity.
 4. Add Metal shared buffers and fences only after the guest synchronization model is represented.
