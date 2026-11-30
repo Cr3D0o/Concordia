@@ -10,6 +10,10 @@ name = "concordia-backend"
 path = "src/main.rs"
 
 [dependencies]
+# Reading the game corpora the launcher unpacks: a zip's central directory and its deflate data.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# The metadata inside a dump (sce_sys/param.json) and the patch files' shape.
+serde_json = "1"
 
 [profile.release]
 lto = true

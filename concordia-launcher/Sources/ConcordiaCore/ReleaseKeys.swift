@@ -5,6 +5,6 @@
 /// (docs/dev/SIGNED_UPDATES.md in Concordia-ARM).
 enum ReleaseKeys {
     static let list = """
-    ed25519 T+482y7DXfmE+OHR0IhD9WzkL2GNjMAY9RBVGboojKk= release-2026-10
+    ed25519 3+cvXfkPzLI8DPFTBbplwHZMA+RNXUoBJ4Saxyl45bs= release-2026-11
     """
 }

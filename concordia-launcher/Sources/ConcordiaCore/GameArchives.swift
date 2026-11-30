@@ -102,7 +102,7 @@ public enum GameArchives {
     public static let depth = 1
     /// Room kept free beyond what the files take, for the file system's own use.
     public static let spaceMargin: Int64 = 512 * 1024 * 1024
-    /// How often the progress is told and a stop looked for, in bytes written.
+    /// How often a copy tells its progress and looks for a stop, in bytes written.
     static let reportEvery: Int64 = 8 * 1024 * 1024
     static let chunk = 1024 * 1024
 
@@ -182,125 +182,26 @@ public enum GameArchives {
         return target
     }
 
-    /// The one top folder every entry is in ("PPSA01234/"), or empty.
-    static func commonFolder(_ names: [String]) -> String {
-        var first: String?
-        var any = false
-        for raw in names {
-            let name = raw.replacingOccurrences(of: "\\", with: "/")
-            guard let slash = name.firstIndex(of: "/"), slash != name.startIndex else {
-                // A file at the top: nothing to leave out.
-                if name.isEmpty { continue }
-                return ""
-            }
-            let top = String(name[...slash])
-            if first == nil { first = top }
-            if top != first { return "" }
-            if name.count > top.count { any = true }
-        }
-        guard any, let first, safeParts(first) != nil else { return "" }
-        return first
-    }
-
-    /// What the zip at `url` holds. Throws when it is not a zip (or not a whole one yet).
+    /// What the zip or .ffpfsc at `url` holds, read by the Rust conversion backend. Throws when it
+    /// is not one (or not a whole one yet).
     public static func plan(_ url: URL) throws -> ArchivePlan {
-        if Ffpfsc.matches(url) { return try Ffpfsc.plan(url) }
-        let entries = try ZipReader.list(url)
-        let strip = commonFolder(entries.map(\.name))
-        var plan = ArchivePlan(files: 0, size: 0, strip: strip, looksLikeGame: false, refused: [])
-        var eboot = false, parameters = false
-        var parameterIndex: Int?
-        var parameterDepth = 99
-        for (index, entry) in entries.enumerated() {
-            guard entry.readable, let parts = safeParts(entry.name, strip: strip) else {
-                plan.refused.append(entry.name)
-                continue
-            }
-            guard entry.kind == .file, !parts.isEmpty else { continue }
-            plan.files += 1
-            plan.size += entry.size
-            // A dump at the top, or in a folder or two below it.
-            if parts.count <= 3, parts.last!.lowercased() == "eboot.bin" { eboot = true }
-            let last = parts.count
-            if last >= 2, last <= 4, parts[last - 2] == "sce_sys", parts[last - 1] == "param.json" {
-                parameters = true
-                if last < parameterDepth, entry.size < 1024 * 1024 {
-                    parameterIndex = index
-                    parameterDepth = last
-                }
-            }
-        }
-        plan.looksLikeGame = eboot && parameters
-        if let parameterIndex, let data = try? ZipReader.contents(url, entry: parameterIndex, limit: 1024 * 1024),
-           let about = parse(data) {
-            plan.titleID = about["titleId"] as? String
-            plan.version = about["contentVersion"] as? String
-        }
-        return plan
+        let read = try RustBackend.plan(url)
+        return ArchivePlan(files: read.files, size: read.size, strip: read.strip, looksLikeGame: read.looksLikeGame,
+                           refused: read.refused, titleID: read.titleID, version: read.version,
+                           problem: read.problem, titleName: read.titleName, icon: read.icon)
     }
 
-    static func parse(_ data: Data) -> [String: Any]? {
-        var bytes = data
-        if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes = bytes.dropFirst(3) }
-        return (try? JSONSerialization.jsonObject(with: Data(bytes))) as? [String: Any]
-    }
-
-    /// Unpacks the zip at `url` into `into` (made fresh; it must not be there), the one folder
-    /// every file is in left out. `progress` hears the bytes written and the whole every few
-    /// megabytes; `cancelled` is asked as often. Folders and files only: links are skipped, and an
-    /// archive with a name that would land outside `into` is refused before anything is written.
-    /// On any failure or a stop, `into` is removed again.
+    /// Unpacks `url` into `into` (made fresh; it must not be there), the one folder every file is
+    /// in left out. `progress` hears the bytes written and the whole every few megabytes;
+    /// `cancelled` is asked as often. On any failure or a stop, `into` is removed again.
     public static func unpackSync(_ url: URL, into: URL, progress: ((Int64, Int64) -> Void)? = nil, cancelled: (() -> Bool)? = nil) throws {
-        if Ffpfsc.matches(url) { return try Ffpfsc.unpackSync(url, into: into, progress: progress, cancelled: cancelled) }
-        let plan = try plan(url)
-        if plan.files == 0 { throw ArchiveError("The archive has no files") }
-        if let first = plan.refused.first { throw ArchiveError("\(plan.refused.count) names would land outside the folder: \(first)") }
-        let fileManager = FileManager.default
-        if fileManager.fileExists(atPath: into.path) { throw ArchiveError("\(into.path) is there already") }
+        if cancelled?() == true { throw UnpackCancelled() }
         do {
-            try fileManager.createDirectory(at: into, withIntermediateDirectories: true)
-            var done: Int64 = 0, reported: Int64 = 0
-            progress?(0, plan.size)
-            let reader = try ZipReader(url)
-            while let entry = try reader.next() {
-                if cancelled?() == true { throw UnpackCancelled() }
-                if entry.kind == .link || entry.kind == .other { continue }
-                guard entry.readable, let target = safePath(into, entry.name, strip: plan.strip) else {
-                    throw ArchiveError("\(entry.name) would land outside the folder")
-                }
-                if entry.kind == .directory {
-                    try fileManager.createDirectory(at: target, withIntermediateDirectories: true)
-                    continue
-                }
-                try fileManager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                // O_NOFOLLOW: nothing inside `into` is a link, and nothing is written through one.
-                let descriptor = open(target.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
-                guard descriptor >= 0 else { throw ArchiveError("\(entry.name) could not be written: \(String(cString: strerror(errno)))") }
-                var written: Int64 = 0
-                do {
-                    defer { close(descriptor) }
-                    try reader.readData { buffer in
-                        var offset = 0
-                        while offset < buffer.count {
-                            let count = write(descriptor, buffer.baseAddress! + offset, buffer.count - offset)
-                            guard count > 0 else { throw ArchiveError("\(entry.name) could not be written: \(String(cString: strerror(errno)))") }
-                            offset += count
-                        }
-                        written += Int64(buffer.count)
-                        done += Int64(buffer.count)
-                        if done - reported >= reportEvery {
-                            reported = done
-                            if cancelled?() == true { throw UnpackCancelled() }
-                            progress?(done, plan.size)
-                        }
-                    }
-                }
-                if entry.size > 0, written != entry.size { throw ArchiveError("\(entry.name) came out at the wrong size") }
-            }
-            progress?(plan.size, plan.size)
-        } catch {
-            try? fileManager.removeItem(at: into)
-            throw error
+            try RustBackend.unpack(url, into: into, progress: progress, cancelled: cancelled)
+        } catch is RustBackend.Cancelled {
+            throw UnpackCancelled()
+        } catch let failure as RustBackend.Failure {
+            throw ArchiveError(failure.message)
         }
     }
 
@@ -323,8 +224,9 @@ public enum GameArchives {
     }
 }
 
-/// A zip read through macOS's libarchive, its central directory first (the seekable reader), so a
-/// list of a large zip reads no file contents.
+/// A zip read through macOS's libarchive. The launcher's own signed toolkit release is unpacked
+/// with it, its files checked against the signed list as they are written; game dumps go through
+/// the Rust backend instead.
 final class ZipReader {
     enum Kind { case file, directory, link, other }
 
@@ -377,38 +279,13 @@ final class ZipReader {
 
     /// The current entry's bytes, a chunk at a time.
     func readData(_ body: (UnsafeRawBufferPointer) throws -> Void) throws {
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: GameArchives.chunk, alignment: 16)
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: 1 << 20, alignment: 16)
         defer { buffer.deallocate() }
         while true {
-            let count = archive_read_data(handle, buffer, GameArchives.chunk)
+            let count = archive_read_data(handle, buffer, 1 << 20)
             if count == 0 { return }
             guard count > 0 else { throw ArchiveError("the zip's data cannot be read: \(error)") }
             try body(UnsafeRawBufferPointer(start: buffer, count: count))
         }
-    }
-
-    /// Every entry, in the zip's order.
-    static func list(_ url: URL) throws -> [Entry] {
-        let reader = try ZipReader(url)
-        var entries: [Entry] = []
-        while let entry = try reader.next() { entries.append(entry) }
-        return entries
-    }
-
-    /// The bytes of the entry at `index` in the zip's order, at most `limit` of them.
-    static func contents(_ url: URL, entry index: Int, limit: Int) throws -> Data {
-        let reader = try ZipReader(url)
-        var position = 0
-        while try reader.next() != nil {
-            defer { position += 1 }
-            guard position == index else { continue }
-            var data = Data()
-            try reader.readData { buffer in
-                data.append(contentsOf: buffer)
-                if data.count > limit { throw ArchiveError("too large") }
-            }
-            return data
-        }
-        throw ArchiveError("no entry \(index)")
     }
 }

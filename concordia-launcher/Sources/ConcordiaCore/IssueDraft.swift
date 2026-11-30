@@ -9,11 +9,11 @@ public struct IssueDraft: Sendable {
         public let value: String
     }
 
-    public static let repository = "AnyTogether/AnyPS5-ARM"
+    public static let repository = "Cr3D0o/Concordia"
     /// The engine's own repository, for a bug in the engine rather than in the Mac port.
     public static let engineRepository = "boykopovar/Concordia"
     /// Where the launcher's own crashes and stalls go (.github/ISSUE_TEMPLATE/launcher_crash.yml).
-    public static let launcherRepository = "AnyTogether/AnyPS5-ARM"
+    public static let launcherRepository = "Cr3D0o/Concordia"
     public static let maximumLength = 7000
     /// One log line longer than this is cut, so it cannot crowd out the rest.
     static let lineLimit = 300

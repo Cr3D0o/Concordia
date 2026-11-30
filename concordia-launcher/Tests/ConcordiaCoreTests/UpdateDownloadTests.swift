@@ -37,7 +37,7 @@ final class SlowServer: @unchecked Sendable {
         _ = ready.wait(timeout: .now() + 5)
     }
 
-    var url: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/AnyPS5-macOS.zip")! }
+    var url: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/Concordia-macOS.zip")! }
 }
 
 final class UpdateDownloadTests: XCTestCase {

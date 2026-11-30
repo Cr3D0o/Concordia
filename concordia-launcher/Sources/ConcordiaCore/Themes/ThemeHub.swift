@@ -1,12 +1,12 @@
 import Foundation
 
 /// The shared place for themes: an index of what people shared, read from a web address, and
-/// each theme's file to download. It starts as a folder in the Concordia-ARM repository on GitHub
+/// each theme's file to download. It starts as a folder in the Concordia repository on GitHub
 /// (shared by a pull request), to move to Concordia's own server.
 public enum ThemeHub {
-    public static let defaultBase = URL(string: "https://raw.githubusercontent.com/AnyTogether/AnyPS5-ARM/main/hub/")!
+    public static let defaultBase = URL(string: "https://raw.githubusercontent.com/Cr3D0o/Concordia/main/hub/")!
     /// Where a theme is shared from: a new issue on the repository, with the file attached.
-    public static let shareURL = URL(string: "https://github.com/AnyTogether/AnyPS5-ARM/issues/new?labels=theme&title=Theme%3A%20")!
+    public static let shareURL = URL(string: "https://github.com/Cr3D0o/Concordia/issues/new?labels=theme&title=Theme%3A%20")!
 
     public struct Theme: Identifiable, Equatable, Sendable {
         public var id: String { design.id }

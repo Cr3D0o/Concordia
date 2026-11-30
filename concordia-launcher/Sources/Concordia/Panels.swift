@@ -421,7 +421,7 @@ extension AppModel {
             PanelRow(id: "toolkit", title: T.text(.toolkitVersion), kind: .info(builtInToolkit.map { Toolkit.shortVersion($0.version) } ?? "—")),
             PanelRow(id: "author", title: T.text(.madeBy), kind: .info("Utku Halis")),
             PanelRow(id: "github", title: "GitHub", detail: "GitHub", symbol: "chevron.left.forwardslash.chevron.right", kind: .action(destructive: false) {
-                NSWorkspace.shared.open(URL(string: "https://github.com/AnyTogether/AnyPS5-ARM")!)
+                NSWorkspace.shared.open(URL(string: "https://github.com/Cr3D0o/Concordia")!)
             }),
             PanelRow(id: "upstream", title: T.text(.builtOn), detail: "github.com/boykopovar/Concordia", symbol: "heart", kind: .action(destructive: false) {
                 NSWorkspace.shared.open(URL(string: "https://github.com/boykopovar/Concordia")!)

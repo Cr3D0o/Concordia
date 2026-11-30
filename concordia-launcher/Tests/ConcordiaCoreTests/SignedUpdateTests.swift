@@ -64,13 +64,13 @@ final class SignedUpdateTests: XCTestCase {
         try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
         let info: NSDictionary = ["CFBundleIdentifier": "org.concordia.test", "CFBundleShortVersionString": version]
         info.write(to: app.appendingPathComponent("Info.plist"), atomically: true)
-        let zip = folder.appendingPathComponent("AnyPS5-macOS.zip")
+        let zip = folder.appendingPathComponent("Concordia-macOS.zip")
         try Updates.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.deletingLastPathComponent().path, zip.path])
         return try Data(contentsOf: zip)
     }
 
     func release(_ server: FileServer, signed: Bool = true) -> Updates.Release {
-        Updates.Release(tag: "v9.9.9-arm", version: "9.9.9", page: URL(string: "https://example.com/release")!, download: server.url("/AnyPS5-macOS.zip"), size: nil,
+        Updates.Release(tag: "v9.9.9-arm", version: "9.9.9", page: URL(string: "https://example.com/release")!, download: server.url("/Concordia-macOS.zip"), size: nil,
                         signature: signed ? ReleaseSigning.Assets(sums: server.url("/SHA256SUMS"), signature: server.url("/SHA256SUMS.sig")) : nil)
     }
 
@@ -87,8 +87,8 @@ final class SignedUpdateTests: XCTestCase {
 
     func testASignedUpdateIsInstalled() async throws {
         let zip = try appZip(version: "9.9.9")
-        let sums = sums(["AnyPS5-macOS.zip": zip, "install.sh": Data("#!/bin/sh\n".utf8)])
-        let server = try FileServer(files: ["/AnyPS5-macOS.zip": zip, "/SHA256SUMS": sums, "/SHA256SUMS.sig": try signature(sums, by: key)])
+        let sums = sums(["Concordia-macOS.zip": zip, "install.sh": Data("#!/bin/sh\n".utf8)])
+        let server = try FileServer(files: ["/Concordia-macOS.zip": zip, "/SHA256SUMS": sums, "/SHA256SUMS.sig": try signature(sums, by: key)])
         defer { server.listener.cancel() }
         let app = try await Updates.prepare(release(server), bundleIdentifier: "org.concordia.test", current: "0.2.17", keys: trusted)
         XCTAssertEqual(app.lastPathComponent, "Concordia.app")
@@ -97,28 +97,28 @@ final class SignedUpdateTests: XCTestCase {
 
     func testATamperedUpdateIsRefusedBeforeItIsUnpacked() async throws {
         let zip = try appZip(version: "9.9.9")
-        let sums = sums(["AnyPS5-macOS.zip": zip])
+        let sums = sums(["Concordia-macOS.zip": zip])
         var tampered = zip
         tampered.append(0)
-        let server = try FileServer(files: ["/AnyPS5-macOS.zip": tampered, "/SHA256SUMS": sums, "/SHA256SUMS.sig": try signature(sums, by: key)])
+        let server = try FileServer(files: ["/Concordia-macOS.zip": tampered, "/SHA256SUMS": sums, "/SHA256SUMS.sig": try signature(sums, by: key)])
         defer { server.listener.cancel() }
         let refused = await failure { try await Updates.prepare(self.release(server), bundleIdentifier: "org.concordia.test", current: "0.2.17", keys: self.trusted) }
-        XCTAssertEqual(refused, "the update was not installed: AnyPS5-macOS.zip does not match the signed release (sha256)")
+        XCTAssertEqual(refused, "the update was not installed: Concordia-macOS.zip does not match the signed release (sha256)")
     }
 
     func testAnUpdateSignedByAnotherKeyIsRefusedBeforeTheDownload() async throws {
         let zip = try appZip(version: "9.9.9")
-        let sums = sums(["AnyPS5-macOS.zip": zip])
-        let server = try FileServer(files: ["/AnyPS5-macOS.zip": zip, "/SHA256SUMS": sums, "/SHA256SUMS.sig": try signature(sums, by: Curve25519.Signing.PrivateKey())])
+        let sums = sums(["Concordia-macOS.zip": zip])
+        let server = try FileServer(files: ["/Concordia-macOS.zip": zip, "/SHA256SUMS": sums, "/SHA256SUMS.sig": try signature(sums, by: Curve25519.Signing.PrivateKey())])
         defer { server.listener.cancel() }
         let refused = await failure { try await Updates.prepare(self.release(server), bundleIdentifier: "org.concordia.test", current: "0.2.17", keys: self.trusted) }
         XCTAssertTrue(refused?.hasPrefix("the update was not installed: the release is signed with a key this launcher does not trust") == true, refused ?? "")
-        XCTAssertFalse(server.requests.value.contains("/AnyPS5-macOS.zip"))
+        XCTAssertFalse(server.requests.value.contains("/Concordia-macOS.zip"))
     }
 
     func testAnUnsignedUpdateIsNeverInstalled() async throws {
         let zip = try appZip(version: "9.9.9")
-        let server = try FileServer(files: ["/AnyPS5-macOS.zip": zip])
+        let server = try FileServer(files: ["/Concordia-macOS.zip": zip])
         defer { server.listener.cancel() }
         let refused = await failure { try await Updates.prepare(self.release(server, signed: false), bundleIdentifier: "org.concordia.test", current: "0.2.17", keys: self.trusted) }
         XCTAssertEqual(refused, "Concordia 9.9.9 is not signed, so it was not installed; get it from https://example.com/release only if you trust it")
@@ -130,7 +130,7 @@ final class SignedUpdateTests: XCTestCase {
 
     func testTheReleaseListNamesTheSignatureFiles() throws {
         let json: [String: Any] = ["tag_name": "v0.2.17-arm", "html_url": "https://example.com/r", "assets": [
-            ["name": "AnyPS5-macOS.zip", "browser_download_url": "https://example.com/a.zip"],
+            ["name": "Concordia-macOS.zip", "browser_download_url": "https://example.com/a.zip"],
             ["name": "SHA256SUMS", "browser_download_url": "https://example.com/s"],
             ["name": "SHA256SUMS.sig", "browser_download_url": "https://example.com/g"],
             ["name": "Concordia-toolkit-macos-0.2.17-arm.zip", "browser_download_url": "https://example.com/t.zip", "digest": "sha256:" + String(repeating: "a", count: 64)],

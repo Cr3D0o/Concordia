@@ -141,14 +141,11 @@ public enum ToolkitVerifier {
     }
 }
 
-/// The toolkits attached to the launcher's GitHub releases. The release assets still use the
-/// upstream AnyPS5 name; the app's own files are the ones renamed to Concordia.
+/// The toolkits attached to the launcher's GitHub releases, named Concordia-toolkit-macos-.
 public enum EngineCatalogue {
-    public static let releasesURL = URL(string: "https://api.github.com/repos/AnyTogether/AnyPS5-ARM/releases?per_page=40")!
-    public static let assetPrefix = "AnyPS5-toolkit-macos-"
-    /// Older releases, and the signed fixtures, name the toolkit after the app.
-    public static let legacyAssetPrefix = "Concordia-toolkit-macos-"
-    public static let assetPrefixes = [assetPrefix, legacyAssetPrefix]
+    public static let releasesURL = URL(string: "https://api.github.com/repos/Cr3D0o/Concordia/releases?per_page=40")!
+    public static let assetPrefix = "Concordia-toolkit-macos-"
+    public static let assetPrefixes = [assetPrefix]
 
     public struct Entry: Codable, Equatable, Sendable, Identifiable {
         /// The release version in the asset's name, such as 0.2.16-arm.
@@ -172,16 +169,11 @@ public enum EngineCatalogue {
         public var id: String { release }
 
         /// The asset's name, as the release's SHA256SUMS lists it.
-        public var assetName: String { asset ?? EngineCatalogue.legacyAssetPrefix + release + ".zip" }
+        public var assetName: String { asset ?? EngineCatalogue.assetPrefix + release + ".zip" }
 
-        /// Every name a release may have used for this toolkit, the actual one first.
+        /// Every name this toolkit may have used, the actual one first.
         public var assetNames: [String] {
-            var names = [assetName]
-            for prefix in EngineCatalogue.assetPrefixes {
-                let name = prefix + release + ".zip"
-                if !names.contains(name) { names.append(name) }
-            }
-            return names
+            [assetName]
         }
 
         /// Signed; unsigned but older than signing (allowed with a warning); or unsigned and

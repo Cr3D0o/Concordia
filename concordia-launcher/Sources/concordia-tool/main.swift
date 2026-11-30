@@ -5,7 +5,7 @@ import Foundation
 // concordia-tool scan <games folder>
 // concordia-tool install <game folder> <games folder>    (CONCORDIA_TOOLKIT names the toolkit)
 // concordia-tool theme <snd0.at9> <out.wav>   (a game's theme song, decoded)
-// concordia-tool toolkit-check <AnyPS5-toolkit-macos-….zip> [<store folder>]   (unpacks and verifies it as the
+// concordia-tool toolkit-check <Concordia-toolkit-macos-….zip> [<store folder>]   (unpacks and verifies it as the
 //   launcher's engine picker does, into a temporary store unless one is named; prints its version)
 // concordia-tool engines   (the toolkits on GitHub's releases, as the engine picker lists them)
 // concordia-tool remote [--allow-all] [--devices <file>] [--port <control port>] [--games <folder> [--language en|tr]] [--hidden]

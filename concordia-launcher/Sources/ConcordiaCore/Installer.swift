@@ -757,7 +757,7 @@ public final class Installer: @unchecked Sendable {
         try fileManager.copyItem(at: toolkit.vulkan.appendingPathComponent("MoltenVK_icd.json"), to: icd.appendingPathComponent("MoltenVK_icd.json"))
         var script = Installer.launchHead(identifier: game.bundleIdentifier) + Installer.asyncSubmits
         if let patches, let resolution = patches.resolution, let offsets = patches.resolutionOffsets(in: eboot) {
-            try GamePatches.write(resolution: resolution.default, offsets: offsets, to: eboot)
+            try patches.write(resolution: resolution.default, to: eboot)
             let choices = "resolution_default=\(resolution.default)\nresolution_choices='\(resolution.choices.joined(separator: " "))'\nresolution_width=\(offsets.width)\nresolution_height=\(offsets.height)\n"
             try choices.write(to: resources.appendingPathComponent("resolution.txt"), atomically: true, encoding: .utf8)
             script += Installer.resolutionChoice
