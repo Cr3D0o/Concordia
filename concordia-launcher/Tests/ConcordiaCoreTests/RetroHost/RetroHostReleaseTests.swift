@@ -5,9 +5,9 @@ import XCTest
 /// A host release as the host repository publishes it, recorded in Fixtures/RetroHostRelease (the
 /// same files as Concordia Desktop's test/fixtures/retro_host_release): each system's zip and `.files`
 /// and the source archive, packed from small stand-in files by that repository's
-/// tools/package_release.py, SHA256SUMS from its `--sums`, and SHA256SUMS.sig written by this
-/// repository's tools/release/sign.sh with the throwaway key beside them (test-release-signing.key),
-/// which no launcher trusts. Nothing in it is a program; nothing here runs it.
+/// tools/package_release.py, SHA256SUMS from its `--sums`, and SHA256SUMS.sig written with the
+/// throwaway key beside them (test-release-signing.key), which no launcher trusts. Nothing in it
+/// is a program; nothing here runs it.
 enum RetroHostReleaseFixture {
     static let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .appendingPathComponent("../Fixtures/RetroHostRelease").standardized

@@ -1,9 +1,9 @@
 import CryptoKit
 import Foundation
 
-/// Signed releases (docs/dev/SIGNED_UPDATES.md): a release carries SHA256SUMS (the sha256 of each
-/// of its files) and SHA256SUMS.sig (Ed25519 signatures of SHA256SUMS by the release keys,
-/// tools/release/sign.sh). The launcher trusts the keys built into it (`ReleaseKeys`) and checks
+/// Signed releases: a release carries SHA256SUMS (the sha256 of each of its files) and
+/// SHA256SUMS.sig (Ed25519 signatures of SHA256SUMS by the release keys,
+/// scripts/release-signing.swift). The launcher trusts the keys built into it (`ReleaseKeys`) and checks
 /// the signature, then the downloaded file against the sums, before it replaces itself or
 /// unpacks an engine.
 public enum ReleaseSigning {
