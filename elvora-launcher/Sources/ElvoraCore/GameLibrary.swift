@@ -11,6 +11,8 @@ public struct Game: Identifiable, Hashable, Sendable {
         case unreadable
         /// No eboot.bin: a PS1, PS2 or PS3 disc that an installed emulator plays (`retro`).
         case disc
+        /// An Xbox Series title (`xbox`): a console PE32+ the launcher recognises but cannot start.
+        case xbox
     }
 
     /// What the launcher keeps per game under (last played, sizes, records): the folder's path
@@ -42,6 +44,8 @@ public struct Game: Identifiable, Hashable, Sendable {
     public var isDecoy: Bool = false
     /// A decoy build's displayed size in bytes (elvora-decoy.json `sizeGB`); nil measures the folder.
     public var decoySizeBytes: Int64? = nil
+    /// The Xbox Series image an `.xbox` title is (`XboxDetect`); nil for every other game.
+    public var xbox: XboxImage? = nil
 
     public var bundleIdentifier: String {
         "org.elvora." + titleID.lowercased().filter { $0.isLetter || $0.isNumber }
@@ -218,6 +222,7 @@ public enum GameLibrary {
             a.folder == b.folder && a.titleID == b.titleID && a.name == b.name && a.version == b.version && a.icon == b.icon
                 && a.background == b.background && a.music == b.music && a.executable == b.executable && a.ageLevels == b.ageLevels
                 && a.update == b.update && a.addons == b.addons && a.id == b.id && a.retro == b.retro && a.files == b.files && a.isDecoy == b.isDecoy && a.decoySizeBytes == b.decoySizeBytes
+                && a.xbox == b.xbox
         }
     }
 
@@ -259,8 +264,16 @@ public enum GameLibrary {
             let bytes = value.doubleValue * 1_000_000_000
             return bytes > 0 ? Int64(bytes) : nil
         }
-        if includeRetro, !fileManager.fileExists(atPath: eboot.path) {
-            return inspectRetro(folder, root: root, hostPs2: hostPs2) ?? inspectPS3(folder, root: root, cache: cache ?? retroCache)
+        if includeRetro, !fileManager.fileExists(atPath: eboot.path),
+           let retroGame = inspectRetro(folder, root: root, hostPs2: hostPs2) ?? inspectPS3(folder, root: root, cache: cache ?? retroCache) {
+            return retroGame
+        }
+        // An Xbox Series title: a console PE32+ and no PS5 eboot.bin. It is listed with what the
+        // image asks for, and never started: the engine maps it but has no GDK runtime yet
+        // (docs/elvora-xbox-runtime.md).
+        if !fileManager.fileExists(atPath: eboot.path), let image = XboxDetect.title(in: folder) {
+            return Game(folder: folder, titleID: image.identifier, name: image.titleName, version: "", icon: nil,
+                        background: nil, music: nil, executable: .xbox, xbox: image)
         }
         guard fileManager.fileExists(atPath: eboot.path),
               let data = try? Data(contentsOf: system.appendingPathComponent("param.json")),

@@ -236,6 +236,8 @@ enum GameState: Equatable {
     case installed(outdated: Bool)
     /// A disc whose console has no emulator chosen yet (Settings › Emulators).
     case needsEmulator
+    /// An Xbox Series title: recognised in the library, which Elvora has no runtime to start.
+    case xbox
     case starting
     case running
     /// Stop asked it to close: it may still be saving (GameStop.swift).
@@ -1738,6 +1740,8 @@ final class AppModel: ObservableObject {
         if running?.game.id == game.id || emulator?.game.id == game.id { return stopping ? .stopping : .running }
         // A disc is ready once its console's emulator is chosen: nothing of it is unlocked.
         if let disc = game.retro { return retroPlayable(disc.platform) ? .installed(outdated: false) : .needsEmulator }
+        // An Xbox Series title is shown as what it is: found, identified, not startable yet.
+        if game.executable == .xbox { return .xbox }
         if let (step, fraction) = progress[game.id] { return .installing(step: step, fraction: fraction) }
         if queue.contains(game.id) { return .queued }
         if let failure = failures[game.id] { return .failed(failure) }
@@ -2619,6 +2623,7 @@ final class AppModel: ObservableObject {
         // The rebuild of a copy that is still there failed: try again, or play it as it is.
         case .failed where installedRecords[game.id] != nil: open(.updateChoice)
         case .locked, .failed: unlock(game)
+        case .xbox: show(T.text(.xboxNotSupported), symbol: "xbox.logo")
         case .installing where isPreparing(game): promotePreparation(game)
         // An unlock asked for stops without being lost: Pause, then Resume (the small Cancel
         // button beside it drops it); while it is being cancelled, nothing to press.
@@ -3591,7 +3596,7 @@ final class AppModel: ObservableObject {
     func remoteGame(_ game: Game) -> RemoteGame {
         let state: RemoteGame.State
         switch self.state(of: game) {
-        case .unreadable, .needsEmulator: state = .unavailable
+        case .unreadable, .needsEmulator, .xbox: state = .unavailable
         case .locked, .failed: state = .locked
         // Paused by hand, nothing goes on: as good as locked to the phone, whose Unlock resumes it.
         case .installing where unlockControl(game) == .paused: state = .locked

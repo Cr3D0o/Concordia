@@ -127,6 +127,29 @@ not.
 These are file-backed backends, not CoreAudio/IOKit device backends. A CoreAudio output unit and
 a GameController HID source are still to be written behind the same traits.
 
+## Launcher recognition
+
+The launcher now finds and identifies an Xbox Series title on its own, so a dump shows up in the
+library instead of being skipped:
+
+- `elvora-launcher/Sources/ElvoraCore/XboxDump.swift` reads the PE32+ header with every access
+  bounded by the file's length: machine `0x8664`, preferred base, entry RVA, image size, subsystem,
+  the section table with each section's protection, and the import table's module names. A
+  truncated or non-PE file is `nil`, never a crash.
+- `XboxDetect.title(in:)` identifies a folder by the known title executable
+  (`game_scarlett_master.exe` → **GTA VI**), else by a PE32+ that imports a GDK module
+  (`xgameruntime.dll`, `xmem.dll`, `d3d12_xs.dll`, …). A Windows program that imports
+  `kernel32.dll` is not taken for one.
+- `GameLibrary.inspect` returns such a title as `Game.Executable.xbox` with a stable identifier
+  derived from the image (base, entry, size), so the same dump in two folders is one game. It is
+  never treated as a PS5 dump: the branch only runs when there is no `eboot.bin`.
+- `GameState.xbox` shows it with an Xbox mark in the grid, and Play reports that the Xbox runtime
+  is not implemented yet (`xboxNotSupported`) instead of trying to unlock or start it. The phone's
+  game list shows it as unavailable.
+
+Recognising a dump is not running it. Everything in “What still blocks a GTA VI boot” below stays
+true; the library entry is the honest surface for that gap until those gates are met.
+
 ## What still blocks a GTA VI boot
 
 1. PE imports are parsed but the title's IAT is not patched yet, so no GDK call is reached from

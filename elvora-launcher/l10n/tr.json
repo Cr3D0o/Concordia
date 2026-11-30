@@ -217,6 +217,8 @@
   "quit": "Çık",
   "confirm": "Onayla",
   "unreadableDump": "Bu dump şifreli ya da bozuk, açılamaz.",
+  "xboxTitle": "Xbox",
+  "xboxNotSupported": "Bu bir Xbox Series oyunu. Elvora onu tanıyor, ancak Xbox çalışma ortamı henüz uygulanmadığı için başlatamıyor.",
   "togetherIntro": "Elvora'a giriş yap",
   "togetherIntroDetail": "Profilin, kupaların ve arkadaşların online. Şifre yok: e-postayla ya da web sitesinden bir kod.",
   "togetherEmail": "E-posta",

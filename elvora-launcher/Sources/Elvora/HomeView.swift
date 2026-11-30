@@ -571,6 +571,17 @@ struct GameTile: View {
                     .background(Circle().fill(Color.black.opacity(0.55)).padding(size * 0.035))
                     .accessibilityLabel(T.text(state == .unreadable ? .unreadableDump : (state == .locked ? .locked : .failed)))
             }
+        case .xbox:
+            // An Xbox Series title: recognised, with the mark that says what it is.
+            ZStack(alignment: .bottomTrailing) {
+                Color.black.opacity(0.42)
+                Image(systemName: "xbox.logo")
+                    .font(.system(size: size * 0.13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(size * 0.08)
+                    .background(Circle().fill(Color.black.opacity(0.55)).padding(size * 0.035))
+                    .accessibilityLabel(T.text(.xboxTitle))
+            }
         case .needsEmulator:
             // Emulator required: dimmed, with the settings mark its button opens.
             ZStack(alignment: .bottomTrailing) {
@@ -621,6 +632,7 @@ struct StateLabel: View {
             case .locked: return ("lock.fill", T.text(.locked), .white.opacity(0.75))
             case .unreadable: return ("xmark.octagon.fill", T.text(.unreadableDump), Color(red: 1, green: 0.6, blue: 0.55))
             case .needsEmulator: return ("gearshape.fill", TRetro.text(.retroEmulatorNeeded), .white.opacity(0.75))
+            case .xbox: return ("xbox.logo", T.text(.xboxTitle), .white.opacity(0.75))
             case .queued: return ("clock", T.text(.queued), .white.opacity(0.75))
             case .installing where game.flatMap(model.unlockControl) == .cancelling: return ("xmark.circle", TUnlock.text(.unlockCancelling), .white.opacity(0.75))
             case .installing where game.flatMap(model.unlockControl) == .paused: return ("pause.circle.fill", TUnlock.text(.unlockPausedState), .white.opacity(0.75))
@@ -785,6 +797,7 @@ struct HeroInfo: View {
         switch state {
         case .installed: return T.text(.play)
         case .needsEmulator: return TRetro.text(.retroChooseEmulator)
+        case .xbox: return T.text(.xboxTitle)
         case .locked, .unreadable: return T.text(.unlock)
         case .failed: return T.text(.retry)
         case .installing, .queued: return T.text(.cancel)
@@ -826,6 +839,7 @@ struct HeroInfo: View {
         switch state {
         case .installed: return "play.fill"
         case .needsEmulator: return "gearshape.fill"
+        case .xbox: return "xbox.logo"
         case .locked, .unreadable: return "lock.open.fill"
         case .failed: return "arrow.clockwise"
         case .installing, .queued: return "xmark"

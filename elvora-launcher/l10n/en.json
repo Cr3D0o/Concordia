@@ -217,6 +217,8 @@
   "quit": "Quit",
   "confirm": "Confirm",
   "unreadableDump": "This dump is encrypted or damaged and cannot be opened.",
+  "xboxTitle": "Xbox",
+  "xboxNotSupported": "This is an Xbox Series title. Elvora recognises it, but the Xbox runtime is not implemented yet, so it cannot start.",
   "togetherIntro": "Sign in to Elvora",
   "togetherIntroDetail": "Your profile, trophies and friends, online. No password: a code by email or from the website.",
   "togetherEmail": "Email",
