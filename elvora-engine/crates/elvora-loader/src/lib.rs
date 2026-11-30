@@ -1,12 +1,13 @@
 //! Map a clean PS5 ELF into the Elvora guest arena.
 //!
-//! This is the first loader step: `PT_LOAD` segments are copied into a reserved arena and their
-//! entry point is exposed. Relocations, module graphs, imports and per-page protections are
-//! deliberately later milestones; the loader is already bounded and reports malformed images
-//! instead of touching host memory outside the arena.
+//! `PT_LOAD` segments are copied into a reserved arena, validated and page-protected. RELA/GOT
+//! imports are extracted for the HLE runtime to bind. Module graphs and cross-module resolution
+//! remain separate milestones; this loader never touches host memory outside its arena.
 
 use elvora_abi::{align_down, align_up};
-use elvora_elf::{ElfError, ElfInfo, PT_LOAD};
+use elvora_elf::{
+    ElfError, ElfInfo, Relocation, SceImport, PT_LOAD, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT,
+};
 
 const PF_W: u32 = 2;
 use elvora_mem::GuestArena;
@@ -22,11 +23,19 @@ pub struct LoadedSegment {
     pub flags: u32,
 }
 
+/// A relocation the runtime can bind to an engine implementation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedImport {
+    pub offset: u64,
+    pub import: SceImport,
+}
+
 /// A loaded image and the arena that owns its memory.
 #[derive(Debug)]
 pub struct LoadedImage {
     pub entry: u64,
     pub segments: Vec<LoadedSegment>,
+    pub imports: Vec<LoadedImport>,
     pub arena: GuestArena,
 }
 
@@ -36,6 +45,7 @@ pub enum LoadError {
     Elf(String),
     Memory(String),
     Image(String),
+    UnboundImport(String),
 }
 
 impl fmt::Display for LoadError {
@@ -44,6 +54,7 @@ impl fmt::Display for LoadError {
             Self::Elf(message) | Self::Memory(message) | Self::Image(message) => {
                 f.write_str(message)
             }
+            Self::UnboundImport(message) => f.write_str(message),
         }
     }
 }
@@ -69,6 +80,18 @@ impl From<io::Error> for LoadError {
 /// address zero.
 pub fn load(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
     let info = ElfInfo::parse(bytes)?;
+    if info.machine != 0x3e {
+        return Err(LoadError::Image(format!(
+            "unsupported machine 0x{:04x}; the engine executes x86-64",
+            info.machine
+        )));
+    }
+    if info.e_type != 0xfe10 && info.e_type != 2 {
+        return Err(LoadError::Image(format!(
+            "unsupported ELF type 0x{:04x}",
+            info.e_type
+        )));
+    }
     let segments: Vec<&elvora_elf::ProgramHeader> = info
         .program_headers
         .iter()
@@ -159,12 +182,83 @@ pub fn load(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
         ));
     }
     apply_protections(&mut arena, &loaded)?;
+    let imports = relocation_imports(&info.relocations, &info.sce_imports);
 
     Ok(LoadedImage {
         entry: info.entry,
         segments: loaded,
+        imports,
         arena,
     })
+}
+
+fn relocation_imports(relocations: &[Relocation], imports: &[SceImport]) -> Vec<LoadedImport> {
+    relocations
+        .iter()
+        .filter(|relocation| matches!(relocation.kind, R_X86_64_JUMP_SLOT | R_X86_64_GLOB_DAT))
+        .filter_map(|relocation| {
+            imports
+                .iter()
+                .find(|import| import.symbol_index == relocation.symbol_index)
+                .map(|import| LoadedImport {
+                    offset: relocation.offset,
+                    import: import.clone(),
+                })
+        })
+        .collect()
+}
+
+impl LoadedImage {
+    /// Patches every import slot with the value `resolve` returns for its exact NID.
+    ///
+    /// The GOT page is made writable for the write; guest code pages are never made
+    /// executable or writable by this operation. A missing implementation is an error, not a
+    /// silently installed zero: a runtime must know which import it failed to provide.
+    pub fn bind_imports<F>(&mut self, mut resolve: F) -> Result<usize, LoadError>
+    where
+        F: FnMut(&SceImport) -> Option<u64>,
+    {
+        let imports = self.imports.clone();
+        let page = self.arena.page_size();
+        // Resolve and validate every slot before a single byte is written. A missing handler
+        // or an out-of-range relocation must leave the image exactly as it was.
+        let mut writes = Vec::with_capacity(imports.len());
+        for entry in &imports {
+            let value = resolve(&entry.import).ok_or_else(|| {
+                LoadError::UnboundImport(format!(
+                    "no host implementation for {}#{}#{}",
+                    entry.import.nid, entry.import.library_code, entry.import.module_code
+                ))
+            })?;
+            let start = usize::try_from(entry.offset)
+                .map_err(|_| LoadError::Image("an import slot is too large".to_owned()))?;
+            let end = start
+                .checked_add(8)
+                .ok_or_else(|| LoadError::Image("an import slot overflows".to_owned()))?;
+            if end > self.arena.len() {
+                return Err(LoadError::Image(
+                    "an import slot is outside the guest arena".to_owned(),
+                ));
+            }
+            let page_start = align_down(start, page)
+                .ok_or_else(|| LoadError::Image("an import slot has no page".to_owned()))?;
+            let page_end = align_up(end, page)
+                .ok_or_else(|| LoadError::Image("an import slot has no page".to_owned()))?;
+            writes.push((page_start, page_end, start, value));
+        }
+        // Make every page writable before writing; if mprotect fails, no slot has changed.
+        for (page_start, page_end, _, _) in &writes {
+            self.arena
+                .commit(*page_start, page_end - page_start, true)?;
+        }
+        for (_, _, start, value) in writes {
+            self.arena
+                .write(start, 8)
+                .map_err(|error| LoadError::Memory(error.to_string()))?
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(imports.len())
+    }
 }
 
 /// Applies one protection per guest page. A page shared by a code and a data segment stays
@@ -299,5 +393,57 @@ mod tests {
         let mut image = load(&bytes).expect("load");
         assert!(image.arena.read(0x1000, 1).is_ok());
         assert!(image.arena.write(0x1000, 1).is_err());
+    }
+
+    #[test]
+    fn binds_a_relocation_to_a_host_value() {
+        let mut image = load(&synthetic(&[0xf4])).expect("load");
+        image.imports.push(LoadedImport {
+            offset: 0x1000,
+            import: SceImport {
+                symbol_index: 1,
+                nid: "GtuZGmN-tKw".parse().expect("NID"),
+                library_code: "A".to_owned(),
+                module_code: "B".to_owned(),
+            },
+        });
+        let bound = image
+            .bind_imports(|_| Some(0xe1fa_0000_0000_0001))
+            .expect("bind");
+        assert_eq!(bound, 1);
+        assert_eq!(
+            image.arena.read(0x1000, 8).expect("slot"),
+            &0xe1fa_0000_0000_0001_u64.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn an_invalid_later_slot_leaves_earlier_slots_untouched() {
+        let mut image = load(&synthetic(&[0xf4])).expect("load");
+        image.imports.push(LoadedImport {
+            offset: 0x1000,
+            import: SceImport {
+                symbol_index: 1,
+                nid: "GtuZGmN-tKw".parse().expect("NID"),
+                library_code: "A".to_owned(),
+                module_code: "B".to_owned(),
+            },
+        });
+        let outside = image.arena.len() as u64 + 8;
+        image.imports.push(LoadedImport {
+            offset: outside,
+            import: SceImport {
+                symbol_index: 1,
+                nid: "GtuZGmN-tKw".parse().expect("NID"),
+                library_code: "A".to_owned(),
+                module_code: "B".to_owned(),
+            },
+        });
+        let error = image
+            .bind_imports(|_| Some(0xe1fa_0000_0000_0001))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("outside the guest arena"));
+        assert_eq!(image.arena.read(0x1000, 8).expect("slot")[0], 0xf4);
     }
 }

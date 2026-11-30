@@ -137,8 +137,7 @@ pub fn plan(path: &Path) -> Result<Plan, String> {
             eboot = true;
         }
         let last = parts.len();
-        if last >= 2
-            && last <= 4
+        if (2..=4).contains(&last)
             && parts[last - 2] == "sce_sys"
             && parts[last - 1] == "param.json"
         {

@@ -1,0 +1,16 @@
+[package]
+name = "elvora-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Elvora engine runtime: image, HLE boundary, platform services and execution loop"
+
+[dependencies]
+elvora-cpu = { path = "../elvora-cpu" }
+elvora-elf = { path = "../elvora-elf" }
+elvora-hle = { path = "../elvora-hle" }
+elvora-loader = { path = "../elvora-loader" }
+elvora-platform = { path = "../elvora-platform" }
+elvora-self = { path = "../elvora-self" }
+sha2.workspace = true

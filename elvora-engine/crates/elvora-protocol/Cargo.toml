@@ -1,0 +1,11 @@
+[package]
+name = "elvora-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Versioned launcher-to-engine protocol for the Elvora runtime"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

@@ -1,8 +1,8 @@
-//! Turns a decrypted SELF or fSELF container into the clean ELF the relinker reads.
+//! Turns a decrypted SELF or fSELF container into the clean ELF the engine and relinker read.
 //!
-//! This is the backend copy of `tools/unwrap_self.py` and the Swift `SelfUnwrap` it replaces.
-//! The three must write the same bytes: the tests below build synthetic containers, and
-//! `scripts/compare-unwrap.sh` checks real dumps.
+//! This is the shared container reader used by `elvora-runtime` and the launcher's
+//! `elvora-backend`. It replaces the earlier backend-only copy; the tests below build synthetic
+//! containers, and `scripts/compare-unwrap.sh` checks real dumps.
 
 use std::fmt;
 
@@ -147,7 +147,7 @@ fn read_records(data: &[u8]) -> Vec<Record> {
         if size == 0 || size != size_again {
             break;
         }
-        if segment >= length || segment < 0x350 || segment % 0x10 != 0 {
+        if segment >= length || segment < 0x350 || !segment.is_multiple_of(0x10) {
             break;
         }
         if size > length {
@@ -413,11 +413,11 @@ fn place_segments(data: &[u8], headers: &mut [Header], records: &[Record]) -> Re
         }
     }
 
-    for index in 0..headers.len() {
-        if headers[index].kind == PT_LOAD && headers[index].size == 0 {
+    for (index, header) in headers.iter().enumerate() {
+        if header.kind == PT_LOAD && header.size == 0 {
             continue;
         }
-        if headers[index].source > length || headers[index].size > length - headers[index].source {
+        if header.source > length || header.size > length - header.source {
             return refuse(format!("segment {index} does not fit the file"));
         }
     }
@@ -474,33 +474,33 @@ pub fn unwrap(data: &[u8]) -> Result<Vec<u8>, Refused> {
 
     let mut regions: Vec<Region> = Vec::new();
     let mut load_regions: Vec<Option<usize>> = vec![None; headers.len()];
-    for index in 0..headers.len() {
-        if headers[index].kind == PT_LOAD && headers[index].size != 0 {
+    for (index, header) in headers.iter().enumerate() {
+        if header.kind == PT_LOAD && header.size != 0 {
             let id = regions.len();
             regions.push(Region {
                 id,
-                old: headers[index].source,
-                size: headers[index].size,
-                vaddr: headers[index].vaddr,
-                align: headers[index].align,
+                old: header.source,
+                size: header.size,
+                vaddr: header.vaddr,
+                align: header.align,
                 new: 0,
             });
             load_regions[index] = Some(id);
         }
     }
 
-    for index in 0..headers.len() {
-        if headers[index].kind == PT_LOAD || headers[index].size == 0 {
+    for header in &headers {
+        if header.kind == PT_LOAD || header.size == 0 {
             continue;
         }
-        if region_containing(&regions, headers[index].source, headers[index].size).is_none() {
+        if region_containing(&regions, header.source, header.size).is_none() {
             let id = regions.len();
             regions.push(Region {
                 id,
-                old: headers[index].source,
-                size: headers[index].size,
-                vaddr: headers[index].vaddr,
-                align: headers[index].align,
+                old: header.source,
+                size: header.size,
+                vaddr: header.vaddr,
+                align: header.align,
                 new: 0,
             });
         }
@@ -551,35 +551,33 @@ pub fn unwrap(data: &[u8]) -> Result<Vec<u8>, Refused> {
         result[to..to + size].copy_from_slice(&data[from..from + size]);
     }
 
-    for index in 0..headers.len() {
-        if headers[index].size == 0
-            && (headers[index].kind == PT_LOAD || headers[index].source == 0)
-        {
-            headers[index].placed = if headers[index].kind == PT_LOAD {
-                headers[index].vaddr % headers[index].align.max(1)
+    for (index, header) in headers.iter_mut().enumerate() {
+        if header.size == 0 && (header.kind == PT_LOAD || header.source == 0) {
+            header.placed = if header.kind == PT_LOAD {
+                header.vaddr % header.align.max(1)
             } else {
                 0
             };
             continue;
         }
-        let host = if headers[index].kind == PT_LOAD {
+        let host = if header.kind == PT_LOAD {
             Some(index)
         } else {
-            headers[index].host
+            header.host
         };
         let region = host.and_then(|host| load_regions[host]).or_else(|| {
-            region_containing(&regions, headers[index].source, headers[index].size)
+            region_containing(&regions, header.source, header.size)
                 .map(|position| regions[position].id)
         });
-        headers[index].placed = region
+        header.placed = region
             .and_then(|id| {
                 regions
                     .iter()
                     .find(|region| region.id == id)
-                    .map(|region| region.new + (headers[index].source - region.old))
+                    .map(|region| region.new + (header.source - region.old))
             })
-            .unwrap_or(headers[index].source);
-        if headers[index].placed + headers[index].size > result.len() as u64 {
+            .unwrap_or(header.source);
+        if header.placed + header.size > result.len() as u64 {
             return refuse(format!("segment {index} escaped the output"));
         }
     }
@@ -644,9 +642,9 @@ mod tests {
             .max()
             .unwrap_or(0x400);
         let mut data = vec![0u8; length.max(end).max(0x400)];
-        for index in 0x400..data.len() {
+        for (index, byte) in data.iter_mut().enumerate().skip(0x400) {
             // Low entropy, so a large synthetic segment is not mistaken for ciphertext.
-            data[index] = (index % 32) as u8;
+            *byte = (index % 32) as u8;
         }
         put32(&mut data, 0, SELF_MAGIC);
         let mut record = 0x40;

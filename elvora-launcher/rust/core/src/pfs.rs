@@ -131,7 +131,6 @@ struct Inode {
     mode: u64,
     flags: u32,
     size: i64,
-    blocks: i64,
     start: i64,
 }
 
@@ -177,7 +176,7 @@ impl<'a> Image<'a> {
             return Err(Failure::Unsupported("signed, encrypted or 64-bit PFS".into()));
         }
         let block = le(&header, 0x20, 4);
-        if block < 0x1000 || block > 0x100000 || block & (block - 1) != 0 {
+        if !(0x1000..=0x100000).contains(&block) || block & (block - 1) != 0 {
             return Err(Failure::Unsupported(format!("block size {block}")));
         }
         let block_size = block as i64;
@@ -185,7 +184,7 @@ impl<'a> Image<'a> {
         let blocks = size_field(&header, 0x38)?;
         let inode_blocks = size_field(&header, 0x40)?;
         let per_block = block_size / INODE_SIZE;
-        if inodes < 3 || inodes > MAX_INODES || inode_blocks < 1 || inode_blocks > MAX_INODES {
+        if !(3..=MAX_INODES).contains(&inodes) || !(1..=MAX_INODES).contains(&inode_blocks) {
             return Err(Failure::Damaged("impossible inode count".into()));
         }
         if inodes > inode_blocks * per_block {
@@ -233,7 +232,6 @@ impl<'a> Image<'a> {
             mode: le(&bytes, 0, 2),
             flags: le(&bytes, 4, 4) as u32,
             size,
-            blocks: count,
             start,
         })
     }
@@ -262,7 +260,7 @@ impl<'a> Image<'a> {
             if size == 0 {
                 break;
             }
-            if length < 1 || length > 255 || size < 16 + length || size > data.len() - position {
+            if !(1..=255).contains(&length) || size < 16 + length || size > data.len() - position {
                 return Err(Failure::Damaged("a directory entry is out of range".into()));
             }
             result.push(Entry {

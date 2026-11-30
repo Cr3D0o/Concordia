@@ -8,7 +8,6 @@ mod archive;
 mod macho;
 mod paths;
 mod pfs;
-mod self_unwrap;
 mod zipfmt;
 
 use std::env;
@@ -96,7 +95,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let elf = match self_unwrap::unwrap(&bytes) {
+            let elf = match elvora_self::unwrap(&bytes) {
                 Ok(elf) => elf,
                 Err(error) => {
                     eprintln!("elvora-backend: {error}");
@@ -118,7 +117,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            if !self_unwrap::is_container(&bytes) {
+            if !elvora_self::is_container(&bytes) {
                 eprintln!("elvora-backend: {input} is not a SELF container");
                 return ExitCode::FAILURE;
             }

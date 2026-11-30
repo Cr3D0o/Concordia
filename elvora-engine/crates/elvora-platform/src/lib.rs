@@ -1,0 +1,10 @@
+//! Platform services owned by the Elvora engine.
+//!
+//! The launcher supplies a game root and a window; it does not provide these implementations.
+//! Each module has a native reference implementation that is deterministic enough to test
+//! without a display, a sound device, or a controller.
+
+pub mod audio;
+pub mod fs;
+pub mod gpu;
+pub mod input;

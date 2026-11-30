@@ -2,142 +2,117 @@
 
 ## Scope
 
-The engine is a native PS5 compatibility runtime for macOS on Apple silicon. It is not a
-frontend and not a repackaging of AnyPS5. The launcher remains the UI and orchestrator; the
-engine is a separate runtime that receives a prepared image and a game-data root.
+The engine is the native PS5 compatibility runtime for macOS on Apple silicon. It is not a
+frontend and not a repackaging of AnyPS5. The launcher remains the UI and orchestrator; the engine
+is a separate signed process that receives an image, a contained game root and settings.
 
-The first goal is a small, correct vertical slice:
+The full replacement target is described in [REPLACEMENT.md](REPLACEMENT.md). This document
+records the architectural decisions and the current verified boundary.
+
+## Current boundary
 
 ```text
-clean ELF -> loader -> NID binding -> interpreter -> tiny host libraries -> exit
+SELF/ELF -> loader -> relocations -> HLE registry -> guest call -> native host -> guest return
+                              |                              |
+                              +-- exact missing-import error |
+                                                             v
+                                            software GPU / audio / input reference services
 ```
 
-Only after that vertical slice works should the project grow a JIT, graphics, audio, and
-commercial-title compatibility.
+The engine does **not** invoke a downloaded C++ relinker, AnyPS5 library or MoltenVK dylib. The
+existing Rust conversion backend and the engine share `elvora-self`; the backend still owns the
+archive/PFS conversion path, which is packaging rather than guest runtime.
 
 ## Decisions
 
-### Native arm64, not a Rosetta product
+### One runtime process
 
-Guest x86-64 code is translated to AArch64. The shipping process must be arm64-native because
-Apple has put a finite lifetime on general-purpose Rosetta and because a Rosetta process cannot
-mix native arm64 host libraries into the same address space. An x86-64/Rosetta build may exist as
-a test oracle, behind the same `CpuBackend` interface, but it is not the product.
+The launcher spawns the engine rather than linking it. This isolates GPU device loss, JIT faults
+and guest crashes from SwiftUI. The protocol is typed and versioned; a control-channel EOF becomes
+a shutdown signal when fd transport lands.
 
-### Pluggable CPU backend
+### Own resolver, not the host dynamic linker
 
-```text
-CpuBackend
-├── Interpreter       correctness reference, first bring-up
-├── CraneliftJit      production tier, iced-x86 -> Cranelift IR -> AArch64
-└── RosettaOracle     optional differential build only
-```
+Guest imports are resolved by `(module code, library code, NID)`. The loader writes reserved host
+tokens into the guest GOT and the CPU dispatches those tokens into the Rust HLE registry. Guest
+code never executes a Mach-O address, and a missing import fails with its exact identity. This
+avoids tying compatibility to `dlopen` and host symbol namespaces.
 
-`iced-x86` is the decoder. Cranelift is the code generator; it has an explicit macOS AArch64
-calling convention and is permissively licensed. The JIT uses one `MAP_JIT` arena, writes through
-Apple's JIT callback, and invalidates the instruction cache after publishing a block. Guest code
-pages are data, not executable host pages; writes to them invalidate translated blocks.
+### Native arm64
 
-Start with integer and SSE2. Add SSE4/AVX/AVX2, x87, FMA and BMI only as titles demand. x86's
-strong memory ordering is a correctness requirement; fast paths that elide barriers must be
-opt-in per title and documented.
+Guest x86-64 is translated to AArch64. Rosetta is only an optional differential-test oracle, never
+the shipping architecture. The correctness interpreter is the reference; the JIT will implement
+the same `CpuBackend` contract.
 
 ### Guest memory
 
-One large `PROT_NONE` reservation, lazily committed in 16 KiB pages. Guest addresses are offsets
-into that arena, and the loader's mappings stay inside it. This avoids macOS's blocked fixed
-ranges, especially the `0x10_0000_0000`–`0x70_0000_0000` hole documented in
-`../../docs/findings-macos-address-space.md`.
+One large `PROT_NONE` reservation, lazily committed in host pages. The loader maps `PT_LOAD`,
+zeroes BSS, validates entry and applies page protections. Alias/MMIO tracking and guest stacks/TLS
+are later layers. The engine never assumes a fixed macOS address is free; it reserves first.
 
-Fast paths may identity-map ordinary guest RAM. Aliases, MMIO, and uncommitted pages go through a
-soft-TLB/helper path. Every host boundary validates the guest range before dereferencing it.
-`mprotect` ranges are page-rounded; macOS arm64 page size is read at runtime.
+### Platform services
 
-### Loader and NID binding
+`elvora-platform` owns the platform contracts:
 
-The loader currently parses a bare ELF64, maps `PT_LOAD` at 16 KiB alignment, zeroes BSS and
-applies page protections. **Future work:** SELF containers, relocations, and import resolution by
-`(module, library, NID)`. It will not use macOS `dlopen` for PS5 modules. `sceKernelLoadStartModule`
-and `sceKernelDlsym` will be host services backed by the loader's own module graph.
+- `fs::GameRoot`: read-only, canonical containment and symlink escape rejection.
+- `gpu::GpuBackend`: reference software clear/triangle and a readable RGBA frame; Metal/wgpu
+  presenter later.
+- `audio::AudioMixer`: bounded sample queue with drop accounting; CoreAudio callback later.
+- `input::PadState`: deterministic button/stick/trigger merging and clamping; HID/remote backends
+  later.
 
-Missing imports install a logging stub that returns a defined failure. This lets a title boot far
-enough to produce a useful coverage report instead of aborting at load. The import inventory tool
-in `crates/elvora-inspect` is the first version of that feedback loop.
+These reference implementations make the runtime testable without a display, sound device or
+controller. They do not claim PS5 hardware semantics.
 
-### Graphics
+### Graphics and shaders
 
-Use `wgpu` + Metal for the first window, clear, triangle, texture, and 2D work. It avoids
-MoltenVK and gives a native Metal path. Define a `GpuBackend` boundary from the start.
+The AGC/PM4 command processor and RDNA shader translation are the long pole. Start with a Metal
+presenter and deterministic command/state tests; do not promise a playable commercial title before
+resource aliasing, synchronization and shader numerics have tests. Vulkan/KosmicKrisp is a later
+backend option, not a shortcut around the command processor.
 
-Commercial fidelity will likely need a Vulkan-class surface. On macOS 26+ Apple silicon, prefer
-`ash` + KosmicKrisp (Vulkan 1.4 conformant, Metal 4) over the deprecated MoltenVK. The AGC/PM4
-command processor and RDNA shader translation are the dominant engineering cost; they are not
-"just another library shim." Do not promise a playable commercial title before those paths have
-deterministic tests.
+### HLE
 
-### Audio and input
-
-`cpal` for CoreAudio, a preallocated wait-free ring (`rtrb`) between the guest mixer and the
-real-time callback, and `rubato` for sample-rate conversion. The callback never allocates, locks,
-or waits. `gilrs`/CoreHID can feed the pad layer, but PS5 `libScePad` semantics and DualSense
-features still need explicit tests.
+HLE libraries are normal Rust modules registered by exact import identity. Each implementation is
+a contract with tests for arguments, sizes, error ordering and state transitions. Unknown
+functions fail; no silent success stub is permitted in a compatibility path.
 
 ### Licensing and clean room
 
-The engine is GPL-2.0-only, matching the launcher. Dependencies must be license-audited. Prefer
-MIT/Apache-2.0 dual-licensed crates and take the MIT option where GPL-2.0 compatibility matters.
-Do not copy GPL-incompatible or unlicensed NID tables, emulator source, SDK headers, firmware, or
-game data. Per-title patches remain data; no copyrighted executables are stored here.
+GPL-2.0-only. Dependencies are license-audited. No copied NID tables, emulator source, SDK
+headers, firmware, decrypted executables or game data. Public behavior claims are recorded with
+sources; unknown behavior remains unknown.
 
-## Boundaries
+## Current crates
 
-```text
-Elvora launcher (SwiftUI)
-        │ prepared image + game root + settings
-        ▼
-Elvora engine (Rust)
-  ├── image loader / NID resolver
-  ├── CPU backend
-  ├── guest memory
-  ├── host libraries (libkernel, libc, VideoOut, AudioOut, Pad, ...)
-  ├── GPU backend (Metal first)
-  └── diagnostics + compatibility probes
-```
-
-The launcher must not link engine internals directly. The first CLI boundary is a process; later
-the same API can be a dynamic library or an XPC service. This keeps crashes and JIT faults out of
-the UI process.
+| Crate | Responsibility |
+| --- | --- |
+| `elvora-nid` | clean-room NID encoding and debug name index |
+| `elvora-abi` | addresses, import keys, host registry, alignment |
+| `elvora-self` | SELF/fSELF unwrap and structural validation |
+| `elvora-elf` | bounded ELF64, PS5 imports, RELA/JMPREL |
+| `elvora-mem` | reserved guest arena and checked protections |
+| `elvora-loader` | PT_LOAD/BSS, entry/protection validation, import extraction/binding |
+| `elvora-cpu` | interpreter, stack/call/ret, host token dispatch |
+| `elvora-hle` | exact import registry and HLE installation |
+| `elvora-platform` | filesystem, software GPU, audio, input |
+| `elvora-runtime` | image/session orchestration and frame production |
+| `elvora-protocol` | versioned launcher messages |
+| `elvora-engine-driver` | `elvora-engine` executable |
+| `elvora-inspect`, `elvora-run` | development probes |
 
 ## Milestones and exit criteria
 
-| Phase | Deliverable | Exit criterion |
-| --- | --- | --- |
-| 0 | NID, ABI, guest arena, ELF import inventory | `cargo test` passes; a real clean ELF reports its imported libraries |
-| 1 | `PT_LOAD` loader + NID import inventory + tiny interpreter fixture | A synthetic PS5-style ELF loads, executes `mov`/`hlt`, and returns the expected register value; a real clean ELF exposes its NID imports |
-| 2 | Native JIT + threads/TLS | The same fixture runs as native arm64 without Rosetta |
-| 3 | Metal window + minimal AGC/PM4 + audio | A simple homebrew or 2D title runs at a stable frame rate |
-| 4 | Commercial-title compatibility | A named, legally tested title boots, renders, and plays with tracked regressions |
+See [REPLACEMENT.md](REPLACEMENT.md#milestones). The next gate is M2: load a real `sce_module`
+graph. SELF handling moved into `elvora-self`; M1's relocation/HLE spine is present and tested.
 
 ## Risks
 
-1. **Graphics is the long pole.** AGC/PM4 state and RDNA shader semantics dominate; a Rust rewrite
-   does not remove that work.
-2. **CPU translation correctness.** x86 TSO, SSE/AVX, x87, exceptions and self-modifying code are
-   correctness hazards. The interpreter is the reference.
-3. **macOS address space.** Fixed mappings must be probed inside a reservation, never assumed.
-4. **Rosetta is temporary.** Keep it out of the shipping architecture.
-5. **Legal scope.** Clean-room provenance and per-title testing need review; no decryption or
-   copyrighted payloads belong in this tree.
-6. **Performance is unproven.** Compare against the current engine on identical titles, settings
-   and hardware; publish measurements, not adjectives.
-
-## Current tree
-
-- `elvora-nid`: clean-room NID algorithm, known-answer test, debug name table.
-- `elvora-abi`: guest addresses, exact import keys, host registry, page alignment.
-- `elvora-elf`: bounded ELF64 reader with SCE import-library and NID-level import inventory.
-- `elvora-mem`: reserved guest arena with tracked commits and safe read/write checks.
-- `elvora-loader`: `PT_LOAD` mapping and BSS zeroing.
-- `elvora-cpu`: CPU boundary plus a tiny correctness-first interpreter.
-- `elvora-inspect`: CLI for the import inventory.
-- `elvora-run`: CLI for the loader/interpreter fixture.
+1. **HLE breadth and signature archaeology.** Largest long-term effort; coverage must be driven
+   by exact imports and contract tests.
+2. **Graphics/shader fidelity.** AGC/PM4, resource aliasing, synchronization and RDNA numeric
+   behavior dominate.
+3. **CPU translation correctness.** TSO, SSE/AVX, x87, faults, TLS, fibers and self-modifying code.
+4. **macOS address space and JIT entitlements.** Reserve, probe and sign deliberately.
+5. **Rosetta is temporary.** Keep it out of the shipping path.
+6. **Performance is unproven.** Measure against the old engine on identical hardware/title.

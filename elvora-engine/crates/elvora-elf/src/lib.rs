@@ -1,8 +1,8 @@
 //! Bounded ELF64 inspection for the Elvora engine.
 //!
-//! This is deliberately only a reader. It does not execute, relocate or map a guest image.
-//! The first engine milestone uses it to inventory the libraries a title imports, so host
-//! coverage work can be driven by real demand rather than a guessed order.
+//! This is a reader: it does not execute, relocate or map a guest image. It inventories the
+//! libraries and NID imports a title needs and exposes the RELA/JMPREL table so the loader can
+//! bind GOT slots without a host dynamic linker.
 
 use elvora_nid::Nid;
 use std::fmt;
@@ -10,22 +10,28 @@ use std::fmt;
 pub const PT_LOAD: u32 = 1;
 pub const PT_DYNAMIC: u32 = 2;
 pub const PT_SCE_DYNLIBDATA: u32 = 0x6100_0000;
-pub const PT_SCE_DYNLIBDATA_PS5: u32 = 0x6100_0001;
 
 pub const DT_NULL: u64 = 0;
 pub const DT_NEEDED: u64 = 1;
+pub const DT_PLTRELSZ: u64 = 2;
 pub const DT_HASH: u64 = 4;
 pub const DT_STRTAB: u64 = 5;
 pub const DT_SYMTAB: u64 = 6;
+pub const DT_RELA: u64 = 7;
+pub const DT_RELASZ: u64 = 8;
+pub const DT_RELAENT: u64 = 9;
 pub const DT_SYMENT: u64 = 11;
+pub const DT_PLTREL: u64 = 20;
+pub const DT_JMPREL: u64 = 23;
+
+/// The x86-64 relocation kinds used by PLT/GOT imports.
+pub const R_X86_64_GLOB_DAT: u32 = 6;
+pub const R_X86_64_JUMP_SLOT: u32 = 7;
 
 /// PS5's string table pointer (some images omit the standard DT_STRTAB).
 pub const DT_SCE_STRTAB: u64 = 0x6100_0035;
 /// PS5's import-library name entry. The low 32 bits are an offset into the string table.
 pub const DT_SCE_IMPORT_LIB_NAME: u64 = 0x6100_0049;
-/// PS5's import-library attribute entry.
-pub const DT_SCE_IMPORT_LIB_ATTR: u64 = 0x6100_0045;
-
 const ELF_HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
 const MAX_PROGRAM_HEADERS: usize = 4096;
@@ -81,9 +87,20 @@ pub struct DynamicEntry {
 /// The codes are one to three characters from the NID alphabet, not a fixed-width byte.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SceImport {
+    /// Index into the image's symbol table. Relocations refer to symbols by this index.
+    pub symbol_index: u32,
     pub nid: Nid,
     pub library_code: String,
     pub module_code: String,
+}
+
+/// One ELF relocation. Only the fields a loader needs before binding are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Relocation {
+    pub offset: u64,
+    pub symbol_index: u32,
+    pub kind: u32,
+    pub addend: i64,
 }
 
 /// The information the engine needs from an image before it attempts to load it.
@@ -100,6 +117,8 @@ pub struct ElfInfo {
     pub sce_import_libraries: Vec<String>,
     /// Undefined symbols from `DT_SYMTAB`, in symbol-table order.
     pub sce_imports: Vec<SceImport>,
+    /// Relocations from `DT_JMPREL` and `DT_RELA`, in table order.
+    pub relocations: Vec<Relocation>,
 }
 
 struct Segment {
@@ -187,7 +206,7 @@ impl ElfInfo {
 
         let dynamic_header = headers
             .iter()
-            .find(|header| header.kind == PT_DYNAMIC)
+            .find(|header| header.kind == PT_DYNAMIC || header.kind == PT_SCE_DYNLIBDATA)
             .cloned();
         let mut dynamic = Vec::new();
         if let Some(header) = dynamic_header {
@@ -249,6 +268,7 @@ impl ElfInfo {
         }
 
         let sce_imports = read_sce_imports(bytes, &segments, &dynamic, strtab)?;
+        let relocations = read_relocations(bytes, &segments, &dynamic)?;
 
         Ok(Self {
             e_type,
@@ -259,6 +279,7 @@ impl ElfInfo {
             needed,
             sce_import_libraries,
             sce_imports,
+            relocations,
         })
     }
 }
@@ -373,7 +394,8 @@ fn read_sce_imports(
             continue;
         }
         let name = read_virtual_string(bytes, segments, strtab, u64::from(name_offset))?;
-        if let Some(import) = parse_sce_import(&name) {
+        if let Some(mut import) = parse_sce_import(&name) {
+            import.symbol_index = index as u32;
             imports.push(import);
         }
     }
@@ -415,10 +437,91 @@ fn parse_sce_import(name: &str) -> Option<SceImport> {
         return None;
     }
     Some(SceImport {
+        symbol_index: 0,
         nid,
         library_code: library.to_owned(),
         module_code: module.to_owned(),
     })
+}
+
+fn read_relocations(
+    bytes: &[u8],
+    segments: &[Segment],
+    dynamic: &[DynamicEntry],
+) -> Result<Vec<Relocation>, ElfError> {
+    let mut ranges = Vec::new();
+    if let (Some(table), Some(size)) = (
+        dynamic_value(dynamic, DT_JMPREL),
+        dynamic_value(dynamic, DT_PLTRELSZ),
+    ) {
+        let rel = dynamic_value(dynamic, DT_PLTREL).unwrap_or(DT_RELA);
+        if rel == DT_RELA {
+            ranges.push((table, size));
+        }
+    }
+    if let (Some(table), Some(size)) = (
+        dynamic_value(dynamic, DT_RELA),
+        dynamic_value(dynamic, DT_RELASZ),
+    ) {
+        if !ranges.iter().any(|(offset, _)| *offset == table) {
+            ranges.push((table, size));
+        }
+    }
+    let entry_size = dynamic_value(dynamic, DT_RELAENT).unwrap_or(24);
+    if entry_size < 24 {
+        return Err(ElfError::new("relocation entry is smaller than ELF64's"));
+    }
+    let mut relocations = Vec::new();
+    for (table, size) in ranges {
+        if size % entry_size != 0 {
+            return Err(ElfError::new(
+                "relocation table is not a whole number of entries",
+            ));
+        }
+        let count = size / entry_size;
+        if count > 1_000_000 {
+            return Err(ElfError::new(
+                "relocation table is larger than the parser limit",
+            ));
+        }
+        for index in 0..count {
+            let address = table
+                .checked_add(index.saturating_mul(entry_size))
+                .ok_or_else(|| ElfError::new("relocation address overflows"))?;
+            let offset = read_virtual_u64(bytes, segments, address, 0)?;
+            let info = read_virtual_u64(bytes, segments, address, 8)?;
+            let addend = read_virtual_u64(bytes, segments, address, 16)? as i64;
+            relocations.push(Relocation {
+                offset,
+                symbol_index: (info >> 32) as u32,
+                kind: info as u32,
+                addend,
+            });
+        }
+    }
+    Ok(relocations)
+}
+
+fn dynamic_value(dynamic: &[DynamicEntry], tag: u64) -> Option<u64> {
+    dynamic
+        .iter()
+        .find(|entry| entry.tag == tag)
+        .map(|entry| entry.value)
+}
+
+fn read_virtual_u64(
+    bytes: &[u8],
+    segments: &[Segment],
+    base: u64,
+    offset: u64,
+) -> Result<u64, ElfError> {
+    let address = base
+        .checked_add(offset)
+        .ok_or_else(|| ElfError::new("read address overflows"))?;
+    let data = read_virtual(bytes, segments, address, 8)?;
+    Ok(u64::from_le_bytes([
+        data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+    ]))
 }
 
 fn valid_import_code(code: &str) -> bool {
@@ -535,6 +638,54 @@ mod tests {
     }
 
     #[test]
+    fn reads_relocations() {
+        let mut bytes = synthetic();
+        put(&mut bytes, 0x40 + 32, &0x300_u64.to_le_bytes());
+        put(&mut bytes, 0x40 + 40, &0x300_u64.to_le_bytes());
+        put(&mut bytes, 0x78 + 32, &0xa0_u64.to_le_bytes());
+        put(&mut bytes, 0x78 + 40, &0xa0_u64.to_le_bytes());
+        // One null symbol and one undefined import symbol.
+        put(&mut bytes, 0x240, &1_u32.to_le_bytes());
+        put(&mut bytes, 0x244, &2_u32.to_le_bytes());
+        put(&mut bytes, 0x250, &0_u32.to_le_bytes());
+        put(&mut bytes, 0x268, &0x14_u32.to_le_bytes());
+        bytes[0x26c] = 0x12;
+        put(&mut bytes, 0x124, b"GtuZGmN-tKw#A#B\0");
+        // ELF64_Rela at virtual 0x1280 (file 0x380): offset 0x1100, symbol 1, JUMP_SLOT.
+        put(&mut bytes, 0x380, &0x1100_u64.to_le_bytes());
+        put(&mut bytes, 0x388, &(1_u64 << 32 | 7).to_le_bytes());
+        put(&mut bytes, 0x390, &0_u64.to_le_bytes());
+        let dynamic = 0x180;
+        let mut entry = |index: usize, tag: u64, value: u64| {
+            put(&mut bytes, dynamic + index * 16, &tag.to_le_bytes());
+            put(&mut bytes, dynamic + index * 16 + 8, &value.to_le_bytes());
+        };
+        entry(0, DT_STRTAB, 0x1010);
+        entry(1, DT_NEEDED, 0);
+        entry(2, DT_SCE_IMPORT_LIB_NAME, 10);
+        entry(3, DT_HASH, 0x1140);
+        entry(4, DT_SYMTAB, 0x1150);
+        entry(5, DT_SYMENT, 24);
+        entry(6, DT_JMPREL, 0x1280);
+        entry(7, DT_PLTRELSZ, 24);
+        entry(8, DT_PLTREL, DT_RELA);
+        entry(9, DT_NULL, 0);
+
+        let info = ElfInfo::parse(&bytes).expect("synthetic relocation ELF");
+        assert_eq!(
+            info.relocations,
+            [Relocation {
+                offset: 0x1100,
+                symbol_index: 1,
+                kind: R_X86_64_JUMP_SLOT,
+                addend: 0,
+            }]
+        );
+        assert_eq!(info.sce_imports.len(), 1);
+        assert_eq!(info.sce_imports[0].symbol_index, 1);
+    }
+
+    #[test]
     fn reads_nid_level_sce_imports() {
         let mut bytes = synthetic();
         // Grow the load segment to cover the symbol and hash tables.
@@ -566,6 +717,7 @@ mod tests {
         let info = ElfInfo::parse(&bytes).expect("synthetic import ELF");
         assert_eq!(info.sce_imports.len(), 1);
         assert_eq!(info.sce_imports[0].nid.as_str(), "GtuZGmN-tKw");
+        assert_eq!(info.sce_imports[0].symbol_index, 0);
         assert_eq!(info.sce_imports[0].library_code, "ABC");
         assert_eq!(info.sce_imports[0].module_code, "DEF");
     }

@@ -1,0 +1,9 @@
+[package]
+name = "elvora-self"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room SELF/fSELF container unwrapping for the Elvora engine"
+
+[dependencies]

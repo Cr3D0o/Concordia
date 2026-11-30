@@ -59,9 +59,14 @@ dependencies = [
 name = "elvora-backend"
 version = "0.1.0"
 dependencies = [
+ "elvora-self",
  "serde_json",
  "zip",
 ]
+
+[[package]]
+name = "elvora-self"
+version = "0.1.0"
 
 [[package]]
 name = "equivalent"

@@ -52,6 +52,7 @@ fn print_info(path: &Path, bytes: &[u8], info: &ElfInfo) {
     println!("entry: 0x{:x}", info.entry);
     println!("program headers: {}", info.program_headers.len());
     println!("dynamic entries: {}", info.dynamic.len());
+    println!("relocations: {}", info.relocations.len());
     println!(
         "needed ({}): {}",
         info.needed.len(),
