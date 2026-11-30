@@ -28,9 +28,9 @@ map the PE or transfer execution.
 | Layer | Change | Verification |
 | --- | --- | --- |
 | PE reader | preferred image base, entry RVA, image/header size, subsystem, DLL characteristics, section names/flags, TLS and relocation directories | synthetic PE unit tests, existing import tests |
-| Memory plan | 4 KiB guest pages, 64 KiB allocation granularity, headers/sections, R/X/RW protection, W^X rejection, overlap and aligned-base validation | four new plan tests |
+| Memory plan | 4 KiB guest pages, 64 KiB allocation granularity, headers/sections, R/X/RW protection, W^X rejection, overlap, aligned-base, image/entry/TLS/relocation bounds and executable-entry validation | nine focused plan tests |
 | Compatibility report | title/support PE split, deduplicated missing modules, terminal-safe names, memory summary | 12 CLI integration tests |
-| Engine bridge | new `elvora-xbox` crate, `elvora-engine xbox` command | engine workspace tests and a synthetic dump smoke test |
+| Engine bridge | new `elvora-xbox` crate, `elvora-engine xbox` command | engine workspace tests, an automated synthetic title plan and an external smoke run |
 | Engine diagnostics | guest arena reserved/committed/writable/page statistics in `run` | `elvora-engine selftest` reports 16 KiB guest memory |
 
 ## Xbox versus Apple silicon memory

@@ -6,7 +6,7 @@ executed.
 
 | Area | Score | Evidence | Remaining gap |
 | --- | ---: | --- | --- |
-| Xbox PE inspection | 7/10 | Preferred base, entry, sections, TLS/relocations, imports, 80 workspace tests | No exports, load-config, exception/unwind or relocation application |
+| Xbox PE inspection | 7/10 | Preferred base, entry, sections, TLS/relocations, imports, 82 workspace tests | No exports, load-config, exception/unwind or relocation application |
 | Xbox memory contract | 6/10 | 4 KiB/64 KiB/W^X/overlap plan, engine bridge, synthetic output | Plan is not a host mapper; no commit/decommit, aliasing, budget or 16 KiB protection emulation |
 | Engine guest memory | 7/10 | Reserved/committed/writable/page statistics, runtime tests | No Xbox-specific host backing, pressure handling or GPU shared-resource accounting |
 | Xbox/Elvora integration | 6/10 | `elvora-engine xbox <dump>`, shared sanitizer, no duplicate title read | No launcher UI panel or automatic engine launch |
@@ -17,8 +17,8 @@ executed.
 
 ## Verification
 
-- `xbox-reader`: 80 tests pass; `cargo clippy --workspace --all-targets -- -D warnings` passes.
-- `elvora-engine`: 58 tests pass; clippy passes; `elvora-engine selftest` succeeds and reports guest memory.
+- `xbox-reader`: 82 tests pass; `cargo clippy --workspace --all-targets -- -D warnings` passes.
+- `elvora-engine`: 59 tests pass; clippy passes; `elvora-engine selftest` succeeds and reports guest memory.
 - `elvora-launcher`: 1,660 XCTest cases run, 66 skipped and 25 pre-existing failures (2 unexpected); no launcher code was changed in this pass.
 - Synthetic GTA VI-style fixture: `elvora-engine xbox` prints the title, RPF9 header, missing
   `d3d12_xs`/`xmem` providers, memory base, entry, reservation and section protections.

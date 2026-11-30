@@ -40,7 +40,9 @@ fn synthetic_pe(imports: &[&str]) -> Vec<u8> {
     put(&mut bytes, section + 12, &0x1000u32.to_le_bytes());
     put(&mut bytes, section + 16, &0x800u32.to_le_bytes());
     put(&mut bytes, section + 20, &0x200u32.to_le_bytes());
-    put(&mut bytes, section + 36, &0x4000_0040u32.to_le_bytes());
+    // The synthetic import section doubles as the entry section so the plan exercises an
+    // executable entry; a real title keeps imports in a read-only section and code in .text.
+    put(&mut bytes, section + 36, &0x6000_0040u32.to_le_bytes());
     let mut descriptor = 0x200;
     let mut module_name = 0x300;
     let mut lookup = 0x500;

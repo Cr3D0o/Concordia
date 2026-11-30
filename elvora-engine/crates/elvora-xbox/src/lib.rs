@@ -28,6 +28,46 @@ pub fn inspect(root: &Path) -> io::Result<Inspection> {
 mod tests {
     use super::*;
 
+    fn synthetic_pe() -> Vec<u8> {
+        fn put(bytes: &mut [u8], offset: usize, value: &[u8]) {
+            bytes[offset..offset + value.len()].copy_from_slice(value);
+        }
+        let mut bytes = vec![0u8; 0x400];
+        put(&mut bytes, 0, b"MZ");
+        put(&mut bytes, 0x3c, &0x80u32.to_le_bytes());
+        let pe = 0x80;
+        put(&mut bytes, pe, b"PE\0\0");
+        put(&mut bytes, pe + 4, &0x8664u16.to_le_bytes());
+        put(&mut bytes, pe + 6, &1u16.to_le_bytes());
+        put(&mut bytes, pe + 20, &240u16.to_le_bytes());
+        let optional = pe + 24;
+        put(&mut bytes, optional, &0x20bu16.to_le_bytes());
+        put(&mut bytes, optional + 16, &0x1000u32.to_le_bytes());
+        put(&mut bytes, optional + 24, &0x1_4000_0000u64.to_le_bytes());
+        put(&mut bytes, optional + 56, &0x2000u32.to_le_bytes());
+        put(&mut bytes, optional + 60, &0x200u32.to_le_bytes());
+        put(&mut bytes, optional + 68, &3u16.to_le_bytes());
+        put(&mut bytes, optional + 108, &16u32.to_le_bytes());
+        put(&mut bytes, optional + 120, &0x1100u32.to_le_bytes());
+        put(&mut bytes, optional + 124, &0x28u32.to_le_bytes());
+        let section = optional + 240;
+        put(&mut bytes, section, b".text");
+        put(&mut bytes, section + 8, &0x100u32.to_le_bytes());
+        put(&mut bytes, section + 12, &0x1000u32.to_le_bytes());
+        put(&mut bytes, section + 16, &0x200u32.to_le_bytes());
+        put(&mut bytes, section + 20, &0x200u32.to_le_bytes());
+        put(&mut bytes, section + 36, &0x6000_0020u32.to_le_bytes());
+        // One import descriptor for xmem.dll; RVAs map to raw offsets 0x300 and above.
+        put(&mut bytes, 0x300, &0x1140u32.to_le_bytes());
+        put(&mut bytes, 0x30c, &0x1160u32.to_le_bytes());
+        put(&mut bytes, 0x310, &0x1180u32.to_le_bytes());
+        put(&mut bytes, 0x340, &0x1170u64.to_le_bytes());
+        put(&mut bytes, 0x360, b"xmem.dll\0");
+        put(&mut bytes, 0x370, b"\0\0Open\0");
+        put(&mut bytes, 0x380, &0x1170u64.to_le_bytes());
+        bytes
+    }
+
     #[test]
     fn an_empty_folder_is_an_honest_empty_inspection() {
         let folder = std::env::temp_dir().join(format!("elvora-xbox-empty-{}", std::process::id()));
@@ -35,6 +75,31 @@ mod tests {
         let inspection = inspect(&folder).expect("inspect");
         assert!(inspection.report.title.is_none());
         assert!(inspection.render().contains("No Xbox Series executable"));
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn the_engine_bridge_reports_a_title_memory_plan() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("elvora-xbox-title-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("fixture");
+        std::fs::write(folder.join("game_scarlett_master.exe"), synthetic_pe()).expect("PE");
+        let inspection = inspect(&folder).expect("inspect");
+        let title = inspection.report.title.as_ref().expect("title");
+        let memory = title.memory.as_ref().expect("memory plan");
+        assert_eq!(memory.image_base, 0x1_4000_0000);
+        assert_eq!(memory.entry, 0x1_4000_1000);
+        assert_eq!(
+            inspection
+                .render()
+                .matches("memory: base 0x140000000")
+                .count(),
+            1
+        );
         std::fs::remove_dir_all(folder).expect("cleanup");
     }
 }

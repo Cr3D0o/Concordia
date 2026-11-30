@@ -59,6 +59,8 @@ pub enum PlanError {
     InvalidImageSize,
     AddressOverflow,
     OutsideImage(&'static str),
+    EntryNotExecutable(u64),
+    OutsideRegion(&'static str),
     RegionOverlap(String, String),
     WritableExecutable(String),
 }
@@ -73,6 +75,12 @@ impl fmt::Display for PlanError {
             Self::InvalidImageSize => f.write_str("the PE declares no image size"),
             Self::AddressOverflow => f.write_str("a PE address range overflows"),
             Self::OutsideImage(what) => write!(f, "{what} lies outside the declared image"),
+            Self::EntryNotExecutable(entry) => {
+                write!(f, "entry 0x{entry:x} is not in an executable region")
+            }
+            Self::OutsideRegion(what) => {
+                write!(f, "{what} does not fall in a planned memory region")
+            }
             Self::RegionOverlap(first, second) => {
                 write!(f, "memory regions overlap: {first} and {second}")
             }
@@ -189,6 +197,18 @@ pub fn plan(image: &pe::Image) -> Result<MemoryPlan, PlanError> {
     if entry < image.image_base || entry >= image_end {
         return Err(PlanError::OutsideImage("the entry point"));
     }
+    let entry_region = regions
+        .iter()
+        .find(|region| entry >= region.start && entry < region.end);
+    if !matches!(
+        entry_region,
+        Some(Region {
+            protection: Protection::ReadExecute,
+            ..
+        })
+    ) {
+        return Err(PlanError::EntryNotExecutable(entry));
+    }
     let tls_directory = match image.tls_directory {
         Some((rva, size)) => Some((
             image
@@ -219,6 +239,12 @@ pub fn plan(image: &pe::Image) -> Result<MemoryPlan, PlanError> {
                 .ok_or(PlanError::AddressOverflow)?;
             if address < image.image_base || end > image_end {
                 return Err(PlanError::OutsideImage(name));
+            }
+            if !regions
+                .iter()
+                .any(|region| address >= region.start && end <= region.end)
+            {
+                return Err(PlanError::OutsideRegion(name));
             }
         }
     }
@@ -261,11 +287,11 @@ mod tests {
             size_of_headers: 0x200,
             subsystem: 3,
             dll_characteristics: 0x8160,
-            tls_directory: Some((0x3000, 0x40)),
-            relocation_directory: Some((0x3100, 0x20)),
+            tls_directory: Some((0x3100, 0x40)),
+            relocation_directory: Some((0x3200, 0x20)),
             sections: vec![
                 section(".text", 0x1000, 0x800, 0x6000_0020),
-                section(".data", 0x2000, 0x800, 0xC000_0040),
+                section(".data", 0x3000, 0x800, 0xC000_0040),
             ],
             imports: Vec::new(),
             unreadable_imports: 0,
@@ -281,7 +307,7 @@ mod tests {
         assert_eq!(plan.regions[0].name, "headers");
         assert_eq!(plan.regions[1].protection, Protection::ReadExecute);
         assert_eq!(plan.regions[2].protection, Protection::ReadWrite);
-        assert_eq!(plan.tls_directory, Some((0x1_4000_3000, 0x40)));
+        assert_eq!(plan.tls_directory, Some((0x1_4000_3100, 0x40)));
     }
 
     #[test]
@@ -320,6 +346,23 @@ mod tests {
         let mut image = image();
         image.tls_directory = Some((0x5000, 0x40));
         assert!(matches!(plan(&image), Err(PlanError::OutsideImage(_))));
+    }
+
+    #[test]
+    fn rejects_an_entry_that_is_not_executable() {
+        let mut image = image();
+        image.entry_rva = 0x2000;
+        assert!(matches!(
+            plan(&image),
+            Err(PlanError::EntryNotExecutable(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_tls_in_an_image_gap() {
+        let mut image = image();
+        image.tls_directory = Some((0x2800, 0x10));
+        assert!(matches!(plan(&image), Err(PlanError::OutsideRegion(_))));
     }
 
     #[test]

@@ -23,6 +23,9 @@
   buffers, `rbf0` for binary XML). They do not read files and are tested with synthetic fixtures.
 - `asset`: resource-level recovery and text output: drawable names, OBJ, PRD0 meta dumps, PSIN dumps, system-page
   detection.
+- `pe`/`compat`/`memory`: bounded PE32+ metadata and import census; the read-only GTA VI compatibility
+  report; and the guest memory plan with 4 KiB pages, 64 KiB allocation granularity, section
+  protections and image/entry/TLS/relocation bounds.
 - Commands: `xbox-inspect` identifies one or more files; `xbox-compat` reports the read-only macOS compatibility boundary for a GTA VI dump, including the title/support DLL split and missing console providers; `xbox-scan` walks a folder and can carve archives;
   `xbox-stream` decodes one resource by kind or offset; `xbox-render` rasterises one page to PNG; `xbox-extract`
   decodes a whole archive into a directory plus `manifest.tsv`. A synthetic integration test builds an RPF9 archive
