@@ -22,12 +22,15 @@ swift build -c "$configuration" --product Concordia
 products="$(swift build -c "$configuration" --show-bin-path | tail -1)"
 helper="$root/rust/unlocker/target/release/concordia-unlocker"
 [ -x "$helper" ] || { echo "the Rust unlock helper was not built" >&2; exit 1; }
+backend="$root/rust/core/target/release/concordia-backend"
+[ -x "$backend" ] || { echo "the Rust conversion backend was not built" >&2; exit 1; }
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp "$products/Concordia" "$app/Contents/MacOS/Concordia"
 cp "$helper" "$app/Contents/Resources/concordia-unlocker"
-chmod +x "$app/Contents/Resources/concordia-unlocker"
+cp "$backend" "$app/Contents/Resources/concordia-backend"
+chmod +x "$app/Contents/Resources/concordia-unlocker" "$app/Contents/Resources/concordia-backend"
 
 # WebRTC for party voice and LiveKit's renamed WebRTC + Rust helper for the optional media
 # server. They sit beside the executable in the build; the app carries them in Frameworks.

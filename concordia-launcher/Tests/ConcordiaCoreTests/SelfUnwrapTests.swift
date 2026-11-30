@@ -158,4 +158,26 @@ final class SelfUnwrapTests: XCTestCase {
             Segment(type: 2, vaddr: 0x4310, size: 0x40, at: nil),
         ]))
     }
+
+    /// The Rust backend is the production path: it must write the reference's bytes.
+    func testTheRustBackendWritesTheSameBytes() throws {
+        guard RustBackend.locate() != nil else {
+            throw XCTSkip("the Rust backend is not built: run scripts/build-rust.sh")
+        }
+        let container = Self.container([
+            Segment(vaddr: 0, size: 0x300, align: 0x4000, at: 0x400),
+            Segment(vaddr: 0x4300, size: 0x120, memory: 0x2000, align: 0x4000, at: 0x700),
+            Segment(type: 2, vaddr: 0x4310, size: 0x40, at: nil),
+        ])
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("concordia-backend-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let input = folder.appendingPathComponent("in.self")
+        let output = folder.appendingPathComponent("out.elf")
+        try Data(container).write(to: input)
+        let size = try RustBackend.unwrapSelf(input, to: output)
+        let rust = [UInt8](try Data(contentsOf: output))
+        XCTAssertEqual(rust, try SelfUnwrap.unwrap(container))
+        XCTAssertEqual(size, rust.count)
+    }
 }

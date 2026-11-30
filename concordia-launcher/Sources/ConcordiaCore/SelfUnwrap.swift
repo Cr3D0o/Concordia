@@ -33,17 +33,15 @@ public enum SelfUnwrap {
         return magic == selfMagic || magic == selfMagicKernel
     }
 
-    /// Unwraps `input` into `output`; returns the ELF's size.
+    /// Unwraps `input` into `output`; returns the ELF's size. The bytes are converted by the
+    /// Rust backend; the in-memory `unwrap(_:)` below stays as the reference implementation the
+    /// Rust port is checked against.
     @discardableResult
     public static func unwrap(_ input: URL, to output: URL) throws -> Int {
         if input.standardizedFileURL.resolvingSymlinksInPath() == output.standardizedFileURL.resolvingSymlinksInPath() {
             throw Refused(reason: "output aliases the input container")
         }
-        let data = [UInt8](try Data(contentsOf: input, options: .alwaysMapped))
-        let result = try unwrap(data)
-        try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(result).write(to: output)
-        return result.count
+        return try RustBackend.unwrapSelf(input, to: output)
     }
 
     final class Header {
