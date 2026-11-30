@@ -1,0 +1,10 @@
+[package]
+name = "elvora-elf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ELF64 and PS5 dynamic-table inspection for the Elvora engine"
+
+[dependencies]
+elvora-nid = { path = "../elvora-nid" }

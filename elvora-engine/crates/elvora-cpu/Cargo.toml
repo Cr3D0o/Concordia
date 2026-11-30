@@ -1,0 +1,10 @@
+[package]
+name = "elvora-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CPU backend boundary and first interpreter for the Elvora engine"
+
+[dependencies]
+elvora-loader = { path = "../elvora-loader" }

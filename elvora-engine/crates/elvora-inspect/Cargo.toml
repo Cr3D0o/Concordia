@@ -1,0 +1,10 @@
+[package]
+name = "elvora-inspect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Inspect a PS5 ELF's segments and import libraries for the Elvora engine"
+
+[dependencies]
+elvora-elf = { path = "../elvora-elf" }

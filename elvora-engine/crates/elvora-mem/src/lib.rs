@@ -1,0 +1,292 @@
+//! Guest memory for the Elvora engine.
+//!
+//! The arena is one large, uncommitted reservation. Guest code sees offsets into it, while the
+//! engine commits only the pages it has actually mapped. The arena tracks every committed range,
+//! so safe `read` and `write` calls cannot fault on an uncommitted or read-only page.
+
+#![cfg(unix)]
+
+use elvora_abi::{align_up, GUEST_PAGE_SIZE};
+use std::io;
+use std::ptr::{self, NonNull};
+use std::slice;
+
+/// A reserved guest address range with explicit committed protections.
+///
+/// The reservation is `PROT_NONE`; call [`GuestArena::commit`] before reading or writing a
+/// range. Committed ranges are tracked in page-sized intervals. The engine's translator may
+/// later lower these checks to direct accesses for its fast path, but the safe API keeps them
+/// here.
+#[derive(Debug)]
+pub struct GuestArena {
+    base: NonNull<u8>,
+    len: usize,
+    committed: Vec<CommittedRange>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CommittedRange {
+    start: usize,
+    end: usize,
+    writable: bool,
+}
+
+impl GuestArena {
+    /// Reserves at least `len` bytes, rounded up to the host page size.
+    ///
+    /// The reservation is not committed. `len` must be greater than zero.
+    pub fn reserve(len: usize) -> io::Result<Self> {
+        let page = host_page_size();
+        let len = align_up(len, page)
+            .filter(|len| *len > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "arena length overflows"))?;
+        // SAFETY: mmap with no fixed address and an anonymous private mapping either returns a
+        // valid reservation or MAP_FAILED.
+        let address = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let base = NonNull::new(address.cast::<u8>())
+            .ok_or_else(|| io::Error::other("mmap returned a null address"))?;
+        Ok(Self {
+            base,
+            len,
+            committed: Vec::new(),
+        })
+    }
+
+    /// The host page size. Apple silicon uses 16 KiB; Intel Macs may use 4 KiB.
+    pub fn page_size(&self) -> usize {
+        host_page_size()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The host address of the reservation. Guest offsets are added to this value.
+    pub fn base(&self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+
+    /// Makes `len` bytes at `offset` readable, and optionally writable.
+    ///
+    /// Both `offset` and `len` must be multiples of the host page size. The range must fit
+    /// inside the reservation. A later read-only commit downgrades writable pages in the same
+    /// range; a later writable commit restores them.
+    pub fn commit(&mut self, offset: usize, len: usize, writable: bool) -> io::Result<()> {
+        self.check_range(offset, len)?;
+        if len == 0
+            || !offset.is_multiple_of(host_page_size())
+            || !len.is_multiple_of(host_page_size())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "commit range must be non-empty and page-aligned",
+            ));
+        }
+        let protection = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
+        // SAFETY: the range is inside the reservation and page-aligned, so it addresses only
+        // pages this arena owns.
+        let result = unsafe {
+            libc::mprotect(
+                self.base.as_ptr().add(offset).cast::<libc::c_void>(),
+                len,
+                protection,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.record(offset, offset + len, writable);
+        Ok(())
+    }
+
+    /// Reads a committed range. Fails instead of faulting when a page was never committed.
+    pub fn read(&self, offset: usize, len: usize) -> io::Result<&[u8]> {
+        self.check_range(offset, len)?;
+        if !self.covers(offset, offset + len, false) {
+            return Err(uncommitted());
+        }
+        // SAFETY: the range is inside the reservation and `covers` verified that every page in
+        // it is committed readable.
+        Ok(unsafe { slice::from_raw_parts(self.base.as_ptr().add(offset), len) })
+    }
+
+    /// Writes a committed, writable range. Fails instead of faulting for read-only pages.
+    pub fn write(&mut self, offset: usize, len: usize) -> io::Result<&mut [u8]> {
+        self.check_range(offset, len)?;
+        if !self.covers(offset, offset + len, true) {
+            return Err(uncommitted());
+        }
+        // SAFETY: the range is inside the reservation and `covers` verified that every page in
+        // it is committed writable. The arena uniquely owns the mapping.
+        Ok(unsafe { slice::from_raw_parts_mut(self.base.as_ptr().add(offset), len) })
+    }
+
+    fn check_range(&self, offset: usize, len: usize) -> io::Result<()> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflows"))?;
+        if end > self.len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "range is outside the guest arena",
+            ));
+        }
+        Ok(())
+    }
+
+    fn covers(&self, start: usize, end: usize, writable: bool) -> bool {
+        if start == end {
+            return true;
+        }
+        let mut cursor = start;
+        for range in &self.committed {
+            if range.end <= cursor {
+                continue;
+            }
+            if range.start > cursor {
+                return false;
+            }
+            if writable && !range.writable {
+                return false;
+            }
+            cursor = range.end;
+            if cursor >= end {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record(&mut self, start: usize, end: usize, writable: bool) {
+        let mut next = Vec::with_capacity(self.committed.len() + 2);
+        for range in self.committed.drain(..) {
+            if range.end <= start || range.start >= end {
+                next.push(range);
+                continue;
+            }
+            if range.start < start {
+                next.push(CommittedRange {
+                    start: range.start,
+                    end: start,
+                    writable: range.writable,
+                });
+            }
+            if range.end > end {
+                next.push(CommittedRange {
+                    start: end,
+                    end: range.end,
+                    writable: range.writable,
+                });
+            }
+        }
+        next.push(CommittedRange {
+            start,
+            end,
+            writable,
+        });
+        next.sort_by_key(|range| range.start);
+
+        let mut merged: Vec<CommittedRange> = Vec::with_capacity(next.len());
+        for range in next {
+            if let Some(last) = merged.last_mut() {
+                if last.end == range.start && last.writable == range.writable {
+                    last.end = range.end;
+                    continue;
+                }
+            }
+            merged.push(range);
+        }
+        self.committed = merged;
+    }
+}
+
+impl Drop for GuestArena {
+    fn drop(&mut self) {
+        // SAFETY: this is the exact reservation created in `reserve`.
+        unsafe {
+            libc::munmap(self.base.as_ptr().cast::<libc::c_void>(), self.len);
+        }
+    }
+}
+
+fn uncommitted() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "guest range is not committed with the requested protection",
+    )
+}
+
+fn host_page_size() -> usize {
+    // SAFETY: sysconf is safe to call; a failure returns -1.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if size > 0 {
+        size as usize
+    } else {
+        GUEST_PAGE_SIZE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserves_more_than_requested_when_needed() {
+        let arena = GuestArena::reserve(1).expect("reserve");
+        assert!(arena.len() >= arena.page_size());
+        assert!(!arena.is_empty());
+        assert!(!arena.base().is_null());
+        assert_eq!(arena.base() as usize % arena.page_size(), 0);
+    }
+
+    #[test]
+    fn commits_and_round_trips_bytes() {
+        let mut arena = GuestArena::reserve(GUEST_PAGE_SIZE * 2).expect("reserve");
+        arena.commit(0, GUEST_PAGE_SIZE, true).expect("commit");
+        arena.write(0, 4).expect("write").copy_from_slice(b"test");
+        assert_eq!(arena.read(0, 4).expect("read"), b"test");
+    }
+
+    #[test]
+    fn refuses_uncommitted_and_read_only_access() {
+        let mut arena = GuestArena::reserve(GUEST_PAGE_SIZE * 2).expect("reserve");
+        assert!(arena.read(0, 1).is_err());
+        assert!(arena.write(0, 1).is_err());
+
+        arena
+            .commit(0, GUEST_PAGE_SIZE, false)
+            .expect("read-only commit");
+        assert!(arena.read(0, 1).is_ok());
+        assert!(arena.write(0, 1).is_err());
+
+        arena
+            .commit(0, GUEST_PAGE_SIZE, true)
+            .expect("writable commit");
+        arena.write(0, 1).expect("write").copy_from_slice(b"x");
+    }
+
+    #[test]
+    fn rejects_unaligned_and_out_of_bounds_ranges() {
+        let mut arena = GuestArena::reserve(GUEST_PAGE_SIZE).expect("reserve");
+        assert!(arena.commit(1, GUEST_PAGE_SIZE, true).is_err());
+        assert!(arena.commit(0, 0, true).is_err());
+        assert!(arena.read(0, GUEST_PAGE_SIZE + 1).is_err());
+        assert!(arena.write(usize::MAX, 1).is_err());
+    }
+}

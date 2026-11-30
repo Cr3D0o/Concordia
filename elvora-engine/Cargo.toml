@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/elvora-abi",
+    "crates/elvora-cpu",
+    "crates/elvora-elf",
+    "crates/elvora-inspect",
+    "crates/elvora-loader",
+    "crates/elvora-mem",
+    "crates/elvora-nid",
+    "crates/elvora-run",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+repository = "https://github.com/Cr3D0o/Elvora"
+
+[workspace.dependencies]
+libc = "0.2"
+sha1 = "0.10"
