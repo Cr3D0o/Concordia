@@ -12,72 +12,84 @@ fn put(buffer: &mut [u8], offset: usize, bytes: &[u8]) {
     buffer[offset..offset + bytes.len()].copy_from_slice(bytes);
 }
 
-/// A minimal x86-64 PE with one import per module and one function/ordinal for the first module.
-/// This is the same layout used by the PE unit tests, duplicated here so the CLI is tested as a
-/// separate process rather than reaching into private test helpers.
+/// A minimal x86-64 PE with executable `.text` and read-only `.idata`, one import per module and
+/// one function/ordinal for the first module. Kept local so the CLI is tested as a separate
+/// process rather than reaching into private test helpers.
 fn synthetic_pe(imports: &[&str]) -> Vec<u8> {
-    let mut bytes = vec![0u8; 0x1000];
+    let mut bytes = vec![0u8; 0xC00];
     put(&mut bytes, 0, b"MZ");
     put(&mut bytes, 0x3C, &0x80u32.to_le_bytes());
     let pe = 0x80;
     put(&mut bytes, pe, b"PE\0\0");
     put(&mut bytes, pe + 4, &0x8664u16.to_le_bytes());
-    put(&mut bytes, pe + 6, &1u16.to_le_bytes());
+    put(&mut bytes, pe + 6, &2u16.to_le_bytes());
     put(&mut bytes, pe + 20, &240u16.to_le_bytes());
     let optional = pe + 24;
     put(&mut bytes, optional, &0x20Bu16.to_le_bytes());
     put(&mut bytes, optional + 16, &0x1000u32.to_le_bytes());
     put(&mut bytes, optional + 24, &0x1_4000_0000u64.to_le_bytes());
-    put(&mut bytes, optional + 56, &0x1800u32.to_le_bytes());
+    put(&mut bytes, optional + 56, &0x3000u32.to_le_bytes());
     put(&mut bytes, optional + 60, &0x200u32.to_le_bytes());
     put(&mut bytes, optional + 68, &3u16.to_le_bytes());
     put(&mut bytes, optional + 108, &16u32.to_le_bytes());
-    put(&mut bytes, optional + 120, &0x1000u32.to_le_bytes());
+    put(&mut bytes, optional + 120, &0x2000u32.to_le_bytes());
     put(&mut bytes, optional + 124, &0x100u32.to_le_bytes());
-    let section = optional + 240;
-    put(&mut bytes, section, b".idata");
-    put(&mut bytes, section + 8, &0x800u32.to_le_bytes());
-    put(&mut bytes, section + 12, &0x1000u32.to_le_bytes());
-    put(&mut bytes, section + 16, &0x800u32.to_le_bytes());
-    put(&mut bytes, section + 20, &0x200u32.to_le_bytes());
-    // The synthetic import section doubles as the entry section so the plan exercises an
-    // executable entry; a real title keeps imports in a read-only section and code in .text.
-    put(&mut bytes, section + 36, &0x6000_0040u32.to_le_bytes());
-    let mut descriptor = 0x200;
-    let mut module_name = 0x300;
-    let mut lookup = 0x500;
-    let mut hint_name = 0x700;
+    let text = optional + 240;
+    put(&mut bytes, text, b".text");
+    put(&mut bytes, text + 8, &0x100u32.to_le_bytes());
+    put(&mut bytes, text + 12, &0x1000u32.to_le_bytes());
+    put(&mut bytes, text + 16, &0x200u32.to_le_bytes());
+    put(&mut bytes, text + 20, &0x200u32.to_le_bytes());
+    put(&mut bytes, text + 36, &0x6000_0020u32.to_le_bytes());
+    let idata = text + 40;
+    put(&mut bytes, idata, b".idata");
+    put(&mut bytes, idata + 8, &0x800u32.to_le_bytes());
+    put(&mut bytes, idata + 12, &0x2000u32.to_le_bytes());
+    put(&mut bytes, idata + 16, &0x800u32.to_le_bytes());
+    put(&mut bytes, idata + 20, &0x400u32.to_le_bytes());
+    put(&mut bytes, idata + 36, &0x4000_0040u32.to_le_bytes());
+    // Raw 0x400 maps to RVA 0x2000. Descriptors, lookups, names, hints and IATs occupy
+    // separate ranges so up to three modules can be represented without overlapping.
+    let descriptor = 0x400;
+    let lookup = 0x440;
+    let module_name = 0x470;
+    let hint_name = 0x4D0;
+    let iat = 0x540;
     for (index, name) in imports.iter().enumerate() {
         put(
             &mut bytes,
-            descriptor,
-            &(0x1300u32 + lookup as u32 - 0x500).to_le_bytes(),
+            descriptor + index * 20,
+            &(0x2040u32 + index as u32 * 0x10).to_le_bytes(),
         );
         put(
             &mut bytes,
-            descriptor + 12,
-            &(0x1000u32 + module_name as u32 - 0x200).to_le_bytes(),
+            descriptor + index * 20 + 12,
+            &(0x2070u32 + index as u32 * 0x20).to_le_bytes(),
         );
-        put(&mut bytes, module_name, name.as_bytes());
-        put(&mut bytes, hint_name + 2, b"CreateX");
         put(
             &mut bytes,
-            lookup,
-            &(0x1000u64 + hint_name as u64 - 0x200).to_le_bytes(),
+            descriptor + index * 20 + 16,
+            &(0x2140u32 + index as u32 * 0x10).to_le_bytes(),
         );
-        hint_name += 0x20;
-        lookup += 8;
+        put(&mut bytes, module_name + index * 0x20, name.as_bytes());
+        put(
+            &mut bytes,
+            lookup + index * 0x10,
+            &(0x20D0u64 + index as u64 * 0x20).to_le_bytes(),
+        );
+        put(&mut bytes, hint_name + index * 0x20 + 2, b"CreateX");
         if index == 0 {
             put(
                 &mut bytes,
-                lookup,
+                lookup + 8,
                 &(0x8000_0000_0000_0005u64).to_le_bytes(),
             );
-            lookup += 8;
         }
-        descriptor += 20;
-        module_name += 0x20;
-        lookup += 8;
+        put(
+            &mut bytes,
+            iat + index * 0x10,
+            &(0x20D0u64 + index as u64 * 0x20).to_le_bytes(),
+        );
     }
     bytes
 }

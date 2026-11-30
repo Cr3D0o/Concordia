@@ -37,6 +37,12 @@ pub struct Region {
     pub start: u64,
     pub end: u64,
     pub protection: Protection,
+    /// File offset of the backed bytes, when this region has file backing.
+    pub file_offset: Option<u64>,
+    /// Number of section bytes loaded from the file.
+    pub file_size: u64,
+    /// Section bytes with no file backing; page padding is separate.
+    pub zero_fill: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +150,9 @@ pub fn plan(image: &pe::Image) -> Result<MemoryPlan, PlanError> {
             start: image.image_base,
             end,
             protection: Protection::ReadOnly,
+            file_offset: Some(0),
+            file_size: u64::from(image.size_of_headers),
+            zero_fill: 0,
         });
     }
 
@@ -173,6 +182,17 @@ pub fn plan(image: &pe::Image) -> Result<MemoryPlan, PlanError> {
             start,
             end,
             protection: protection(section)?,
+            file_offset: (section.raw_pointer != 0).then_some(u64::from(section.raw_pointer)),
+            file_size: if section.raw_pointer == 0 {
+                0
+            } else {
+                u64::from(section.raw_size).min(size)
+            },
+            zero_fill: if section.raw_pointer == 0 {
+                size
+            } else {
+                size - u64::from(section.raw_size).min(size)
+            },
         });
     }
 
@@ -271,7 +291,7 @@ mod tests {
             name: name.to_owned(),
             virtual_address: address,
             virtual_size: size,
-            raw_pointer: 0,
+            raw_pointer: 0x200,
             raw_size: size,
             characteristics,
         }
@@ -307,6 +327,11 @@ mod tests {
         assert_eq!(plan.regions[0].name, "headers");
         assert_eq!(plan.regions[1].protection, Protection::ReadExecute);
         assert_eq!(plan.regions[2].protection, Protection::ReadWrite);
+        assert_eq!(plan.regions[0].file_offset, Some(0));
+        assert_eq!(plan.regions[0].file_size, 0x200);
+        assert_eq!(plan.regions[1].file_offset, Some(0x200));
+        assert_eq!(plan.regions[1].file_size, 0x800);
+        assert_eq!(plan.regions[1].zero_fill, 0);
         assert_eq!(plan.tls_directory, Some((0x1_4000_3100, 0x40)));
     }
 
@@ -372,5 +397,16 @@ mod tests {
         image.sections[0].raw_size = 0x1800;
         let plan = plan(&image).expect("plan");
         assert_eq!(plan.regions[1].end, 0x1_4000_2000);
+        assert_eq!(plan.regions[1].file_size, 0x100);
+        assert_eq!(plan.regions[1].zero_fill, 0);
+    }
+
+    #[test]
+    fn records_zero_fill_for_a_bss_tail() {
+        let mut image = image();
+        image.sections[0].raw_size = 0x100;
+        let plan = plan(&image).expect("plan");
+        assert_eq!(plan.regions[1].file_size, 0x100);
+        assert_eq!(plan.regions[1].zero_fill, 0x700);
     }
 }
