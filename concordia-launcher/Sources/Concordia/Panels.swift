@@ -240,7 +240,6 @@ extension AppModel {
         let designs = self.designs
         let custom = designs.firstIndex { $0.id == preferences.customTheme }
         var appearance: [PanelRow] = [
-            Self.settingsSection("appearance-theme", T.text(.theme)),
             PanelRow(id: "theme", title: T.text(.theme), symbol: "paintpalette", kind: .choice(options: Theme.allCases.map(\.title) + designs.map(\.name), selected: custom.map { Theme.allCases.count + $0 } ?? preferences.theme.rawValue) { [weak self] index in
                 if index < Theme.allCases.count {
                     self?.preferences.theme = Theme(rawValue: index) ?? .cosmic
@@ -258,7 +257,6 @@ extension AppModel {
         appearance += [
             PanelRow(id: "themes", title: T.text(.themes), detail: T.text(.themesDetail), symbol: "square.grid.2x2", kind: .action(destructive: false) { [weak self] in self?.open(.themes) }),
             PanelRow(id: "studio", title: T.text(.themeStudio), detail: T.text(.themeStudioDetail), symbol: "wand.and.stars", kind: .action(destructive: false) { [weak self] in self?.openStudio() }),
-            Self.settingsSection("appearance-background", T.text(.background)),
             PanelRow(id: "backdrop", title: T.text(.background), symbol: "photo.on.rectangle", kind: .choice(options: [lookStyle.isGlass && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency && preferences.reduceTransparency != true && (preferences.glassTransparency ?? 1) > 0 ? TG.text(.desktop) : T.text(.backgroundTheme), T.text(.backgroundImage), T.text(.backgroundVideo)], selected: [Preferences.Backdrop.theme, .image, .video].firstIndex(of: preferences.backdrop) ?? 0) { [weak self] index in
                 let backdrop = [Preferences.Backdrop.theme, .image, .video][index]
                 if backdrop != .theme && (self?.preferences.backdropFile == nil || self?.preferences.backdrop != backdrop) {
@@ -281,6 +279,10 @@ extension AppModel {
                 self?.preferences.menuMusicFile = nil
             }))
         }
+        // Language is one row, in Appearance with the rest of how the launcher looks.
+        appearance.append(PanelRow(id: "language", title: T.text(.language), symbol: "globe", kind: .choice(options: Language.allCases.map(\.displayName), selected: Language.allCases.firstIndex(of: preferences.language) ?? 0) { [weak self] index in
+            self?.preferences.language = Language.allCases[index]
+        }))
         appearance.append(Self.settingsSection("appearance-window", T.text(.settingsSectionWindow)))
         if lookStyle.isGlass {
             // Only Glass has transparency to reduce, as on Windows and Linux.
@@ -322,13 +324,6 @@ extension AppModel {
             // Emulator games, the library's last row, as on Windows and Linux.
             retroLibraryRow(),
         ]
-
-        let language = PanelRow(id: "language", title: T.text(.language), symbol: "globe", kind: .choice(options: Language.allCases.map(\.displayName), selected: Language.allCases.firstIndex(of: preferences.language) ?? 0) { [weak self] index in
-            self?.preferences.language = Language.allCases[index]
-        })
-        // Language stays one row: it sits at the end of Appearance rather than taking a category.
-        appearance.append(Self.settingsSection("appearance-language", T.text(.language)))
-        appearance.append(language)
 
         // The name and picture are the profile's: Settings → Profiles.
         var behaviour: [PanelRow] = [
@@ -467,14 +462,14 @@ extension AppModel {
 
         // Five groups instead of one long list: the account and what Concordia adds, the play
         // settings, how the launcher looks, and the system underneath.
-        let groupConcordia = "Concordia"
+        let groupOnline = T.text(.settingsGroupOnline)
         let groupPlay = T.text(.settingsGroupPlay)
         let groupAppearance = T.text(.appearance)
         let groupSystem = T.text(.settingsGroupSystem)
         var categories = [
-            PanelCategory(id: "profiles", title: TPro.text(.profilesCategory), symbol: "person.crop.circle", rows: profileRows(), group: groupConcordia),
-            PanelCategory(id: "together", title: "Concordia", symbol: "person.2.circle", rows: togetherRows(), group: groupConcordia),
-            PanelCategory(id: "broadcast", title: TB.text(.title), symbol: "dot.radiowaves.left.and.right", rows: broadcastSettingsRows(), group: groupConcordia),
+            PanelCategory(id: "profiles", title: TPro.text(.profilesCategory), symbol: "person.crop.circle", rows: profileRows(), group: groupOnline),
+            PanelCategory(id: "together", title: "Concordia", symbol: "person.2.circle", rows: togetherRows(), group: groupOnline),
+            PanelCategory(id: "broadcast", title: TB.text(.title), symbol: "dot.radiowaves.left.and.right", rows: broadcastSettingsRows(), group: groupOnline),
             PanelCategory(id: "library", title: T.text(.storage), symbol: "square.grid.2x2", rows: library, group: groupPlay),
             PanelCategory(id: "display", title: T.text(.displayDefaults), symbol: "macwindow", rows: displayDefaultRows(), group: groupPlay),
             PanelCategory(id: "presets", title: TPresets.text(.title), symbol: "dial.medium", rows: gamePresetRows(), group: groupPlay),
@@ -1524,7 +1519,7 @@ struct RowView: View {
         }
     }
 
-    private var content: some View {
+    @ViewBuilder private var content: some View {
         let foreground: Color = focused ? .black : .white
         HStack(spacing: 14 * scale) {
             if let picture = row.picture, let image = NSImage(data: picture) {
