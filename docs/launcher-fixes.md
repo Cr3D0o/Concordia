@@ -1,11 +1,11 @@
-# Swift launcher fixes (Concordia-ARM, tools/macos/launcher)
+# Swift launcher fixes (Elvora-ARM, tools/macos/launcher)
 
 Written against the upstream project's main branch (d3e6be2b80). Each had a unit test that passed on macOS 27.2.1 (Apple M3).
-The sources now live in `concordia-launcher/`; the exact changes are kept below for reference.
+The sources now live in `elvora-launcher/`; the exact changes are kept below for reference.
 
 ## 1. A fatal host signal is a crash, not "closed normally"
 
-`Sources/ConcordiaCore/Diagnosis.swift`, in `read(session:crashReport:)`, before the crash-report check:
+`Sources/ElvoraCore/Diagnosis.swift`, in `read(session:crashReport:)`, before the crash-report check:
 
 ```swift
 if let signal = fatalHostSignal(in: session) { return .crashed(signal) }
@@ -32,7 +32,7 @@ reads as `.crashed("SIGBUS at address 0x86c0811fe0, instruction 0x14173a4ee (ebo
 ## 2. The launcher stays open while a game starts or plays
 
 With "Hide the launcher while a game runs" on and the launcher full screen, hiding its window counted as the last window closing,
-`applicationShouldTerminateAfterLastWindowClosed` returned `true`, and the quit closed the game. `Sources/Concordia/AppModel.swift`:
+`applicationShouldTerminateAfterLastWindowClosed` returned `true`, and the quit closed the game. `Sources/Elvora/AppModel.swift`:
 
 ```swift
 static var gameActive: (() -> Bool)?
@@ -47,7 +47,7 @@ AppModel.gameActive = { [weak self] in
 }
 ```
 
-`Sources/Concordia/ConcordiaApp.swift`:
+`Sources/Elvora/ElvoraApp.swift`:
 
 ```swift
 func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -55,11 +55,11 @@ func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) ->
 }
 ```
 
-Test (`Tests/ConcordiaTests/StayOpenWhileGameRunsTests.swift`): with `AppModel.gameActive` nil or `{ false }` the delegate returns true; with `{ true }` it returns false.
+Test (`Tests/ElvoraTests/StayOpenWhileGameRunsTests.swift`): with `AppModel.gameActive` nil or `{ false }` the delegate returns true; with `{ true }` it returns false.
 
 ## 3. A refused read no longer stalls the launch script for minutes
 
-`Sources/ConcordiaCore/Installer.swift`: `public static let readWaitTries = 600` becomes `15`. A pending macOS prompt blocks the read and costs no tries;
+`Sources/ElvoraCore/Installer.swift`: `public static let readWaitTries = 600` becomes `15`. A pending macOS prompt blocks the read and costs no tries;
 only a read refused outright counts them (seen with the games folder on an exFAT drive, where the shell is refused and no prompt follows).
 Test (`LaunchScriptTests`): with the probe file unreadable the script still starts the game in under 15 seconds (3.3 s measured).
 

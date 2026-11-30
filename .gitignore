@@ -1,8 +1,8 @@
 .DS_Store
-concordia-launcher/.build/
-concordia-launcher/.swiftpm/
-concordia-launcher/rust/unlocker/target/
-concordia-launcher/rust/core/target/
-concordia-launcher/dist/
-concordia-launcher/.release/
+elvora-launcher/.build/
+elvora-launcher/.swiftpm/
+elvora-launcher/rust/unlocker/target/
+elvora-launcher/rust/core/target/
+elvora-launcher/dist/
+elvora-launcher/.release/
 .launcher-build.log

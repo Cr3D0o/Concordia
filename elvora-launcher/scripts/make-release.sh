@@ -1,0 +1,70 @@
+#!/bin/sh
+# Builds a signed release for the GitHub releases page: Elvora.app at the version given,
+# zipped as Elvora-macOS.zip, with SHA256SUMS and SHA256SUMS.sig beside it. The launcher's
+# updater needs all three in one GitHub release.
+#
+#     scripts/make-release.sh <version>       e.g. scripts/make-release.sh 0.1.1
+#
+# The private key is .release/release-signing.key (or CONCORDIA_RELEASE_KEY); its public half
+# is release/release-signing.pub and Sources/ElvoraCore/ReleaseKeys.swift. To build and
+# publish in one step, use scripts/publish-release.sh.
+set -eu
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+version="${1:-}"
+if [ -z "$version" ]; then
+    echo "usage: scripts/make-release.sh <version>" >&2
+    exit 2
+fi
+case "$version" in
+    [0-9]*.[0-9]*) ;;
+    *) echo "a release version looks like 0.1.1, not $version" >&2; exit 2 ;;
+esac
+
+key="${CONCORDIA_RELEASE_KEY:-$root/.release/release-signing.key}"
+pub="$root/release/release-signing.pub"
+embedded="$root/Sources/ElvoraCore/ReleaseKeys.swift"
+[ -f "$key" ] || { echo "no release key at $key; run scripts/release-signing.swift generate <name>" >&2; exit 1; }
+[ -f "$pub" ] || { echo "no public key at $pub" >&2; exit 1; }
+
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+
+# The keys the launcher trusts, read from the source rather than from release-signing.pub, so a
+# signature is only accepted when the app that installs it trusts the signing key. Any number
+# of keys works during a rotation.
+sed -n 's/^[[:space:]]*\(ed25519 [A-Za-z0-9+\/=]* [A-Za-z0-9._-]*\)[[:space:]]*$/\1/p' "$embedded" > "$scratch/embedded.pub"
+[ -s "$scratch/embedded.pub" ] || { echo "no Ed25519 key in $embedded" >&2; exit 1; }
+sed -n 's/^[[:space:]]*\(ed25519 [A-Za-z0-9+\/=]* [A-Za-z0-9._-]*\)[[:space:]]*$/\1/p' "$pub" | sort > "$scratch/published.pub"
+sort "$scratch/embedded.pub" > "$scratch/embedded.sorted"
+if ! cmp -s "$scratch/published.pub" "$scratch/embedded.sorted"; then
+    echo "release/release-signing.pub and ReleaseKeys.swift carry different keys" >&2
+    exit 1
+fi
+
+out="$root/dist/releases/$version"
+echo "building Elvora $version"
+CONCORDIA_VERSION="$version" "$root/scripts/bundle.sh" "$root/dist/Elvora.app" >/dev/null
+
+rm -rf "$out"
+mkdir -p "$out"
+# The updater unpacks the zip and looks for Elvora.app at its root, not inside a folder.
+ditto -c -k --sequesterRsrc --keepParent "$root/dist/Elvora.app" "$out/Elvora-macOS.zip"
+(cd "$out" && shasum -a 256 Elvora-macOS.zip > SHA256SUMS)
+swift "$root/scripts/release-signing.swift" sign "$out/SHA256SUMS" "$key" > "$out/SHA256SUMS.sig"
+swift "$root/scripts/release-signing.swift" verify "$out/SHA256SUMS" "$out/SHA256SUMS.sig" "$scratch/embedded.pub"
+
+unpacked="$scratch/unpacked"
+mkdir -p "$unpacked"
+ditto -x -k "$out/Elvora-macOS.zip" "$unpacked"
+built="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$unpacked/Elvora.app/Contents/Info.plist")"
+identifier="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$unpacked/Elvora.app/Contents/Info.plist")"
+[ "$built" = "$version" ] || { echo "the zip holds Elvora $built, not $version" >&2; exit 1; }
+[ "$identifier" = "org.elvora.launcher" ] || { echo "the zip holds $identifier, not org.elvora.launcher" >&2; exit 1; }
+
+echo
+echo "release $version in $out"
+ls -lh "$out"
+echo
+echo "Publish it with scripts/publish-release.sh $version, or a GitHub release tagged v$version with"
+echo "these three assets: Elvora-macOS.zip  SHA256SUMS  SHA256SUMS.sig"
