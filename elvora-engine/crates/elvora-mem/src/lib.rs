@@ -24,6 +24,15 @@ pub struct GuestArena {
     committed: Vec<CommittedRange>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub reserved_bytes: usize,
+    pub committed_bytes: usize,
+    pub writable_bytes: usize,
+    /// Host pages, not guest pages. Apple silicon commonly uses 16 KiB host pages.
+    pub committed_host_pages: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CommittedRange {
     start: usize,
@@ -80,6 +89,28 @@ impl GuestArena {
     /// The host address of the reservation. Guest offsets are added to this value.
     pub fn base(&self) -> *mut u8 {
         self.base.as_ptr()
+    }
+
+    /// A snapshot of reserved and committed guest memory. This is diagnostic data, not a
+    /// promise that the host has physically backed every committed page yet.
+    pub fn stats(&self) -> MemoryStats {
+        let committed_bytes = self
+            .committed
+            .iter()
+            .map(|range| range.end - range.start)
+            .sum();
+        let writable_bytes = self
+            .committed
+            .iter()
+            .filter(|range| range.writable)
+            .map(|range| range.end - range.start)
+            .sum();
+        MemoryStats {
+            reserved_bytes: self.len,
+            committed_bytes,
+            writable_bytes,
+            committed_host_pages: committed_bytes / host_page_size(),
+        }
     }
 
     /// Makes `len` bytes at `offset` readable, and optionally writable.
@@ -288,5 +319,31 @@ mod tests {
         assert!(arena.commit(0, 0, true).is_err());
         assert!(arena.read(0, GUEST_PAGE_SIZE + 1).is_err());
         assert!(arena.write(usize::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn reports_reserved_committed_and_writable_memory() {
+        let mut arena = GuestArena::reserve(GUEST_PAGE_SIZE * 4).expect("reserve");
+        assert_eq!(
+            arena.stats(),
+            MemoryStats {
+                reserved_bytes: arena.len(),
+                committed_bytes: 0,
+                writable_bytes: 0,
+                committed_host_pages: 0,
+            }
+        );
+        arena.commit(0, GUEST_PAGE_SIZE, false).expect("ro");
+        arena
+            .commit(GUEST_PAGE_SIZE, GUEST_PAGE_SIZE * 2, true)
+            .expect("rw");
+        let stats = arena.stats();
+        assert_eq!(stats.committed_bytes, GUEST_PAGE_SIZE * 3);
+        assert_eq!(stats.writable_bytes, GUEST_PAGE_SIZE * 2);
+        assert_eq!(stats.committed_host_pages, 3);
+        // A later read-only commit downgrades the overlapping writable range.
+        arena.commit(0, GUEST_PAGE_SIZE * 3, false).expect("ro all");
+        assert_eq!(arena.stats().writable_bytes, 0);
+        assert_eq!(arena.stats().committed_bytes, GUEST_PAGE_SIZE * 3);
     }
 }

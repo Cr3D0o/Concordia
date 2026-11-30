@@ -24,6 +24,7 @@ fn main() -> ExitCode {
         [command] if command == "hello" => hello(),
         [command] if command == "selftest" => selftest(),
         [command, path] if command == "inspect" => inspect(Path::new(path)),
+        [command, path] if command == "xbox" => xbox(Path::new(path)),
         [command, path, rest @ ..] if command == "run" => run(Path::new(path), rest),
         [command, rest @ ..] if command == "session" => session(rest),
         _ => usage(),
@@ -35,6 +36,7 @@ fn usage() -> ExitCode {
         "usage: elvora-engine hello\n       \
          elvora-engine selftest\n       \
          elvora-engine inspect <elf>\n       \
+         elvora-engine xbox <dump-folder-or-image>\n       \
          elvora-engine run <elf> [--root <game-root>] [--frames <n>]\n       \
          elvora-engine session   (reads Initialize from stdin; paths come from it)"
     );
@@ -58,6 +60,22 @@ fn hello() -> ExitCode {
         }
         Err(error) => {
             eprintln!("elvora-engine: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn xbox(path: &Path) -> ExitCode {
+    match elvora_xbox::inspect(path) {
+        Ok(inspection) => {
+            print!("{}", inspection.render());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!(
+                "elvora-engine: {}: {error}",
+                elvora_xbox::clean(&path.display().to_string())
+            );
             ExitCode::FAILURE
         }
     }
@@ -287,6 +305,7 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
     };
     match engine.run(&mut Hle::new()) {
         Ok(run) => {
+            let memory = engine.memory_stats();
             println!("entry: 0x{:x}", engine.image().entry);
             println!("rip: 0x{:x}", run.result.state.rip);
             println!(
@@ -296,6 +315,13 @@ fn run(path: &Path, options: &[String]) -> ExitCode {
             );
             println!("instructions: {}", run.result.instructions);
             println!("bound imports: {}", run.bound_imports);
+            println!(
+                "guest memory: reserved={} committed={} writable={} host_pages={}",
+                memory.reserved_bytes,
+                memory.committed_bytes,
+                memory.writable_bytes,
+                memory.committed_host_pages
+            );
             println!("frame: {}x{}", run.frame.width(), run.frame.height());
             ExitCode::SUCCESS
         }

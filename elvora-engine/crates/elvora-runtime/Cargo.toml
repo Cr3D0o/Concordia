@@ -11,6 +11,7 @@ elvora-cpu = { path = "../elvora-cpu" }
 elvora-elf = { path = "../elvora-elf" }
 elvora-hle = { path = "../elvora-hle" }
 elvora-loader = { path = "../elvora-loader" }
+elvora-mem = { path = "../elvora-mem" }
 elvora-platform = { path = "../elvora-platform" }
 elvora-self = { path = "../elvora-self" }
 sha2.workspace = true

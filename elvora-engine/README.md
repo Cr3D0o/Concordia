@@ -31,7 +31,8 @@ relinker, MoltenVK dylib or C++ engine.
 | Platform services | `elvora-platform` | Contained game root, software GPU, bounded mixer, pad state/merge |
 | Runtime | `elvora-runtime` | Session lifecycle, container/ELF loading, HLE wiring, frame production |
 | Launcher protocol | `elvora-protocol` | Versioned typed NDJSON messages, hash-bearing Initialize and limits |
-| Executable | `elvora-engine` | `hello`, `inspect`, `run`, `session`, `selftest` |
+| Xbox bridge | `elvora-xbox` | Read-only GTA VI/Xbox report and guest memory plan |
+| Executable | `elvora-engine` | `hello`, `inspect`, `xbox`, `run`, `session`, `selftest` |
 
 The Rust conversion backend in `elvora-launcher/rust/core` now depends on the engine's
 `elvora-self` crate, so there is one SELF implementation rather than a second copy. The runtime
@@ -48,6 +49,7 @@ cargo test --workspace
 cargo run -p elvora-engine-driver -- hello
 cargo run -p elvora-engine-driver -- selftest
 cargo run -p elvora-engine-driver -- inspect /tmp/gta5-eboot.elf
+cargo run -p elvora-engine-driver -- xbox /path/to/GTA6
 # One control-channel job: send Initialize on stdin; paths and SHA-256 come from it.
 printf '%s\n' '{"protocol_version":1,"session_id":"s","nonce":"n","game_root":"/tmp","image":"/tmp/elvora-tiny.elf","image_sha256":"<64 hex chars>","width":64,"height":64,"max_frames":2}' \
   | cargo run -p elvora-engine-driver -- session

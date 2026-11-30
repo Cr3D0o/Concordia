@@ -9,6 +9,7 @@ use elvora_cpu::{CpuBackend, CpuError, Interpreter, RunResult};
 use elvora_elf::ElfInfo;
 use elvora_hle::Hle;
 use elvora_loader::{load, LoadError, LoadedImage};
+use elvora_mem::MemoryStats;
 use elvora_platform::fs::{FsError, GameRoot};
 use elvora_platform::gpu::{Framebuffer, GpuBackend, GpuError, Rgba8, SoftwareGpu};
 use sha2::{Digest, Sha256};
@@ -163,6 +164,11 @@ impl Engine {
         self.frames
     }
 
+    /// Guest memory accounting for diagnostics and the launcher status panel.
+    pub fn memory_stats(&self) -> MemoryStats {
+        self.image.arena.stats()
+    }
+
     /// The parsed facts for the exact image that was hash-checked and loaded. This never
     /// re-opens a path, so a relative path or a SELF container cannot bypass validation.
     pub fn elf_info(&self) -> &ElfInfo {
@@ -196,6 +202,7 @@ impl Engine {
         Ok(EngineRun {
             result,
             bound_imports: bound,
+            memory: self.image.arena.stats(),
             frame: self.gpu.framebuffer().clone(),
         })
     }
@@ -205,6 +212,7 @@ impl Engine {
 pub struct EngineRun {
     pub result: RunResult,
     pub bound_imports: usize,
+    pub memory: MemoryStats,
     pub frame: Framebuffer,
 }
 
@@ -240,7 +248,10 @@ fn stack_top(image: &LoadedImage) -> Option<u64> {
 mod tests {
     use super::*;
     use elvora_hle::{ImportName, ReturnValue};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
         bytes[at..at + value.len()].copy_from_slice(value);
@@ -349,8 +360,11 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let folder =
-            std::env::temp_dir().join(format!("elvora-runtime-{}-{stamp}", std::process::id()));
+        let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!(
+            "elvora-runtime-{}-{stamp}-{sequence}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(folder.join("game")).expect("game root");
         std::fs::write(folder.join("game/eboot.elf"), synthetic()).expect("image");
         (
@@ -371,6 +385,9 @@ mod tests {
         assert_eq!(run.bound_imports, 0);
         assert_eq!(run.frame.width(), 1280);
         assert_eq!(engine.frames(), 3);
+        assert_eq!(run.memory.reserved_bytes, engine.image().arena.len());
+        assert!(run.memory.committed_bytes > 0);
+        assert!(run.memory.writable_bytes > 0);
         std::fs::remove_dir_all(folder).expect("cleanup");
     }
 
