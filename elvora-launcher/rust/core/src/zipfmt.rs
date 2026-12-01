@@ -46,7 +46,8 @@ fn file_name(path: &Path) -> String {
 
 fn open(path: &Path) -> Result<zip::ZipArchive<File>, String> {
     let name = file_name(path);
-    let file = File::open(path).map_err(|error| format!("{name} cannot be read as a zip: {error}"))?;
+    let file =
+        File::open(path).map_err(|error| format!("{name} cannot be read as a zip: {error}"))?;
     zip::ZipArchive::new(file).map_err(|error| format!("{name} cannot be read as a zip: {error}"))
 }
 
@@ -118,11 +119,14 @@ pub fn plan(path: &Path) -> Result<Plan, String> {
     let mut parameter_index: Option<usize> = None;
     let mut parameter_depth = usize::MAX;
     for (index, meta) in metas.iter().enumerate() {
-        let parts = match meta.name.as_deref().and_then(|name| safe_parts(name, &strip)) {
+        let parts = match meta
+            .name
+            .as_deref()
+            .and_then(|name| safe_parts(name, &strip))
+        {
             Some(parts) if meta.readable => parts,
             _ => {
-                plan.refused
-                    .push(meta.name.clone().unwrap_or_default());
+                plan.refused.push(meta.name.clone().unwrap_or_default());
                 continue;
             }
         };
@@ -132,7 +136,8 @@ pub fn plan(path: &Path) -> Result<Plan, String> {
         plan.files += 1;
         plan.size += meta.size as i64;
         // A dump at the top, or in a folder or two below it.
-        if parts.len() <= 3 && parts.last().map(|last| last.to_lowercase()) == Some("eboot.bin".into())
+        if parts.len() <= 3
+            && parts.last().map(|last| last.to_lowercase()) == Some("eboot.bin".into())
         {
             eboot = true;
         }
@@ -162,7 +167,10 @@ pub fn plan(path: &Path) -> Result<Plan, String> {
         };
         if fits {
             if let Some(about) = parse_parameters(&data) {
-                plan.title_id = about.get("titleId").and_then(Value::as_str).map(String::from);
+                plan.title_id = about
+                    .get("titleId")
+                    .and_then(Value::as_str)
+                    .map(String::from);
                 plan.version = about
                     .get("contentVersion")
                     .and_then(Value::as_str)
@@ -230,8 +238,9 @@ fn write_all<R: Read + std::io::Seek>(
     progress: Progress,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), UnpackError> {
-    std::fs::create_dir_all(dest)
-        .map_err(|error| UnpackError::Message(format!("{} could not be made: {error}", dest.display())))?;
+    std::fs::create_dir_all(dest).map_err(|error| {
+        UnpackError::Message(format!("{} could not be made: {error}", dest.display()))
+    })?;
     let total: i64 = sizes.values().map(|size| *size as i64).sum();
     progress(0, total);
     let mut done: i64 = 0;
@@ -241,9 +250,9 @@ fn write_all<R: Read + std::io::Seek>(
         if cancel() {
             return Err(UnpackError::Cancelled);
         }
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|error| UnpackError::Message(format!("the zip's list of files cannot be read: {error}")))?;
+        let mut entry = archive.by_index(index).map_err(|error| {
+            UnpackError::Message(format!("the zip's list of files cannot be read: {error}"))
+        })?;
         let kind = kind_of(&entry);
         if kind == Kind::Link || kind == Kind::Other {
             continue;
@@ -281,9 +290,9 @@ fn write_all<R: Read + std::io::Seek>(
             if cancel() {
                 return Err(UnpackError::Cancelled);
             }
-            let count = entry
-                .read(&mut buffer)
-                .map_err(|error| UnpackError::Message(format!("the zip's data cannot be read: {error}")))?;
+            let count = entry.read(&mut buffer).map_err(|error| {
+                UnpackError::Message(format!("the zip's data cannot be read: {error}"))
+            })?;
             if count == 0 {
                 break;
             }

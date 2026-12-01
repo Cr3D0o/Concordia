@@ -1,9 +1,14 @@
-# ARCANE Engine
+# ARCANE engine
 
-The native Rust runtime for Elvora. This is the replacement program for the external
-AnyPS5/AnyPS5-ARM C++ runtime, not a wrapper around it. The `ARCANE` binary owns its
+The native Rust runtime for Elvora, built into the launcher. This is the replacement program for
+the external AnyPS5/AnyPS5-ARM C++ runtime, not a wrapper around it. The `ARCANE` binary owns its
 loader, guest execution, import boundary and platform services; it does not invoke a downloaded
 relinker, MoltenVK dylib or C++ engine.
+
+The engine is part of the launcher rather than a project of its own: its crates are members of the
+launcher's Rust workspace, the launcher's build script builds them, and `Elvora.app` carries the
+engine in `Contents/Resources/arcane`. It still runs as its own process so a GPU device loss, JIT
+fault or guest crash cannot take down the SwiftUI app; that is isolation, not a separate product.
 
 > **Status: the replacement workspace and verified execution spine are here; compatibility is not.**
 >
@@ -18,7 +23,7 @@ relinker, MoltenVK dylib or C++ engine.
 
 ## What "the whole engine" means here
 
-| Layer | Owned by this workspace | Current state |
+| Layer | Owned by the engine | Current state |
 | --- | --- | --- |
 | NID identity | `arcane-nid` | Clean-room algorithm, canonical vector, name index |
 | Guest ABI | `arcane-abi` | Addresses, import keys, host registry, page math |
@@ -34,14 +39,14 @@ relinker, MoltenVK dylib or C++ engine.
 | Xbox bridge | `arcane-xbox` | Read-only GTA VI/Xbox report and guest memory plan |
 | Executable | `ARCANE` | `hello`, `inspect`, `xbox`, `run`, `session`, `selftest` |
 
-The Rust conversion backend in `elvora-launcher/rust/core` now depends on the engine's
-`elvora-self` crate, so there is one SELF implementation rather than a second copy. The runtime
-accepts either a bare ELF or a decrypted SELF container.
+The launcher's conversion backend in `rust/core` depends on the engine's `elvora-self` crate, so
+there is one SELF implementation rather than a second copy. The runtime accepts either a bare ELF
+or a decrypted SELF container.
 
 ## Verified commands
 
 ```sh
-cd ARCANE
+cd elvora-launcher/rust
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -71,9 +76,9 @@ parsing. The protocol module defines the messages, version gate and 1 MiB line l
 Swift integration should also pass game-root/image/session file descriptors; the current CLI uses
 the Initialize paths for development and diagnostics.
 
-The engine is a separate process so a GPU device loss, JIT fault or guest crash cannot take down
-the SwiftUI launcher. It must never orphan: a control-channel EOF will become a shutdown signal
-when the fd transport lands.
+The engine is built into the launcher and still runs as its own process, so a GPU device loss, JIT
+fault or guest crash cannot take down the SwiftUI launcher. It must never orphan: a control-channel
+EOF will become a shutdown signal when the fd transport lands.
 
 ## Implementation rules
 
@@ -97,8 +102,9 @@ when the fd transport lands.
 4. **Graphics**: Metal/wgpu presenter, AGC/PM4 command processing, RDNA shader IR → SPIR-V/Metal,
    pipeline/resource caches.
 5. **Audio/input**: CoreAudio callback and DualSense/HID backends behind the existing traits.
-6. **Launcher switch**: bundle the signed engine, pass fds, verify image/module hashes, and make
-   toolkit downloads data-only. Only then is the external engine removed from the product.
+6. **Launcher switch**: make the unlock path launch the bundled engine, pass fds, verify
+   image/module hashes, and make toolkit downloads data-only. Only then is the external toolkit
+   removed from the unlock path.
 
 The detailed subsystem map and migration rules are in
 [docs/REPLACEMENT.md](docs/REPLACEMENT.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

@@ -8,7 +8,7 @@ or by the command output quoted in it.
 ## Verified command output
 
 ```sh
-cd elvora-engine
+cd elvora-launcher/rust
 python3 /tmp/gen_pe.py            # a synthetic PE32+ dump in /tmp/elvora-xbox-fixture/GTA6
 cargo run -q -p arcane -- xbox-map /tmp/elvora-xbox-fixture/GTA6 --execute 64
 ```
@@ -29,7 +29,7 @@ execute: entry=0x140001000 rip=0x140001008 rax=0x31 instructions=3
 the BSS zero-fill, the host-page protections, the GDK bootstrap and the interpreter all ran. The
 title is synthetic; nothing here implies GTA VI boots.
 
-## 1. Host mapper (`elvora-xbox::mapper`)
+## 1. Host mapper (`arcane-xbox::mapper`)
 
 `map(image_bytes, plan, options)` performs real host work:
 
@@ -85,7 +85,7 @@ subset has no segment model and does not provide locked read-modify-write atomic
 `Memory` trait, so the same core runs the PS5 ELF arena and the mapped Xbox image, and guest
 protections are enforced by the arena rather than assumed.
 
-## 3. Xbox GDK HLE (`elvora-xbox::gdk`)
+## 3. Xbox GDK HLE (`arcane-xbox::gdk`)
 
 | Module | Implemented | Deliberately not implemented |
 | --- | --- | --- |
@@ -106,7 +106,7 @@ boundary, an allocation past it is `OutOfMemory`, and the region's protection is
 space records. `HeapStats` reports free fragments, largest free run, peak use, requests and
 failures. The detached `xbox-map` path still uses the conventional base `0x7f00_0000_0000`.
 
-## 4. D3D12.X → Metal and RDNA shaders (`elvora-xbox::graphics`)
+## 4. D3D12.X → Metal and RDNA shaders (`arcane-xbox::graphics`)
 
 Implemented and tested:
 
@@ -182,7 +182,7 @@ work to individual guest reads. Every instruction-stream byte uses `Memory::fetc
 the guest region to be RX; data/heap/stack bytes remain readable but cannot be executed by the
 interpreter, and an instruction cannot run off the end of an RX section into data.
 
-### IAT binding (`elvora-xbox::imports`)
+### IAT binding (`arcane-xbox::imports`)
 
 Import descriptors, lookup thunks and IAT slots are parsed with every read bounded by the file.
 Each import gets one 16-byte stub token in a read-only page and an 8-byte IAT slot:
@@ -196,7 +196,7 @@ Each import gets one 16-byte stub token in a read-only page and an 8-byte IAT sl
 No unresolved slot is pointed at a different function. The interpreter dispatches a call by
 seeing guest `rip` reach a registered token, so a zero slot faults in the guest.
 
-### Host dispatch (`elvora-xbox::dispatch`)
+### Host dispatch (`arcane-xbox::dispatch`)
 
 Every token the loader bound is registered with the interpreter as a host call. A handler gets the
 guest register file and the same `Memory` the CPU is executing against, reads arguments with the
@@ -206,7 +206,7 @@ naming the address; a bound export with no implementation (`D3D12X*`) stops the 
 reason instead of returning zero. The full coverage matrix is in
 [`xbox-import-dispatch.md`](xbox-import-dispatch.md).
 
-### Base relocations (`elvora-xbox::relocations`)
+### Base relocations (`arcane-xbox::relocations`)
 
 | type | name | implemented |
 | --- | --- | --- |
@@ -218,7 +218,7 @@ reason instead of returning zero. The full coverage matrix is in
 The delta is `actual_base - preferred_base`; a test maps the image a 64 KiB slot higher and
 checks both widths. Malformed blocks, overflows and truncated directories are errors.
 
-### TLS (`elvora-xbox::tls`)
+### TLS (`arcane-xbox::tls`)
 
 The PE32+ TLS directory is read (template range, index address, callbacks, zero fill). The template
 is copied into the guest space, the shared index is written to 1, and callbacks are translated to
@@ -232,7 +232,7 @@ aligned stack with shadow space. A one-instruction `hlt` page stands in for the 
 a callback's `ret` ends it; a callback that faults stops the run with its address. Callbacks are
 run once per load, and the driver prints each one (`tls callback: 0x… rax=… instructions=…`).
 
-### Threads (`elvora-xbox::threads` and `dispatch::ThreadRuntime`)
+### Threads (`arcane-xbox::threads` and `dispatch::ThreadRuntime`)
 
 A guest thread is a real host thread running its own interpreter over `SharedSpace`. It has its
 own stack, optional TLS block, instruction budget and exit result (`rax` at `hlt`). A failure is
@@ -261,7 +261,7 @@ installed in a TEB), `ExitThread`, APC delivery and priority scheduling.
 ### Verified loader output
 
 ```sh
-cd elvora-engine
+cd elvora-launcher/rust
 cargo run -q -p arcane -- xbox-load /tmp/elvora-xbox-fixture/GTA6 --execute 8
 ```
 

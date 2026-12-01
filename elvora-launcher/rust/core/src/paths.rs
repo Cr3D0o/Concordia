@@ -104,8 +104,7 @@ pub fn is_reasonable_png(bytes: &[u8], max_side: u32) -> bool {
     if bytes.len() < 24 || bytes[0..8] != SIGNATURE || &bytes[12..16] != b"IHDR" {
         return false;
     }
-    let big = |at: usize| {
-        u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-    };
+    let big =
+        |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     big(16) <= max_side && big(20) <= max_side
 }

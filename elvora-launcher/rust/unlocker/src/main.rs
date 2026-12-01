@@ -56,7 +56,9 @@ fn main() {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            let Ok(command) = serde_json::from_str::<Command>(line.trim()) else { continue };
+            let Ok(command) = serde_json::from_str::<Command>(line.trim()) else {
+                continue;
+            };
             match command {
                 Command::Pause => control.pause(),
                 Command::Resume => control.resume(),

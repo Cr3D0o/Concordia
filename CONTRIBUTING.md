@@ -1,6 +1,6 @@
 # Contributing to Elvora
 
-Thanks for helping. Elvora is a macOS project: a SwiftUI launcher, the ARCANE Rust engine and read-only Xbox tooling. This guide covers how to build it, what to test, and the few rules that matter.
+Thanks for helping. Elvora is a macOS project: one SwiftUI launcher with its ARCANE Rust engine and read-only Xbox tooling built in. This guide covers how to build it, what to test, and the few rules that matter.
 
 ## Before you start
 
@@ -26,20 +26,13 @@ swift test --filter ElvoraTests
 scripts/bundle.sh
 ```
 
-ARCANE engine:
+The launcher's Rust workspace (conversion backend, unlock supervisor, ARCANE engine and Xbox tools):
 
 ```sh
-cd elvora-engine
+cd elvora-launcher/rust
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
-```
-
-Xbox reader:
-
-```sh
-cd xbox-reader
-cargo test
 ```
 
 If a check cannot run on your machine, say so in the pull request rather than skipping it silently.

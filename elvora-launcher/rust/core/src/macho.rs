@@ -45,7 +45,8 @@ fn load(path: &Path) -> Result<Value, String> {
         .and_then(|name| name.to_str())
         .unwrap_or("the patches");
     let data = fs::read(path).map_err(|error| format!("{name} cannot be read: {error}"))?;
-    serde_json::from_slice::<Value>(&data).map_err(|error| format!("{name} cannot be read: {error}"))
+    serde_json::from_slice::<Value>(&data)
+        .map_err(|error| format!("{name} cannot be read: {error}"))
 }
 
 fn segments(data: &[u8]) -> Result<Vec<Segment>, String> {
@@ -83,16 +84,12 @@ fn segments(data: &[u8]) -> Result<Vec<Segment>, String> {
 
 fn file_offset(list: &[Segment], address: u64, length: usize) -> Result<usize, String> {
     for segment in list {
-        if segment.vmaddr <= address
-            && address + length as u64 <= segment.vmaddr + segment.filesize
+        if segment.vmaddr <= address && address + length as u64 <= segment.vmaddr + segment.filesize
         {
             return Ok((segment.fileoff + address - segment.vmaddr) as usize);
         }
     }
-    Err(format!(
-        "0x{:x} is not in a file-backed segment",
-        address
-    ))
+    Err(format!("0x{:x} is not in a file-backed segment", address))
 }
 
 fn bytes(hex: &str) -> Vec<u8> {
@@ -119,7 +116,10 @@ fn hex(data: &[u8]) -> String {
 }
 
 fn text(value: Option<&Value>) -> String {
-    value.and_then(Value::as_str).unwrap_or_default().to_string()
+    value
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Applies the patches to the executable; returns (name, state) pairs as the Python tool does.
@@ -129,7 +129,8 @@ pub fn apply(patches_path: &Path, eboot: &Path) -> Result<Vec<(String, String)>,
         Some(patches) if !patches.is_empty() => patches.clone(),
         _ => return Ok(Vec::new()),
     };
-    let mut data = fs::read(eboot).map_err(|error| format!("the executable cannot be read: {error}"))?;
+    let mut data =
+        fs::read(eboot).map_err(|error| format!("the executable cannot be read: {error}"))?;
     let list = segments(&data)?;
     let mut results: Vec<(String, String)> = Vec::new();
     for patch in &patches {
@@ -179,7 +180,8 @@ pub fn apply(patches_path: &Path, eboot: &Path) -> Result<Vec<(String, String)>,
         }
         results.push((name, state.unwrap_or_default()));
     }
-    fs::write(eboot, &data).map_err(|error| format!("the executable cannot be written: {error}"))?;
+    fs::write(eboot, &data)
+        .map_err(|error| format!("the executable cannot be written: {error}"))?;
     Ok(results)
 }
 
@@ -221,7 +223,11 @@ pub fn resolution_offsets(patches_path: &Path, eboot: &Path) -> Result<Option<(u
             return Ok(None);
         }
         let at = offset + skip;
-        match field.get("value").and_then(Value::as_str).unwrap_or_default() {
+        match field
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
             "width" => width = Some(at as u64),
             "height" => height = Some(at as u64),
             _ => {}
@@ -250,12 +256,10 @@ pub fn parse_resolution(text: &str) -> Option<(u32, u32)> {
 
 /// Writes an output resolution into the executable's width and height values.
 pub fn write_resolution(patches_path: &Path, eboot: &Path, resolution: &str) -> Result<(), String> {
-    let (width, height) = parse_resolution(resolution).ok_or_else(|| {
-        format!("not a WIDTHxHEIGHT resolution: {resolution}")
-    })?;
-    let offsets = resolution_offsets(patches_path, eboot)?.ok_or_else(|| {
-        "this build does not match the patches".to_string()
-    })?;
+    let (width, height) = parse_resolution(resolution)
+        .ok_or_else(|| format!("not a WIDTHxHEIGHT resolution: {resolution}"))?;
+    let offsets = resolution_offsets(patches_path, eboot)?
+        .ok_or_else(|| "this build does not match the patches".to_string())?;
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)

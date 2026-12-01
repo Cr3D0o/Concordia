@@ -10,5 +10,5 @@ rust-version.workspace = true
 binary-reader = { path = "../binary-reader" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"

@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest a change to the launcher, the ARCANE engine or the tools.
+description: Suggest a change to the launcher, its ARCANE engine or its Xbox tools.
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
@@ -9,8 +9,8 @@ body:
       label: Area
       options:
         - Elvora Launcher
-        - ARCANE engine
-        - Xbox reader
+        - ARCANE engine (built in)
+        - Xbox tools (built in)
         - Documentation
         - Build / release
     validations:

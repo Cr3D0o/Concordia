@@ -5,7 +5,7 @@
 This change adds a verified **read-only Xbox image and memory plan** to Elvora. It does not claim
 that GTA VI runs.
 
-> **Update (2026-11-30):** gates 1 and 2 below are now implemented. `elvora-xbox::mapper`
+> **Update (2026-11-30):** gates 1 and 2 below are now implemented. `arcane-xbox::mapper`
 > reserves the image, copies section bytes, zero-fills BSS and applies protections at the 4 KiB
 > guest / 16 KiB host page boundary, refusing a host page that would be writable and executable.
 > The read-only plan below is still the input to that mapper. See
@@ -29,7 +29,7 @@ GTA VI folder -> xbox-detect scan -> PE32+ header/import/section reader
 ```
 
 ```sh
-cd elvora-engine
+cd elvora-launcher/rust
 cargo run -p arcane -- xbox /path/to/GTA6
 ```
 
@@ -45,7 +45,7 @@ it without re-parsing the PE. It does not map the PE or transfer execution.
 | PE reader | preferred image base, entry RVA, image/header size, subsystem, DLL characteristics, section names/flags, TLS and relocation directories | synthetic PE unit tests, existing import tests |
 | Memory plan | 4 KiB guest pages, 64 KiB allocation granularity, headers/sections, R/X/RW protection, file-backed/zero-fill bytes, W^X rejection, overlap, aligned-base, image/entry/TLS/relocation bounds and executable-entry validation | ten focused plan tests |
 | Compatibility report | title/support PE split, deduplicated missing modules, terminal-safe names, memory summary | 12 CLI integration tests |
-| Engine bridge | new `elvora-xbox` crate, `arcane xbox` command | engine workspace tests, an automated synthetic title plan and an external smoke run |
+| Engine bridge | `arcane-xbox` crate, `arcane xbox` command | engine tests, an automated synthetic title plan and an external smoke run |
 | Engine diagnostics | guest arena reserved/committed/writable/page statistics in `run` | `arcane selftest` reports 16 KiB guest memory |
 
 ## Xbox versus Apple silicon memory
@@ -76,7 +76,7 @@ and emulate the finer granularity.
 
 ## Next engineering gate
 
-1. ~~Map the planned image in a separate x86-64 helper~~ — done: `elvora-xbox::mapper` maps the
+1. ~~Map the planned image in a separate x86-64 helper~~ — done: `arcane-xbox::mapper` maps the
    image, reports guest→host protection coalescing and refuses host pages that would be `RWX`.
 2. ~~Add a host reservation/commit backend with 4 KiB guest protection tracking~~ — done: the
    arena now applies `R`, `RW` and `RX` and the mapper tracks 4 KiB guest pages inside 16 KiB

@@ -1,13 +1,17 @@
-# Xbox File Reader (macOS)
+# Xbox tools
 
-Reads and identifies Xbox-related files on macOS. It never runs, modifies, decrypts or patches game files.
+Reads and identifies Xbox-related files on macOS. They never run, modify, decrypt or patch game files.
 
-**Status: Phase 4 (decoding and extraction).** A Rust library and six command-line tools. No graphical app yet.
+**Status: Phase 4 (decoding and extraction).** Two Rust crates and six command-line tools, built by
+the launcher from its Rust workspace. There is no separate app: `Elvora.app` carries the preflight
+in `Contents/Resources/xbox-compat`, and the other tools build alongside it.
 
 ## Build and run
 
-    cargo test
-    cargo build --release
+From the launcher's Rust workspace (`elvora-launcher/rust`):
+
+    cargo test -p xbox-detect
+    cargo build --release -p xbox-detect
     ./target/release/xbox-inspect path/to/file ...
     ./target/release/xbox-compat path/to/gta6-dump [--out report.txt]
     ./target/release/xbox-scan [--files] [--archives] [--carve BYTES] [--index PATH] path ...

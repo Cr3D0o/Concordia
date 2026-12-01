@@ -164,9 +164,11 @@ extension AppModel {
 
     // MARK: Rows
 
-    /// Settings → Engine: ARCANE is the only engine.
+    /// Settings → Engine: ARCANE is the only engine. The value is the version of the engine built
+    /// into this copy of the launcher, so the row reports what the app actually carries.
     func engineRows() -> [PanelRow] {
-        [PanelRow(id: "engineArcane", title: "ARCANE", detail: TE.text(.engineArcaneDetail), symbol: "gearshape.2", kind: .info(""))]
+        [PanelRow(id: "engineArcane", title: "ARCANE", detail: TE.text(.engineArcaneDetail), symbol: "gearshape.2",
+                  kind: .info(ArcaneEngine.version ?? "—"))]
     }
 
     /// Fills the engine picker without the disk or GitHub (offscreen previews).

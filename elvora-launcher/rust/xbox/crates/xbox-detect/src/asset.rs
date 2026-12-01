@@ -78,7 +78,7 @@ pub fn obj(pages: &[PageMesh]) -> String {
     let vertices: usize = pages.iter().map(|page| page.mesh.positions.len()).sum();
     let triangles: usize = pages.iter().map(|page| page.triangles.len()).sum();
     let mut text = format!(
-        "# decoded by xbox-reader: {} blobs, {vertices} vertices, {triangles} triangles\n",
+        "# decoded by Elvora Xbox tools: {} blobs, {vertices} vertices, {triangles} triangles\n",
         pages.len()
     );
     let mut base = 0usize;

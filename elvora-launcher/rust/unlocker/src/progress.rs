@@ -58,10 +58,19 @@ mod tests {
     #[test]
     fn phases_map_to_the_launchers_weights() {
         let mut progress = RelinkProgress::new();
-        assert_eq!(progress.read("Instruction scan | eboot.bin | 50%"), Some(0.1));
-        assert_eq!(progress.read("Instruction conversion | eboot.bin | 100%"), Some(0.45));
+        assert_eq!(
+            progress.read("Instruction scan | eboot.bin | 50%"),
+            Some(0.1)
+        );
+        assert_eq!(
+            progress.read("Instruction conversion | eboot.bin | 100%"),
+            Some(0.45)
+        );
         assert_eq!(progress.read("Syscall scan | eboot.bin | 100%"), Some(0.55));
-        assert_eq!(progress.read("PRX conversion | libX.prx | 100% (3/7)"), Some(0.55 + 0.3 * 3.0 / 7.0));
+        assert_eq!(
+            progress.read("PRX conversion | libX.prx | 100% (3/7)"),
+            Some(0.55 + 0.3 * 3.0 / 7.0)
+        );
         assert_eq!(progress.read("Output image | eboot | 100%"), Some(0.95));
         assert_eq!(progress.read("Write output | eboot | 100%"), Some(1.0));
     }
@@ -69,7 +78,10 @@ mod tests {
     #[test]
     fn progress_never_goes_backwards_and_ignores_prose() {
         let mut progress = RelinkProgress::new();
-        assert_eq!(progress.read("Instruction conversion | eboot.bin | 50%"), Some(0.325));
+        assert_eq!(
+            progress.read("Instruction conversion | eboot.bin | 50%"),
+            Some(0.325)
+        );
         assert_eq!(progress.read("Instruction scan | eboot.bin | 100%"), None);
         assert_eq!(progress.read("the relinker is thinking"), None);
         assert_eq!(progress.read("Instruction scan | libX.prx | 100%"), None);

@@ -173,7 +173,9 @@ impl<'a> Image<'a> {
         }
         let mode = le(&header, 0x1C, 2);
         if mode & !8 != 0 {
-            return Err(Failure::Unsupported("signed, encrypted or 64-bit PFS".into()));
+            return Err(Failure::Unsupported(
+                "signed, encrypted or 64-bit PFS".into(),
+            ));
         }
         let block = le(&header, 0x20, 4);
         if !(0x1000..=0x100000).contains(&block) || block & (block - 1) != 0 {
@@ -249,7 +251,9 @@ impl<'a> Image<'a> {
             return Err(Failure::Damaged("a directory is too large".into()));
         }
         *budget -= directory.size;
-        let data = self.slice.bytes(self.offset(directory), directory.size as usize)?;
+        let data = self
+            .slice
+            .bytes(self.offset(directory), directory.size as usize)?;
         let mut result = Vec::new();
         let mut position = 0usize;
         while position + 16 <= data.len() {
@@ -291,7 +295,11 @@ impl<'a> Image<'a> {
 
 /// The slice of the outer image the inner image's bytes are, once its PFSC header and table are
 /// shown to be stored blocks.
-fn inner_slice<'a>(outer: &Image<'a>, inode: &Inode, source: &'a Source) -> Result<Slice<'a>, Failure> {
+fn inner_slice<'a>(
+    outer: &Image<'a>,
+    inode: &Inode,
+    source: &'a Source,
+) -> Result<Slice<'a>, Failure> {
     let start = outer.offset(inode);
     if inode.size < 0x30 {
         return Err(Failure::Damaged("pfs_image.dat is too short".into()));
@@ -301,7 +309,9 @@ fn inner_slice<'a>(outer: &Image<'a>, inode: &Inode, source: &'a Source) -> Resu
         return Err(Failure::Damaged("no PFSC header".into()));
     }
     if le(&header, 12, 4) != PFSC_BLOCK as u64 || le(&header, 16, 8) != PFSC_BLOCK as u64 {
-        return Err(Failure::Unsupported("a PFSC block size other than 64 KiB".into()));
+        return Err(Failure::Unsupported(
+            "a PFSC block size other than 64 KiB".into(),
+        ));
     }
     let table = size_field(&header, 24)?;
     let data_start = size_field(&header, 32)?;
@@ -581,14 +591,16 @@ pub fn plan(path: &Path) -> Result<Plan, String> {
         title_name: None,
         icon: None,
     };
-    let entry = manifest
-        .items
-        .iter()
-        .find(|item| !item.directory && item.path == "sce_sys/param.json" && item.size < MAX_PARAMETERS);
+    let entry = manifest.items.iter().find(|item| {
+        !item.directory && item.path == "sce_sys/param.json" && item.size < MAX_PARAMETERS
+    });
     if let Some(entry) = entry {
         if let Ok(data) = source.bytes(entry.offset, entry.size as usize) {
             if let Some(about) = parse_parameters(&data) {
-                plan.title_id = about.get("titleId").and_then(Value::as_str).map(String::from);
+                plan.title_id = about
+                    .get("titleId")
+                    .and_then(Value::as_str)
+                    .map(String::from);
                 plan.version = about
                     .get("contentVersion")
                     .and_then(Value::as_str)
@@ -691,8 +703,9 @@ fn write_manifest(
     progress: Progress,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), UnpackError> {
-    std::fs::create_dir_all(dest)
-        .map_err(|error| UnpackError::Message(format!("{} could not be made: {error}", dest.display())))?;
+    std::fs::create_dir_all(dest).map_err(|error| {
+        UnpackError::Message(format!("{} could not be made: {error}", dest.display()))
+    })?;
     progress(0, manifest.size);
     let mut done: i64 = 0;
     let mut reported: i64 = 0;

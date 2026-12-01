@@ -27,8 +27,8 @@ description and a log are enough.
 In scope:
 
 - the Elvora launcher and its Rust helper binaries,
-- the ARCANE engine crates,
-- the Xbox reader tools,
+- the ARCANE engine crates (built into the launcher),
+- the Xbox tools (built into the launcher),
 - the release pipeline (signing, checksums, update checks).
 
 Out of scope:

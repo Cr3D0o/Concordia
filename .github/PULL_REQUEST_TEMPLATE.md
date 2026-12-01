@@ -6,10 +6,9 @@
 
 <!-- Commands you ran and what they printed. Say plainly what was not tested. -->
 
-- [ ] `cd elvora-engine && cargo test --workspace`
-- [ ] `cd elvora-engine && cargo clippy --workspace --all-targets -- -D warnings`
+- [ ] `cd elvora-launcher/rust && cargo test --workspace`
+- [ ] `cd elvora-launcher/rust && cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cd elvora-launcher && swift test --filter ElvoraTests`
-- [ ] `cd xbox-reader && cargo test`
 - [ ] Not applicable / explained below
 
 ## Checklist

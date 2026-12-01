@@ -91,8 +91,8 @@ public final class RustUnlocker: @unchecked Sendable {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        candidates.append(root.appendingPathComponent("rust/unlocker/target/release/\(executableName)"))
-        candidates.append(root.appendingPathComponent("rust/unlocker/target/debug/\(executableName)"))
+        candidates.append(root.appendingPathComponent("rust/target/release/\(executableName)"))
+        candidates.append(root.appendingPathComponent("rust/target/debug/\(executableName)"))
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 

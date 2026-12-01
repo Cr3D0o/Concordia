@@ -20,7 +20,12 @@ impl ToolFailure {
                 .find(|line| line.starts_with("Input:"))
                 .map(|line| line[6..].trim().to_string())
         });
-        Self { code, lines, reason, input }
+        Self {
+            code,
+            lines,
+            reason,
+            input,
+        }
     }
 
     /// The module relative to the source tree the relinker named, when it named one of
@@ -29,15 +34,25 @@ impl ToolFailure {
         let input = self.input.as_ref()?;
         let relative = relative_inside(input, source)?;
         let wanted = normalize(&relative);
-        modules.iter().find(|module| normalize(module) == wanted).cloned()
+        modules
+            .iter()
+            .find(|module| normalize(module) == wanted)
+            .cloned()
     }
 
     pub fn message(&self) -> String {
-        let tail = match self.lines.iter().rposition(|line| line.starts_with("FAIL:")) {
+        let tail = match self
+            .lines
+            .iter()
+            .rposition(|line| line.starts_with("FAIL:"))
+        {
             Some(index) => &self.lines[index..],
             None => self.lines.last().map(std::slice::from_ref).unwrap_or(&[]),
         };
-        let code = self.code.map(|code| code.to_string()).unwrap_or_else(|| "signal".to_string());
+        let code = self
+            .code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "signal".to_string());
         if tail.is_empty() {
             format!("relinker failed ({code})")
         } else {
@@ -50,7 +65,11 @@ impl ToolFailure {
 /// an absolute path or one relative to its working directory (the source tree).
 fn relative_inside(path: &str, root: &Path) -> Option<String> {
     let raw = PathBuf::from(path);
-    let joined = if raw.is_absolute() { raw } else { root.join(raw) };
+    let joined = if raw.is_absolute() {
+        raw
+    } else {
+        root.join(raw)
+    };
     let root = canonical(root);
     let joined = canonical(&joined);
     joined
@@ -82,7 +101,7 @@ fn normalize(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ToolFailure, normalize};
+    use super::{normalize, ToolFailure};
 
     #[test]
     fn the_last_fail_names_the_reason_and_input() {
@@ -112,8 +131,14 @@ mod tests {
                 format!("Input: {}/sce_module/libX.prx", root.display()),
             ],
         );
-        let modules = vec!["sce_module/libX.prx".to_string(), "sce_module/libY.prx".to_string()];
-        assert_eq!(failure.failing_module(&root, &modules).as_deref(), Some("sce_module/libX.prx"));
+        let modules = vec![
+            "sce_module/libX.prx".to_string(),
+            "sce_module/libY.prx".to_string(),
+        ];
+        assert_eq!(
+            failure.failing_module(&root, &modules).as_deref(),
+            Some("sce_module/libX.prx")
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -123,7 +148,10 @@ mod tests {
         let _ = std::fs::create_dir_all(&root);
         let failure = ToolFailure::parse(
             Some(1),
-            vec!["FAIL: bad executable".into(), format!("Input: {}/eboot.bin", root.display())],
+            vec![
+                "FAIL: bad executable".into(),
+                format!("Input: {}/eboot.bin", root.display()),
+            ],
         );
         assert_eq!(failure.failing_module(&root, &[]), None);
         let _ = std::fs::remove_dir_all(root);

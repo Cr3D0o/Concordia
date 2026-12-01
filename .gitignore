@@ -1,9 +1,7 @@
 .DS_Store
 elvora-launcher/.build/
 elvora-launcher/.swiftpm/
-elvora-launcher/rust/unlocker/target/
-elvora-launcher/rust/core/target/
+elvora-launcher/rust/target/
 elvora-launcher/dist/
-elvora-engine/target/
 elvora-launcher/.release/
 .launcher-build.log

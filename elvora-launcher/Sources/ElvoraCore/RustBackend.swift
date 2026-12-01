@@ -49,8 +49,8 @@ public enum RustBackend {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        candidates.append(root.appendingPathComponent("rust/core/target/debug/\(executableName)"))
-        candidates.append(root.appendingPathComponent("rust/core/target/release/\(executableName)"))
+        candidates.append(root.appendingPathComponent("rust/target/debug/\(executableName)"))
+        candidates.append(root.appendingPathComponent("rust/target/release/\(executableName)"))
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 

@@ -1,0 +1,31 @@
+# The launcher's one Rust workspace. The conversion backend, the relink supervisor, the ARCANE
+# engine and the read-only Xbox tools are parts of Elvora, not projects of their own: they share
+# this manifest, one lockfile and one `target/`, and the launcher's build script builds them all.
+[workspace]
+resolver = "2"
+members = [
+    "core",
+    "unlocker",
+    "engine/crates/*",
+    "xbox/crates/*",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+rust-version = "1.75"
+repository = "https://github.com/Cr3D0o/Elvora"
+
+[workspace.dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+
+# These ship inside Elvora.app: optimised, one codegen unit, stripped.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

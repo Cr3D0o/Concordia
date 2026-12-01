@@ -87,7 +87,11 @@ fn set_background(pid: u32, on: bool) {
     const PRIO_DARWIN_PROCESS: libc::c_int = 4;
     const PRIO_DARWIN_BG: libc::c_int = 0x1000;
     unsafe {
-        libc::setpriority(PRIO_DARWIN_PROCESS, pid as libc::id_t, if on { PRIO_DARWIN_BG } else { 0 });
+        libc::setpriority(
+            PRIO_DARWIN_PROCESS,
+            pid as libc::id_t,
+            if on { PRIO_DARWIN_BG } else { 0 },
+        );
     }
 }
 
@@ -105,7 +109,9 @@ impl JobError {
             Self::Failed(failure) => failure.message(),
             Self::Cancelled => "the unlock was cancelled".to_string(),
             Self::Io(message) => message.clone(),
-            Self::MissingOutput(path) => format!("the relinker wrote no executable at {}", path.display()),
+            Self::MissingOutput(path) => {
+                format!("the relinker wrote no executable at {}", path.display())
+            }
         }
     }
 
@@ -130,16 +136,27 @@ pub struct Outcome {
     pub custom: Vec<String>,
 }
 
-pub fn run_job(job: &RelinkJob, shared: &Arc<Shared>, emit: &dyn Fn(Event)) -> Result<Outcome, JobError> {
+pub fn run_job(
+    job: &RelinkJob,
+    shared: &Arc<Shared>,
+    emit: &dyn Fn(Event),
+) -> Result<Outcome, JobError> {
     emit(Event::Started { id: job.id.clone() });
     if !job.relinker.is_file() {
-        return Err(JobError::Io(format!("the relinker was not found at {}", job.relinker.display())));
+        return Err(JobError::Io(format!(
+            "the relinker was not found at {}",
+            job.relinker.display()
+        )));
     }
     if !job.source.is_dir() {
-        return Err(JobError::Io(format!("the source folder was not found at {}", job.source.display())));
+        return Err(JobError::Io(format!(
+            "the source folder was not found at {}",
+            job.source.display()
+        )));
     }
     if let Some(parent) = job.output.parent() {
-        fs::create_dir_all(parent).map_err(|error| JobError::Io(format!("cannot make {}: {error}", parent.display())))?;
+        fs::create_dir_all(parent)
+            .map_err(|error| JobError::Io(format!("cannot make {}: {error}", parent.display())))?;
     }
 
     let mut flags = job.flags.clone();
@@ -152,17 +169,21 @@ pub fn run_job(job: &RelinkJob, shared: &Arc<Shared>, emit: &dyn Fn(Event)) -> R
     loop {
         attempts += 1;
         if attempts > 32 {
-            return Err(JobError::Io("the relinker kept failing; too many attempts".to_string()));
+            return Err(JobError::Io(
+                "the relinker kept failing; too many attempts".to_string(),
+            ));
         }
         if shared.is_cancelled() {
             return Err(JobError::Cancelled);
         }
         if job.output.exists() {
-            fs::remove_dir_all(&job.output)
-                .map_err(|error| JobError::Io(format!("cannot clear {}: {error}", job.output.display())))?;
+            fs::remove_dir_all(&job.output).map_err(|error| {
+                JobError::Io(format!("cannot clear {}: {error}", job.output.display()))
+            })?;
         }
-        fs::create_dir_all(&job.output)
-            .map_err(|error| JobError::Io(format!("cannot make {}: {error}", job.output.display())))?;
+        fs::create_dir_all(&job.output).map_err(|error| {
+            JobError::Io(format!("cannot make {}: {error}", job.output.display()))
+        })?;
 
         match run_once(job, &flags, &custom, shared, emit, &mut progress)? {
             None => {
@@ -170,7 +191,12 @@ pub fn run_job(job: &RelinkJob, shared: &Arc<Shared>, emit: &dyn Fn(Event)) -> R
                 if !output.is_file() {
                     return Err(JobError::MissingOutput(output));
                 }
-                return Ok(Outcome { output: job.output.clone(), left_out, flags, custom });
+                return Ok(Outcome {
+                    output: job.output.clone(),
+                    left_out,
+                    flags,
+                    custom,
+                });
             }
             Some(failure) => {
                 if let Some(module) = failure.failing_module(&job.source, &modules) {
@@ -185,11 +211,20 @@ pub fn run_job(job: &RelinkJob, shared: &Arc<Shared>, emit: &dyn Fn(Event)) -> R
                             reason.as_deref().unwrap_or("no reason given")
                         ),
                     });
-                    left_out.push(LeftOut { path: module, reason: "not_relinked".to_string(), detail: reason });
+                    left_out.push(LeftOut {
+                        path: module,
+                        reason: "not_relinked".to_string(),
+                        detail: reason,
+                    });
                     continue;
                 }
                 if !flags.is_empty() || !custom.is_empty() {
-                    let used = flags.iter().chain(custom.iter()).cloned().collect::<Vec<_>>().join(" ");
+                    let used = flags
+                        .iter()
+                        .chain(custom.iter())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     emit(Event::Log {
                         id: job.id.clone(),
                         line: format!(
@@ -230,11 +265,14 @@ fn run_once(
     command.arg("eboot.bin");
     command.arg(job.output.join("eboot"));
     command.current_dir(&job.source);
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| JobError::Io(format!("cannot start {}: {error}", job.relinker.display())))?;
+    let mut child = command.spawn().map_err(|error| {
+        JobError::Io(format!("cannot start {}: {error}", job.relinker.display()))
+    })?;
     shared.set_child(child.id());
 
     let (sender, receiver) = mpsc::channel::<Segment>();
@@ -254,14 +292,20 @@ fn run_once(
             break;
         }
         if let Some(fraction) = progress.read(&segment.text) {
-            emit(Event::Progress { id: job.id.clone(), fraction });
+            emit(Event::Progress {
+                id: job.id.clone(),
+                fraction,
+            });
         }
         if segment.newline {
             if lines.len() >= 400 {
                 lines.remove(0);
             }
             lines.push(segment.text.clone());
-            emit(Event::Log { id: job.id.clone(), line: segment.text });
+            emit(Event::Log {
+                id: job.id.clone(),
+                line: segment.text,
+            });
         }
     }
 
@@ -301,13 +345,25 @@ fn read_segments<R: Read>(mut reader: R, sender: mpsc::Sender<Segment>) {
                     let text = String::from_utf8_lossy(&pending).into_owned();
                     pending.clear();
                     rewritten = Some(text.clone());
-                    if sender.send(Segment { text, newline: false }).is_err() {
+                    if sender
+                        .send(Segment {
+                            text,
+                            newline: false,
+                        })
+                        .is_err()
+                    {
                         return;
                     }
                 }
                 if byte == b'\n' {
                     if let Some(text) = rewritten.take() {
-                        if sender.send(Segment { text, newline: true }).is_err() {
+                        if sender
+                            .send(Segment {
+                                text,
+                                newline: true,
+                            })
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -319,14 +375,23 @@ fn read_segments<R: Read>(mut reader: R, sender: mpsc::Sender<Segment>) {
     }
     if !pending.is_empty() {
         let text = String::from_utf8_lossy(&pending).into_owned();
-        let _ = sender.send(Segment { text, newline: true });
+        let _ = sender.send(Segment {
+            text,
+            newline: true,
+        });
     } else if let Some(text) = rewritten {
-        let _ = sender.send(Segment { text, newline: true });
+        let _ = sender.send(Segment {
+            text,
+            newline: true,
+        });
     }
 }
 
 /// The module path as the launcher records it: / separators, no leading ./.
 #[allow(dead_code)]
 fn normalize(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/").trim_start_matches("./").to_string()
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
 }

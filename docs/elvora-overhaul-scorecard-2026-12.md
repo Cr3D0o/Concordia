@@ -17,7 +17,7 @@ executed.
 
 ## Verification
 
-- `xbox-reader`: 83 tests pass; `cargo clippy --workspace --all-targets -- -D warnings` passes.
+- The launcher's Xbox crates: 83 tests pass; `cargo clippy --workspace --all-targets -- -D warnings` passes.
 - `arcane`: 118 tests pass; clippy passes; `arcane selftest` succeeds and reports guest memory.
 - `elvora-launcher`: 1,660 XCTest cases run, 66 skipped and 25 pre-existing failures (2 unexpected); no launcher code was changed in this pass.
 - Synthetic GTA VI-style fixture: `arcane xbox` prints the title, RPF9 header, missing

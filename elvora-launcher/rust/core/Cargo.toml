@@ -1,9 +1,9 @@
 [package]
 name = "elvora-backend"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Elvora's conversion and decoding backend: SELF containers in, clean ELF out"
-license = "GPL-2.0-only"
+license.workspace = true
 
 [[bin]]
 name = "elvora-backend"
@@ -13,11 +13,6 @@ path = "src/main.rs"
 # Reading the game corpora the launcher unpacks: a zip's central directory and its deflate data.
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # The metadata inside a dump (sce_sys/param.json) and the patch files' shape.
-serde_json = "1"
+serde_json.workspace = true
 # The engine owns container parsing; the launcher backend and runtime share one implementation.
-elvora-self = { path = "../../../elvora-engine/crates/elvora-self" }
-
-[profile.release]
-lto = true
-codegen-units = 1
-strip = true
+elvora-self = { path = "../engine/crates/elvora-self" }

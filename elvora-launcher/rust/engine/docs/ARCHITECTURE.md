@@ -4,7 +4,8 @@
 
 The engine is the native PS5 compatibility runtime for macOS on Apple silicon. It is not a
 frontend and not a repackaging of AnyPS5. The launcher remains the UI and orchestrator; the engine
-is a separate signed process that receives an image, a contained game root and settings.
+is built into it and runs as its own signed process that receives an image, a contained game root
+and settings.
 
 The full replacement target is described in [REPLACEMENT.md](REPLACEMENT.md). This document
 records the architectural decisions and the current verified boundary.
@@ -110,7 +111,7 @@ graph. SELF handling moved into `elvora-self`; M1's relocation/HLE spine is pres
 The Xbox path is intentionally separate from the PS5 loader. `arcane xbox <dump>` runs
 `xbox-detect` read-only and reports the PE image's preferred base, entry, protections, TLS and
 relocations. It does not map a PE, execute x86-64, or provide GDK/D3D12.X services. See
-[`docs/arcane-xbox-memory.md`](../../docs/arcane-xbox-memory.md).
+[`docs/elvora-xbox-memory.md`](../../../../docs/elvora-xbox-memory.md).
 
 ## Risks
 

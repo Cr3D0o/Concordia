@@ -1,6 +1,6 @@
 # Elvora memory architecture review
 
-Date: 2026-12-01. Scope: the Rust engine (`elvora-engine`) and the Xbox runtime path. This review
+Date: 2026-12-01. Scope: the launcher's Rust engine (`elvora-launcher/rust/engine`) and the Xbox runtime path. This review
 answers whether Elvora needs a new central memory manager. It does **not** claim a retail game
 boots; no retail Xbox image or Metal device exists in this workspace.
 

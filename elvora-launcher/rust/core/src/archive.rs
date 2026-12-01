@@ -44,7 +44,11 @@ impl Plan {
         out.push_str(",\"strip\":");
         out.push_str(&json_string(&self.strip));
         out.push_str(",\"looksLikeGame\":");
-        out.push_str(if self.looks_like_game { "true" } else { "false" });
+        out.push_str(if self.looks_like_game {
+            "true"
+        } else {
+            "false"
+        });
         out.push_str(",\"refused\":[");
         for (index, name) in self.refused.iter().enumerate() {
             if index > 0 {
@@ -72,7 +76,10 @@ impl Plan {
 }
 
 fn optional(value: &Option<String>) -> String {
-    value.as_deref().map(json_string).unwrap_or_else(|| "null".to_string())
+    value
+        .as_deref()
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_string())
 }
 
 pub fn json_string(value: &str) -> String {

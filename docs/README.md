@@ -13,10 +13,10 @@ covers the project overview and build steps.
 | [launcher-fixes.md](launcher-fixes.md) | Three launcher fixes, with their tests |
 | [elvora-overhaul-scorecard-2026-12.md](elvora-overhaul-scorecard-2026-12.md) | Compatibility scorecard and the work still outstanding |
 
-Engine design and xbox-reader documentation live beside their code:
+The engine and Xbox documentation lives with the launcher's Rust workspace:
 
-- [elvora-engine/docs/ARCHITECTURE.md](../elvora-engine/docs/ARCHITECTURE.md)
-- [elvora-engine/docs/REPLACEMENT.md](../elvora-engine/docs/REPLACEMENT.md)
-- [xbox-reader/docs/architecture.md](../xbox-reader/docs/architecture.md)
-- [xbox-reader/docs/macos-compatibility.md](../xbox-reader/docs/macos-compatibility.md)
-- [xbox-reader/docs/supported-formats.md](../xbox-reader/docs/supported-formats.md)
+- [elvora-launcher/rust/engine/docs/ARCHITECTURE.md](../elvora-launcher/rust/engine/docs/ARCHITECTURE.md)
+- [elvora-launcher/rust/engine/docs/REPLACEMENT.md](../elvora-launcher/rust/engine/docs/REPLACEMENT.md)
+- [elvora-launcher/rust/xbox/docs/architecture.md](../elvora-launcher/rust/xbox/docs/architecture.md)
+- [elvora-launcher/rust/xbox/docs/macos-compatibility.md](../elvora-launcher/rust/xbox/docs/macos-compatibility.md)
+- [elvora-launcher/rust/xbox/docs/supported-formats.md](../elvora-launcher/rust/xbox/docs/supported-formats.md)

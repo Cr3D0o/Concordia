@@ -17,8 +17,8 @@ It reports:
 - the runtime layers that are still missing, without inventing success.
 
 ```sh
-cd xbox-reader
-cargo build --release
+cd elvora-launcher/rust
+cargo build --release -p xbox-detect
 ./target/release/xbox-compat /path/to/your/dump
 ./target/release/xbox-compat /path/to/your/dump --out compatibility.txt
 ```
@@ -55,11 +55,12 @@ copied into it. The upstream repository is used only as an architectural referen
 public facts about the Windows layer. A future runtime must decide its own license boundary before
 linking any GPL-3.0 code.
 
-## Why this is split into two products
+## Why the reader and the runtime are separate processes
 
 The safe reader deliberately forbids `unsafe`. A title runtime cannot: mapping a PE at a preferred
 base, changing page protections, setting up a guest TEB and entering x86-64 code all require
-privileged operations. Keeping them in a separate process protects the reader and the Mac:
+privileged operations. They are built into one app, but the runtime stays in its own process to
+protect the reader and the Mac:
 
 ```text
 safe arm64 reader (this crate)          x86-64 guest helper (future)
@@ -82,7 +83,7 @@ recompiler is a later option, not a prerequisite for the first frame.
    is CPU-only and remains safe Rust.
 
    The PE memory plan now records the guest contract. It still must be connected to a host mapper;
-   [`docs/elvora-xbox-memory.md`](../../docs/elvora-xbox-memory.md) lists the 4 KiB/64 KiB versus
+   [`docs/elvora-xbox-memory.md`](../../../../docs/elvora-xbox-memory.md) lists the 4 KiB/64 KiB versus
    16 KiB macOS gap and the next mapping gate.
 3. **Guest loader.** Add a separate x86-64 process with a PE mapper, relocations, TLS, a TEB and
    import thunking. Boot a tiny synthetic probe before attempting the title.

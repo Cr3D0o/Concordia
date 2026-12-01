@@ -6,13 +6,13 @@
 
 **PS5 and Xbox compatibility work for Apple silicon.**
 
-A native macOS launcher, a clean-room Rust engine, and read-only analysis tools — built in the open.
+One native macOS launcher, with its clean-room Rust engine and read-only Xbox tools built in.
 
 [![Latest release](https://img.shields.io/github/v/release/Cr3D0o/Elvora?style=flat-square&label=release&color=6D28D9)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![License](https://img.shields.io/github/license/Cr3D0o/Elvora?style=flat-square&color=2563EB)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-111111?style=flat-square&logo=apple)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square)](https://github.com/Cr3D0o/Elvora/releases/latest)
-[![Rust](https://img.shields.io/badge/Rust-stable-B7410E?style=flat-square&logo=rust&logoColor=white)](elvora-engine)
+[![Rust](https://img.shields.io/badge/Rust-stable-B7410E?style=flat-square&logo=rust&logoColor=white)](elvora-launcher/rust)
 
 [Download](https://github.com/Cr3D0o/Elvora/releases/latest) · [Build from source](#build-from-source) · [ARCANE engine](#arcane) · [Documentation](#documentation)
 
@@ -21,17 +21,21 @@ A native macOS launcher, a clean-room Rust engine, and read-only analysis tools 
 ---
 
 > [!IMPORTANT]
-> **Elvora does not run PS5 titles end to end yet.** The launcher is usable today; ARCANE, the native engine, is an execution spine under active construction. Nothing in this repository claims full compatibility, and no game files are included.
+> **Elvora does not run PS5 titles end to end yet.** The launcher is usable today; ARCANE, its
+> built-in engine, is an execution spine under active construction. Nothing in this repository
+> claims full compatibility, and no game files are included.
 
 ## What is Elvora?
 
-Elvora is a macOS project in three parts:
+Elvora is one macOS app. Its engine and its Xbox tooling are not separate projects or separate
+downloads: they are Rust crates in the launcher's workspace, built by the launcher's build script.
+`Elvora.app` carries the ARCANE engine and the Xbox preflight.
 
-| | Component | What it does |
+| | Part | What it does |
 | --- | --- | --- |
-| 🖥 | **[Elvora Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
-| ⚙️ | **[ARCANE](elvora-engine)** | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. |
-| 🔎 | **[xbox-reader](xbox-reader)** | Read-only identification, decoding and extraction of Xbox files, including a compatibility preflight for Xbox Series dumps. |
+| 🖥 | **[Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
+| ⚙️ | **ARCANE engine**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. |
+| 🔎 | **Xbox tools**, built in | Read-only identification, decoding and extraction of Xbox files, including a compatibility preflight for Xbox Series dumps. |
 
 Everything is native: no Electron, no Windows runtime, no downloaded C++ emulator.
 
@@ -41,10 +45,12 @@ Everything is native: no Electron, no Windows runtime, no downloaded C++ emulato
 | --- | --- |
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
 | ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads, a unified guest heap and a growing x86-64 interpreter run under tests. D3D12.X device objects, RDNA decoding, AVX and the full GDK surface are not implemented. |
-| Xbox reader | **Working.** Read-only reports, archive carving, mesh decoding and PE memory plans. It never modifies a game file. |
+| Xbox tools | **Working.** Read-only reports, archive carving, mesh decoding and PE memory plans. They never modify a game file. |
 | Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
 
-The launcher's unlock pipeline uses a relinker/kernel toolkit that is not bundled in this repository. `Settings → Engine` lists **ARCANE** as the engine; the Rust engine is not yet wired into that unlock path.
+The launcher's unlock pipeline uses a relinker/kernel toolkit that is not bundled in this
+repository. `Settings → Engine` lists **ARCANE** as the engine; the engine is built and shipped
+with the app, but it is not yet wired into that unlock path.
 
 ## Install
 
@@ -68,31 +74,30 @@ Releases are code-signed and ship `SHA256SUMS` plus `SHA256SUMS.sig`.
 ```sh
 cd elvora-launcher
 swift run Elvora              # run in development
+scripts/build-rust.sh         # build the Rust programs it ships
 scripts/bundle.sh             # build dist/Elvora.app
-scripts/build-rust.sh         # build the Rust unlock supervisor only
 ```
 
-### ARCANE engine
+### The launcher's Rust workspace
+
+The ARCANE engine, the read-only Xbox tools, the conversion backend and the unlock supervisor are
+crates of one workspace under `elvora-launcher/rust`. `scripts/build-rust.sh` builds the programs
+the app carries.
 
 ```sh
-cd elvora-engine
+cd elvora-launcher/rust
 cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 cargo run -q -p arcane -- hello
 cargo run -q -p arcane -- selftest
-```
-
-### Xbox reader
-
-```sh
-cd xbox-reader
-cargo test
-cargo build --release
-./target/release/xbox-compat /path/to/dump
+cargo run --release -p xbox-detect --bin xbox-compat -- /path/to/dump
 ```
 
 ## ARCANE
 
-ARCANE is the native replacement for an external relinker/C++ runtime. It owns its loader, guest execution, import boundary and platform services; it does not invoke a downloaded relinker or a Vulkan dylib.
+ARCANE is the launcher's built-in engine and the native replacement for an external relinker/C++
+runtime. It owns its loader, guest execution, import boundary and platform services; it does not
+invoke a downloaded relinker or a Vulkan dylib. These commands run from `elvora-launcher/rust`:
 
 ```sh
 cargo run -q -p arcane -- hello
@@ -121,23 +126,24 @@ Not implemented yet: a D3D12.X device, RDNA decoding, AVX/SSE3+, x87, and the Me
 flowchart LR
     L["Elvora Launcher<br/>SwiftUI"] --> U["Unlock pipeline<br/>Rust supervisor"]
     U --> B["Relinked game bundle"]
-    E["ARCANE<br/>Rust engine"] --> M["Guest memory · threads"]
+    L --> E["ARCANE engine<br/>built in"]
+    E --> M["Guest memory · threads"]
     E --> H["ELF / PE loader · HLE"]
-    R["xbox-reader<br/>read-only"] --> P["Reports · memory plans"]
+    L --> R["Xbox tools<br/>built in, read-only"]
+    R --> P["Reports · memory plans"]
 ```
 
 ## Repository layout
 
 ```text
-elvora-launcher/        SwiftUI app, Rust unlock supervisor and SELF backend
+elvora-launcher/        the product: SwiftUI app and its one Rust workspace
   Sources/              launcher UI and ElvoraCore
-  rust/unlocker/        relink supervisor
+  rust/Cargo.toml       the workspace that builds every Rust program the app ships
   rust/core/            SELF → ELF conversion backend
-elvora-engine/          ARCANE workspace (arcane-* crates)
-  crates/arcane         CLI: hello, inspect, xbox, run, session, selftest
-  crates/arcane-*       abi, cpu, elf, hle, inspect, loader, mem, nid,
-                        platform, protocol, run, runtime, xbox
-xbox-reader/            read-only Xbox tooling (xbox-compat, xbox-stream, …)
+  rust/unlocker/        relink supervisor
+  rust/engine/          ARCANE engine crates (arcane-*, elvora-self)
+  rust/xbox/            read-only Xbox crates and tools (xbox-compat, xbox-stream, …)
+  scripts/              build, bundle and release
 patches/                game patch descriptors (data only)
 docs/                   design notes, runtime boundaries and investigations
 ```
@@ -152,9 +158,9 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
-| [elvora-engine/docs/ARCHITECTURE.md](elvora-engine/docs/ARCHITECTURE.md) | ARCANE crate map and runtime design |
-| [elvora-engine/docs/REPLACEMENT.md](elvora-engine/docs/REPLACEMENT.md) | What the native engine replaces, and what is still missing |
-| [xbox-reader/docs/macos-compatibility.md](xbox-reader/docs/macos-compatibility.md) | Read-only compatibility preflight for Xbox dumps |
+| [rust/engine/docs/ARCHITECTURE.md](elvora-launcher/rust/engine/docs/ARCHITECTURE.md) | ARCANE crate map and runtime design |
+| [rust/engine/docs/REPLACEMENT.md](elvora-launcher/rust/engine/docs/REPLACEMENT.md) | What the native engine replaces, and what is still missing |
+| [rust/xbox/docs/macos-compatibility.md](elvora-launcher/rust/xbox/docs/macos-compatibility.md) | Read-only compatibility preflight for Xbox dumps |
 
 ## Contributing
 

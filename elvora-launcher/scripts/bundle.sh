@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds Elvora.app: the SwiftUI launcher, its fonts, texts and phone page, the WebRTC
-# frameworks, and the Rust unlock helper. No engine toolkit is required to boot; set
+# frameworks, and the Rust programs built into the launcher: the unlock helper, the conversion
+# backend, the ARCANE engine and the Xbox preflight. No engine toolkit is required to boot; set
 # ELVORA_TOOLKIT (or CONCORDIA_TOOLKIT) to a toolkit folder to carry one inside the app for unlocking games.
 #
 #     scripts/bundle.sh [output/Elvora.app]
@@ -20,17 +21,24 @@ esac
 "$root/scripts/build-rust.sh" >/dev/null
 swift build -c "$configuration" --product Elvora
 products="$(swift build -c "$configuration" --show-bin-path | tail -1)"
-helper="$root/rust/unlocker/target/release/elvora-unlocker"
+helper="$root/rust/target/release/elvora-unlocker"
 [ -x "$helper" ] || { echo "the Rust unlock helper was not built" >&2; exit 1; }
-backend="$root/rust/core/target/release/elvora-backend"
+backend="$root/rust/target/release/elvora-backend"
 [ -x "$backend" ] || { echo "the Rust conversion backend was not built" >&2; exit 1; }
+engine="$root/rust/target/release/arcane"
+[ -x "$engine" ] || { echo "the ARCANE engine was not built" >&2; exit 1; }
+xbox="$root/rust/target/release/xbox-compat"
+[ -x "$xbox" ] || { echo "the Xbox preflight was not built" >&2; exit 1; }
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp "$products/Elvora" "$app/Contents/MacOS/Elvora"
 cp "$helper" "$app/Contents/Resources/elvora-unlocker"
 cp "$backend" "$app/Contents/Resources/elvora-backend"
-chmod +x "$app/Contents/Resources/elvora-unlocker" "$app/Contents/Resources/elvora-backend"
+cp "$engine" "$app/Contents/Resources/arcane"
+cp "$xbox" "$app/Contents/Resources/xbox-compat"
+chmod +x "$app/Contents/Resources/elvora-unlocker" "$app/Contents/Resources/elvora-backend" \
+    "$app/Contents/Resources/arcane" "$app/Contents/Resources/xbox-compat"
 
 # WebRTC for party voice and LiveKit's renamed WebRTC + Rust helper for the optional media
 # server. They sit beside the executable in the build; the app carries them in Frameworks.
