@@ -1784,7 +1784,7 @@
   "reportShareDetail": "Din hemmapp, namn, e-postadresser och Elvora-token tas bort. Inget skickas förrän du själv skickar in ärendet på GitHub.",
   "reportGitHub": "Öppna GitHub",
   "reportGitHubRepoDetail": "GitHub · dra sedan in den exporterade rapporten",
-  "reportEngine": "Rapportera till Elvora Engine",
+  "reportEngine": "Rapportera till ARCANE",
   "reportEngineDetail": "Credo · för ett fel i själva motorn, samma text",
   "reportBack": "Tillbaka",
   "reportLogTail": "Slutet av loggen",

@@ -1203,7 +1203,7 @@
   "engineBuiltIn": "Built in, %@",
   "engineCustomName": "Your folder, %@",
   "engineFollow": "Default (%@)",
-  "engineGameDetail": "The Elvora build that unlocks this game",
+  "engineGameDetail": "The ARCANE that unlocks this game",
   "engineUnlockedWith": "Unlocked with %@",
   "engineNotUnlocked": "Used when you unlock it",
   "engineSwitch": "Engine %@ → %@",
@@ -1587,7 +1587,7 @@
   "togetherUpdatingFirst": "Updating %@ to the host's engine, then joining",
   "togetherBlockedTitle": "Cannot join yet",
   "togetherBlockedEngine": "Different engine build",
-  "togetherBlockedEngineDetail": "%@ and you run %@ on different builds of the Elvora engine, so the two games cannot connect",
+  "togetherBlockedEngineDetail": "%@ and you run %@ on different builds of the ARCANE engine, so the two games cannot connect",
   "togetherBlockedVersion": "Different game version",
   "togetherBlockedVersionDetail": "%@ and you have different versions of %@",
   "togetherAdviceRebuild": "Your copy was made with another engine. Rebuild it and you can join",
@@ -1795,7 +1795,7 @@
   "reportShareDetail": "Your home folder, names, e-mail addresses and Elvora tokens are taken out. Nothing is sent until you submit the issue on GitHub yourself.",
   "reportGitHub": "Open on GitHub",
   "reportGitHubRepoDetail": "GitHub · then drag the exported report into it",
-  "reportEngine": "Report to the Elvora Engine",
+  "reportEngine": "Report to the ARCANE",
   "reportEngineDetail": "Credo · for a bug in the engine itself, same text",
   "reportBack": "Back",
   "reportLogTail": "End of the log",
@@ -2348,5 +2348,6 @@
   "quitCancelAndQuit": "Cancel and quit",
   "quitAnyway": "Quit anyway",
   "quitUnlocksDetail": "Cancel and quit throws the work away. To stop and go on later, go back and use Pause, and keep the launcher open.",
-  "quitRemovingNote": "Removing games can be neither paused nor cancelled."
+  "quitRemovingNote": "Removing games can be neither paused nor cancelled.",
+  "engineArcaneDetail": "The native Rust engine."
 }

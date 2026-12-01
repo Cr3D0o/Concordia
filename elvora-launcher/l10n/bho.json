@@ -1784,7 +1784,7 @@
   "reportShareDetail": "रउरा होम फोल्डर, नाम, ई-मेल पता आ Elvora टोकन हटा दिहल जाला। जब तक रउआ खुद GitHub पर issue ना भेजब तब तक कुछ ना भेजाला।",
   "reportGitHub": "GitHub पर खोलीं",
   "reportGitHubRepoDetail": "GitHub · फेर एक्सपोर्ट कइल रिपोर्ट के ओकरा में घसीटीं",
-  "reportEngine": "Elvora Engine के रिपोर्ट करीं",
+  "reportEngine": "ARCANE के रिपोर्ट करीं",
   "reportEngineDetail": "Credo · इंजन के आपन बग खातिर, उहे टेक्स्ट",
   "reportBack": "पीछे",
   "reportLogTail": "लॉग के अंत",

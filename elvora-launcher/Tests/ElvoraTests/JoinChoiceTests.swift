@@ -95,7 +95,7 @@ final class JoinChoiceTests: XCTestCase {
         let model = try LauncherFixture.model(games: 1)
         let rows = model.joinBlockedRows(block(.updateHost, host: nightly, yours: stable))
         XCTAssertEqual(rows.first?.title, "Different engine build")
-        XCTAssertEqual(rows.first?.detail, "Mira and you run Greenhollow on different builds of the Elvora engine, so the two games cannot connect\nThis Elvora is newer. Ask Mira to update Elvora and start the game again")
+        XCTAssertEqual(rows.first?.detail, "Mira and you run Greenhollow on different builds of the ARCANE engine, so the two games cannot connect\nThis Elvora is newer. Ask Mira to update Elvora and start the game again")
         XCTAssertEqual(rows.first?.wraps, true)
         let host = try XCTUnwrap(rows.first { $0.id == "blocked-host" }), you = try XCTUnwrap(rows.first { $0.id == "blocked-you" })
         XCTAssertEqual([host.title, host.detail], ["Mira", nightly])

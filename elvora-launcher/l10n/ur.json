@@ -1784,7 +1784,7 @@
   "reportShareDetail": "آپ کا ہوم فولڈر، نام، ای میل ایڈریس اور Elvora ٹوکنز ہٹا دیے جاتے ہیں۔ جب تک آپ خود GitHub پر ایشو جمع نہ کریں کچھ نہیں بھیجا جاتا۔",
   "reportGitHub": "GitHub پر کھولیں۔",
   "reportGitHubRepoDetail": "GitHub · پھر برآمد کی ہوئی رپورٹ کو اس میں گھسیٹیں",
-  "reportEngine": "Elvora Engine کو رپورٹ کریں",
+  "reportEngine": "ARCANE کو رپورٹ کریں",
   "reportEngineDetail": "Credo · انجن ہی کی کسی خرابی کے لیے، وہی متن",
   "reportBack": "پیچھے",
   "reportLogTail": "لاگ کا اختتام",

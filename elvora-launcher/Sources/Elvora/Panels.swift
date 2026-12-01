@@ -527,7 +527,6 @@ extension AppModel {
         rows.append(PanelRow(id: "language", title: T.text(.gameLanguage), symbol: "character.bubble", kind: .choice(options: [T.text(.followLauncher)] + languages.map(\.name), selected: settings.language.flatMap { number in languages.firstIndex { $0.number == number } }.map { $0 + 1 } ?? 0) { [weak self] index in
             self?.update(game) { $0.language = index == 0 ? nil : languages[index - 1].number }
         }))
-        rows.append(gameEngineRow(game))
         rows.append(PanelRow(id: "addUpdate", title: TFiles.text(.addUpdate), detail: TFiles.text(.addUpdateDetail), symbol: "plus.square.on.square",
                              kind: .action(destructive: false) { [weak self] in self?.addUpdate(game) }))
         let state = state(of: game)

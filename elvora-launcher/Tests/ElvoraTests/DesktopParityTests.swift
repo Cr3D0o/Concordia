@@ -101,9 +101,10 @@ final class DesktopParityTests: XCTestCase {
         XCTAssertEqual(try row(model.togetherRows(), "privacy-public-profile").detail, TChat.text(.publicProfileHint))
     }
 
-    func testTheEnginePickerSaysWhyUpstreamIsNotOffered() throws {
+    func testSettingsOffersArcaneAsTheOnlyEngine() throws {
         let engine = try rows(try LauncherFixture.model(), "engine")
-        XCTAssertEqual(engine.map(\.id).prefix(2), ["engineDefault", "engineUpstreamNotOnMac"])
-        XCTAssertEqual(try row(engine, "engineUpstreamNotOnMac").title, "Upstream's own engine isn't offered here")
+        XCTAssertEqual(engine.map(\.id), ["engineArcane"])
+        XCTAssertEqual(try row(engine, "engineArcane").title, "ARCANE")
+        XCTAssertEqual(try row(engine, "engineArcane").detail, "The native Rust engine.")
     }
 }
