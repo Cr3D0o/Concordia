@@ -346,7 +346,7 @@ impl LoadedXbox {
             if self.startable() {
                 "yes"
             } else {
-                "no (unresolved imports or no execution permission)"
+                "no (unresolved imports or entry is not in an RX guest region)"
             }
         );
         out

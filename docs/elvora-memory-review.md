@@ -68,9 +68,10 @@ here without introducing a second memory model.
   an unexercised abstraction.
 - A 4 KiB guest protection granule cannot always be represented independently on a 16 KiB host
   page. The existing union/conflict rule is the correct conservative response. The interpreter
-  now checks guest execute permission on fetch, so a data/heap/stack region cannot be executed;
-  a code region on a host page kept writable for a data neighbour can still be interpreted
-  through `Memory::fetch`, while host/JIT execution stays reported unavailable.
+  now checks guest execute permission on every decoded instruction byte, so a data/heap/stack
+  region cannot be executed and an instruction cannot run off the end of an RX section. A code
+  region on a host page kept writable for a data neighbour can still be interpreted through
+  `Memory::fetch`, while host/JIT execution stays reported unavailable.
 
 Sources: [Microsoft GDK memory manager](https://docs.xbox.com/build/console-features/memory/system-memory-working),
 [XMemMapPhysicalPages](https://docs.xbox.com/reference/system/xmem/functions/xmemmapphysicalpages),

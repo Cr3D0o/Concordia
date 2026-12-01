@@ -955,6 +955,42 @@ mod tests {
     }
 
     #[test]
+    fn fetch_rejects_an_instruction_that_crosses_into_a_data_page() {
+        let mut space = space();
+        let mut code_bytes = vec![0_u8; 0x1000];
+        code_bytes[0xffe] = 0xe9;
+        code_bytes[0xfff] = 0;
+        space
+            .map(
+                BASE,
+                0x1000,
+                Protection::ReadExecute,
+                RegionKind::Image,
+                "code",
+                Some(&code_bytes),
+            )
+            .expect("code");
+        space
+            .map(
+                BASE + 0x1000,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Image,
+                "data",
+                Some(&[0, 0, 0]),
+            )
+            .expect("data");
+        assert_eq!(
+            space.fetch(BASE + 0xffe, 2).expect("opcode bytes"),
+            &[0xe9, 0]
+        );
+        assert!(matches!(
+            space.fetch(BASE + 0xffe, 4),
+            Err(SpaceError::NotExecutable)
+        ));
+    }
+
+    #[test]
     fn diagnostics_report_free_fragmentation_without_hiding_regions() {
         let mut space = space();
         let first = space

@@ -1049,9 +1049,12 @@ impl Cursor {
         Self { address }
     }
 
+    /// Every byte consumed by the decoder is instruction-stream data: the opcode, prefixes,
+    /// ModR/M, SIB and displacement/immediate bytes. Fetching all of them prevents an instruction
+    /// from starting in RX memory and continuing into a neighbouring data page.
     fn bytes<const N: usize>(&mut self, memory: &dyn Memory) -> Result<[u8; N], CpuError> {
         let mut buffer = [0_u8; N];
-        memory.read(self.address, &mut buffer)?;
+        memory.fetch(self.address, &mut buffer)?;
         self.address = self.address.wrapping_add(N as u64);
         Ok(buffer)
     }

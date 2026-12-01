@@ -8,10 +8,12 @@
 //! * Pages that agree keep their own protection.
 //! * A host page that would need to be both writable and executable is a W^X violation. That is
 //!   refused by default; [`MapOptions::allow_shared_wx`] instead keeps it writable and marks it
-//!   non-executable, so code sharing that page is reported rather than silently run.
+//!   non-executable for the host. The interpreter still enforces guest RX permissions per byte,
+//!   so code in a relaxed page can be interpreted while data cannot be executed; a JIT may not
+//!   use that page.
 //! * If macOS refuses `PROT_EXEC` for the anonymous mapping (hardened runtime without a JIT
-//!   entitlement) the image still maps read/write and [`MappedImage::execute_available`] is
-//!   false. Nothing pretends execution is ready.
+//!   entitlement) the image still maps and [`MappedImage::execute_available`] is false. The
+//!   interpreter can still fetch guest RX code; host/JIT execution is not claimed.
 //!
 //! Guest addresses are translated by subtracting the image's preferred base, so the mapping
 //! works whether or not the host could place the reservation at that exact address.
@@ -416,9 +418,20 @@ impl MappedImage {
     }
 
     /// False when the host refused execute permission for the mapped image, or when a shared
-    /// host page had to stay writable. Execution must not be attempted in that case.
+    /// host page had to stay writable. A JIT must not be attempted in that case; the interpreter
+    /// uses [`Self::entry_executable`] instead.
     pub fn execute_available(&self) -> bool {
         self.execute_available
+    }
+
+    /// Whether the entry lies in a guest region requested as read/execute. The interpreter reads
+    /// code through [`Memory::fetch`], so a host page that stayed writable for a data neighbour
+    /// does not prevent interpretation even though it prevents host execution.
+    pub fn entry_executable(&self) -> bool {
+        self.regions
+            .iter()
+            .find(|region| region.guest_start <= self.entry && self.entry < region.guest_end)
+            .is_some_and(|region| region.requested == Protection::ReadExecute)
     }
 
     pub fn arena(&self) -> &GuestArena {
@@ -560,6 +573,39 @@ impl Memory for MappedImage {
             })?;
         out.copy_from_slice(bytes);
         Ok(())
+    }
+
+    fn fetch(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
+        let length = out.len();
+        let end = address.checked_add(length as u64).ok_or(CpuError::Memory {
+            rip: address,
+            length,
+        })?;
+        // The range must be fully covered by guest RX regions. This rejects execution from data,
+        // heap or a gap, including an instruction whose tail crosses out of an RX section.
+        let mut covered = address;
+        let mut overlapping: Vec<&MappedRegion> = self
+            .regions
+            .iter()
+            .filter(|region| region.guest_start < end && region.guest_end > address)
+            .collect();
+        overlapping.sort_by_key(|region| region.guest_start);
+        for region in overlapping {
+            if region.requested != Protection::ReadExecute || region.guest_start > covered {
+                return Err(CpuError::Memory {
+                    rip: address,
+                    length,
+                });
+            }
+            covered = covered.max(region.guest_end);
+        }
+        if covered < end {
+            return Err(CpuError::Memory {
+                rip: address,
+                length,
+            });
+        }
+        <Self as Memory>::read(self, address, out)
     }
 
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError> {
@@ -782,6 +828,13 @@ mod tests {
         assert_eq!(page.protection, Protection::ReadWrite);
         assert!(!page.executable);
         assert!(relaxed.report().contains("host page conflict"));
+        // The interpreter can fetch guest RX code even though a JIT cannot use this host page;
+        // data in the same relaxed page remains non-executable.
+        let entry = relaxed.entry();
+        assert!(relaxed.entry_executable());
+        let mut byte = [0_u8; 1];
+        assert!(relaxed.fetch(entry, &mut byte).is_ok());
+        assert!(relaxed.fetch(BASE + 0x2000, &mut byte).is_err());
     }
 
     #[test]

@@ -178,8 +178,9 @@ Mapping and protection changes are transactional for validation and bookkeeping:
 `mprotect` rolls back the region/free-run state and restores neighbour protections best-effort,
 but a host that fails the restoring call as well cannot be made atomic. `GuestSpace::diagnostics`
 reports region count, free runs, largest hole, fragmentation and W^X conflicts without adding
-work to individual guest reads. Instruction fetch uses `Memory::fetch`, which requires the guest
-region to be RX; data/heap/stack bytes remain readable but cannot be executed by the interpreter.
+work to individual guest reads. Every instruction-stream byte uses `Memory::fetch`, which requires
+the guest region to be RX; data/heap/stack bytes remain readable but cannot be executed by the
+interpreter, and an instruction cannot run off the end of an RX section into data.
 
 ### IAT binding (`elvora-xbox::imports`)
 

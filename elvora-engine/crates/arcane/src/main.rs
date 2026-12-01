@@ -154,6 +154,10 @@ fn xbox_map(path: &Path, options: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let entry = image.entry();
+    if !image.entry_executable() {
+        println!("execute: entry 0x{entry:x} is not in an executable guest region");
+        return ExitCode::FAILURE;
+    }
     let mut interpreter = Interpreter::new().with_instruction_limit(limit);
     match interpreter.execute(&mut image, entry) {
         Ok(run) => {
