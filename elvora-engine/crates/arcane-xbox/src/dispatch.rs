@@ -897,6 +897,11 @@ mod tests {
         assert_eq!(loaded.heap.protection, Protection::ReadWrite);
         assert_eq!(loaded.heap.kind, RegionKind::Heap);
         assert_eq!(loaded.heap.len, crate::loader::DEFAULT_GDK_HEAP);
+        assert_eq!(
+            loaded.heap.start % crate::gdk::ALLOCATION_GRANULARITY,
+            0,
+            "XMemVirtualAlloc pointers meet its 64 KiB granularity contract"
+        );
         assert_eq!(loaded.read_guest_u32(run.state.rax()), Some(0x2a));
         let in_space = loaded
             .space

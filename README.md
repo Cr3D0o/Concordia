@@ -148,6 +148,7 @@ docs/                   design notes, runtime boundaries and investigations
 | --- | --- |
 | [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) | Host mapper, interpreter subset, GDK modules, D3D12.X lowering, shaders and the remaining gaps |
 | [docs/xbox-import-dispatch.md](docs/xbox-import-dispatch.md) | Import token → host handler pipeline, coverage matrix and dispatch invariants |
+| [docs/elvora-memory-review.md](docs/elvora-memory-review.md) | Memory architecture review, allocator changes and the retain-and-harden decision |
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |

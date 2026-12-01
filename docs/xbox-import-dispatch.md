@@ -53,10 +53,11 @@ never silently zero-filled with a different function.
 - Guest pointers are read and written through `Memory`, so image protections and bounds apply.
   An invalid pointer is a `CpuError::Host` naming the address, not a host write.
 - Unsupported exports stop execution with their reason instead of returning zero.
-- The GDK heap is a mapped region inside the loaded image's one guest space, not a second arena.
-  `XMemVirtualAlloc` results are ordinary guest addresses; the CPU and every guest thread read and
-  write them through the same protections. The heap range is fixed at load and exhausted with
-  `OutOfMemory` rather than growing outside it.
+- The GDK heap is a 64 KiB-aligned mapped region inside the loaded image's one guest space, not a
+  second arena. `XMemVirtualAlloc` results are ordinary guest addresses; the CPU and every guest
+  thread read and write them through the same protections. The heap range is fixed at load and
+  exhausted with `OutOfMemory` rather than growing outside it. Freed blocks are coalesced and
+  reused by a first-fit free list; reused blocks are zeroed before they are returned.
 - A guest thread owns a stack and a one-byte `hlt` sentinel in that same space. Both are released
   after the thread stops; `WaitForSingleObject` cannot return before that cleanup.
 - `CreateThread` arguments include the fifth and sixth stack arguments; the handler reads only the

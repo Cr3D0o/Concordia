@@ -91,6 +91,23 @@ pub struct HeapStats {
     pub used: u64,
     pub free: u64,
     pub largest_free: u64,
+    /// High-water mark of simultaneously live allocations.
+    pub peak_used: u64,
+    /// Every `XMemVirtualAlloc` request, including refused ones.
+    pub allocation_requests: u64,
+    /// Every successful `XMemVirtualFree`.
+    pub free_requests: u64,
+    /// Refused allocations: invalid parameters, fixed-address conflicts and exhaustion.
+    pub allocation_failures: u64,
+    /// Contiguous free runs. One means the free memory is not externally fragmented.
+    pub free_fragments: u64,
+}
+
+/// A contiguous free range inside the GDK heap, measured from its base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FreeRun {
+    offset: u64,
+    size: u64,
 }
 
 /// The result of one guest import call.
@@ -126,12 +143,16 @@ impl std::error::Error for GdkError {}
 pub struct Gdk {
     heap_base: u64,
     heap_size: u64,
-    bump: u64,
+    free: Vec<FreeRun>,
     allocations: Vec<Allocation>,
     calls: Vec<CallRecord>,
     title_id: u32,
     initialized: bool,
     active: bool,
+    peak_used: u64,
+    allocation_requests: u64,
+    free_requests: u64,
+    allocation_failures: u64,
 }
 
 impl Gdk {
@@ -141,17 +162,31 @@ impl Gdk {
     /// granularity. No memory is allocated here, so `XMemVirtualAlloc` results are addresses the
     /// guest can dereference through the same [`Memory`] the interpreter uses.
     pub fn new(title_id: u32, heap_base: u64, heap_bytes: usize) -> Self {
-        let heap_size = (u64::try_from(heap_bytes).unwrap_or(0) / ALLOCATION_GRANULARITY).max(1)
+        // Never advertise more memory than the loader actually reserved: a short heap maps to
+        // zero usable granularities rather than a range that would fault outside the mapping.
+        let heap_size = (u64::try_from(heap_bytes).unwrap_or(0) / ALLOCATION_GRANULARITY)
             * ALLOCATION_GRANULARITY;
+        let free = if heap_size == 0 {
+            Vec::new()
+        } else {
+            vec![FreeRun {
+                offset: 0,
+                size: heap_size,
+            }]
+        };
         Self {
             heap_base,
             heap_size,
-            bump: 0,
+            free,
             allocations: Vec::new(),
             calls: Vec::new(),
             title_id,
             initialized: false,
             active: false,
+            peak_used: 0,
+            allocation_requests: 0,
+            free_requests: 0,
+            allocation_failures: 0,
         }
     }
 
@@ -194,11 +229,17 @@ impl Gdk {
             .filter(|allocation| !allocation.freed)
             .map(|allocation| allocation.size)
             .sum();
+        let free: u64 = self.free.iter().map(|run| run.size).sum();
         HeapStats {
             total: self.heap_size,
             used,
-            free: self.heap_size.saturating_sub(used),
-            largest_free: self.heap_size.saturating_sub(self.bump),
+            free,
+            largest_free: self.free.iter().map(|run| run.size).max().unwrap_or(0),
+            peak_used: self.peak_used,
+            allocation_requests: self.allocation_requests,
+            free_requests: self.free_requests,
+            allocation_failures: self.allocation_failures,
+            free_fragments: self.free.len() as u64,
         }
     }
 
@@ -247,7 +288,7 @@ impl Gdk {
                 self.active = false;
                 (0, GdkStatus::Success)
             }
-            ("xmem", "XMemVirtualAlloc") => self.virtual_alloc(arguments),
+            ("xmem", "XMemVirtualAlloc") => self.virtual_alloc(memory, arguments)?,
             ("xmem", "XMemVirtualFree") => self.virtual_free(arguments),
             ("xmem", "XMemGetStats") => self.get_stats(memory, arguments)?,
             ("d3d12_xs", function) if function.starts_with("D3D12X") => (
@@ -295,57 +336,87 @@ impl Gdk {
         });
     }
 
-    fn virtual_alloc(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+    fn virtual_alloc(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        self.allocation_requests += 1;
         let hint = arguments.first().copied().unwrap_or(0);
         let size = arguments.get(1).copied().unwrap_or(0);
         if size == 0 {
-            return (0, GdkStatus::InvalidParameter);
+            return self.failed_allocation(GdkStatus::InvalidParameter);
+        }
+        if self.heap_size == 0 {
+            return self.failed_allocation(GdkStatus::OutOfMemory);
         }
         let Some(aligned) = size
             .checked_add(ALLOCATION_GRANULARITY - 1)
             .map(|size| size & !(ALLOCATION_GRANULARITY - 1))
         else {
-            return (0, GdkStatus::InvalidParameter);
+            return self.failed_allocation(GdkStatus::InvalidParameter);
         };
-        // A fixed-address request is only honoured when it names an address inside this heap.
         let offset = if hint != 0 {
-            match hint.checked_sub(self.heap_base) {
-                Some(offset)
-                    if offset % ALLOCATION_GRANULARITY == 0
-                        && offset + aligned <= self.heap_size =>
-                {
-                    offset
-                }
-                _ => {
-                    return (
-                        0,
-                        GdkStatus::NotSupported("a fixed address outside the GDK heap"),
-                    )
-                }
+            // A fixed-address request is honoured only at a granularity boundary inside this
+            // heap, and only when that exact range is currently free.
+            let Some(offset) = hint.checked_sub(self.heap_base) else {
+                return self.failed_allocation(GdkStatus::NotSupported(
+                    "a fixed address outside the GDK heap",
+                ));
+            };
+            if !offset.is_multiple_of(ALLOCATION_GRANULARITY)
+                || offset
+                    .checked_add(aligned)
+                    .is_none_or(|end| end > self.heap_size)
+            {
+                return self.failed_allocation(GdkStatus::NotSupported(
+                    "a fixed address outside the GDK heap",
+                ));
             }
+            if !self.is_free(offset, aligned) {
+                return self.failed_allocation(GdkStatus::InvalidParameter);
+            }
+            offset
         } else {
-            self.bump
+            let Some(offset) = self
+                .free
+                .iter()
+                .find(|run| run.size >= aligned)
+                .map(|run| run.offset)
+            else {
+                return self.failed_allocation(GdkStatus::OutOfMemory);
+            };
+            offset
         };
-        if offset + aligned > self.heap_size {
-            return (0, GdkStatus::OutOfMemory);
+        let guest = self.heap_base + offset;
+        if !self.take_range(offset, aligned) {
+            return self.failed_allocation(GdkStatus::OutOfMemory);
         }
-        if self.allocations.iter().any(|allocation| {
-            !allocation.freed
-                && allocation.offset < offset + aligned
-                && allocation.offset + allocation.size > offset
-        }) {
-            return (0, GdkStatus::InvalidParameter);
+        // VirtualAlloc commit semantics return zeroed pages. The loader zeroes the initial heap,
+        // but a freed block reused by this free list would otherwise expose stale guest data.
+        if let Err(error) = zero_guest(memory, guest, aligned) {
+            self.release_range(offset, aligned);
+            return Err(error);
         }
         self.allocations.push(Allocation {
-            guest: self.heap_base + offset,
+            guest,
             offset,
             size: aligned,
             freed: false,
         });
-        if hint == 0 {
-            self.bump = offset + aligned;
-        }
-        (self.heap_base + offset, GdkStatus::Success)
+        let used: u64 = self
+            .allocations
+            .iter()
+            .filter(|allocation| !allocation.freed)
+            .map(|allocation| allocation.size)
+            .sum();
+        self.peak_used = self.peak_used.max(used);
+        Ok((guest, GdkStatus::Success))
+    }
+
+    fn failed_allocation(&mut self, status: GdkStatus) -> Result<(u64, GdkStatus), GdkError> {
+        self.allocation_failures += 1;
+        Ok((0, status))
     }
 
     fn virtual_free(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
@@ -360,8 +431,64 @@ impl Gdk {
         else {
             return (0, GdkStatus::InvalidParameter);
         };
+        let size = allocation.size;
         allocation.freed = true;
+        self.release_range(offset, size);
+        self.free_requests += 1;
         (0, GdkStatus::Success)
+    }
+
+    fn is_free(&self, offset: u64, size: u64) -> bool {
+        self.free.iter().any(|run| {
+            offset >= run.offset
+                && offset
+                    .checked_add(size)
+                    .is_some_and(|end| end <= run.offset + run.size)
+        })
+    }
+
+    /// Removes a free range, splitting the surrounding run. The caller has already verified it.
+    fn take_range(&mut self, offset: u64, size: u64) -> bool {
+        let Some(index) = self.free.iter().position(|run| {
+            offset >= run.offset
+                && offset
+                    .checked_add(size)
+                    .is_some_and(|end| end <= run.offset + run.size)
+        }) else {
+            return false;
+        };
+        let run = self.free.remove(index);
+        let end = offset + size;
+        if offset > run.offset {
+            self.free.push(FreeRun {
+                offset: run.offset,
+                size: offset - run.offset,
+            });
+        }
+        if end < run.offset + run.size {
+            self.free.push(FreeRun {
+                offset: end,
+                size: run.offset + run.size - end,
+            });
+        }
+        self.free.sort_by_key(|run| run.offset);
+        true
+    }
+
+    fn release_range(&mut self, offset: u64, size: u64) {
+        self.free.push(FreeRun { offset, size });
+        self.free.sort_by_key(|run| run.offset);
+        let mut merged: Vec<FreeRun> = Vec::with_capacity(self.free.len());
+        for run in self.free.drain(..) {
+            if let Some(previous) = merged.last_mut() {
+                if previous.offset + previous.size == run.offset {
+                    previous.size += run.size;
+                    continue;
+                }
+            }
+            merged.push(run);
+        }
+        self.free = merged;
     }
 
     fn get_stats(
@@ -387,6 +514,22 @@ impl Gdk {
             .map_err(|_| GdkError::GuestMemory(pointer, bytes.len()))?;
         Ok((0, GdkStatus::Success))
     }
+}
+
+/// Zeroes a guest allocation without creating one host buffer proportional to its size.
+fn zero_guest(memory: &mut dyn Memory, address: u64, size: u64) -> Result<(), GdkError> {
+    const CHUNK: usize = 4096;
+    let zeroes = [0_u8; CHUNK];
+    let mut done = 0_u64;
+    while done < size {
+        let chunk = usize::try_from((size - done).min(CHUNK as u64)).unwrap_or(CHUNK);
+        let at = address + done;
+        memory
+            .write(at, &zeroes[..chunk])
+            .map_err(|_| GdkError::GuestMemory(at, chunk))?;
+        done += chunk as u64;
+    }
+    Ok(())
 }
 
 /// Whether `module` is one of the GDK modules this layer answers for.
@@ -576,6 +719,89 @@ mod tests {
         assert!(call.status.is_success());
         assert!(gdk.allocations()[0].freed);
         assert_eq!(gdk.heap_stats().used, ALLOCATION_GRANULARITY);
+        assert_eq!(gdk.heap_stats().free_requests, 1);
+        assert_eq!(
+            gdk.heap_stats().free_fragments,
+            2,
+            "the freed hole is visible"
+        );
+
+        // The old bump allocator could not do this: the free hole is reused, and the reused
+        // block is zeroed so stale guest data does not leak through VirtualAlloc.
+        let reused = gdk
+            .call(
+                &mut image,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[0, 0x100, 0, 0],
+            )
+            .expect("reuse");
+        assert_eq!(reused.value, first.value);
+        assert_eq!(image.heap(reused.value, 5), [0_u8; 5]);
+        assert_eq!(gdk.heap_stats().free_fragments, 1);
+        assert_eq!(gdk.heap_stats().peak_used, 2 * ALLOCATION_GRANULARITY);
+    }
+
+    #[test]
+    fn freed_blocks_coalesce_and_fragmentation_is_reported() {
+        let mut gdk = Gdk::new(1, HEAP_GUEST_BASE, 0x3_0000);
+        let mut image = Image::new(0x100, 0x3_0000);
+        let allocate = |gdk: &mut Gdk, image: &mut Image| {
+            gdk.call(image, "xmem", "XMemVirtualAlloc", &[0, 0x100, 0, 0])
+                .expect("alloc")
+                .value
+        };
+        let first = allocate(&mut gdk, &mut image);
+        let second = allocate(&mut gdk, &mut image);
+        let third = allocate(&mut gdk, &mut image);
+        assert_eq!(second, first + ALLOCATION_GRANULARITY);
+        assert_eq!(third, second + ALLOCATION_GRANULARITY);
+        image.write(second, b"stale").expect("write stale bytes");
+        let free = gdk
+            .call(&mut image, "xmem", "XMemVirtualFree", &[second, 0, 0])
+            .expect("free middle");
+        assert!(free.status.is_success());
+        let reused = allocate(&mut gdk, &mut image);
+        assert_eq!(reused, second, "first-fit reuses the middle hole");
+        assert_eq!(image.heap(reused, 5), [0_u8; 5], "reused pages are zeroed");
+        assert_eq!(
+            gdk.heap_stats().free_fragments,
+            0,
+            "all three blocks are live"
+        );
+        for address in [first, reused, third] {
+            gdk.call(&mut image, "xmem", "XMemVirtualFree", &[address, 0, 0])
+                .expect("free");
+        }
+        let stats = gdk.heap_stats();
+        assert_eq!(stats.used, 0);
+        assert_eq!(stats.free, stats.total);
+        assert_eq!(stats.free_fragments, 1, "all free runs coalesce");
+        assert_eq!(stats.peak_used, 3 * ALLOCATION_GRANULARITY);
+        assert_eq!(stats.allocation_requests, 4);
+        assert_eq!(stats.free_requests, 4);
+    }
+
+    #[test]
+    fn failed_allocations_are_counted_and_invalid_frees_do_not_corrupt_stats() {
+        let mut gdk = Gdk::new(1, HEAP_GUEST_BASE, ALLOCATION_GRANULARITY as usize);
+        let mut image = Image::new(0x10, ALLOCATION_GRANULARITY as usize);
+        let failed = gdk
+            .call(
+                &mut image,
+                "xmem",
+                "XMemVirtualAlloc",
+                &[0, 2 * ALLOCATION_GRANULARITY, 0, 0],
+            )
+            .expect("allocation failure is a status, not an error");
+        assert_eq!(failed.status, GdkStatus::OutOfMemory);
+        assert_eq!(gdk.heap_stats().allocation_failures, 1);
+        let invalid = gdk
+            .call(&mut image, "xmem", "XMemVirtualFree", &[0, 0, 0])
+            .expect("invalid free is a status");
+        assert_eq!(invalid.status, GdkStatus::InvalidParameter);
+        assert_eq!(gdk.heap_stats().free_requests, 0);
+        assert_eq!(gdk.heap_stats().free_fragments, 1);
     }
 
     #[test]

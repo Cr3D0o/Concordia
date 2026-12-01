@@ -83,6 +83,8 @@ pub enum SpaceError {
     NotWritable,
     NotExecutable,
     NoRegion,
+    /// The address space is valid but has no free run large enough for the request.
+    OutOfMemory,
     TooLarge,
     /// The host refused a mapping operation; the kind is kept so a report can say which.
     Host(io::ErrorKind),
@@ -97,6 +99,7 @@ impl std::fmt::Display for SpaceError {
             Self::NotWritable => "the guest range is not mapped writable",
             Self::NotExecutable => "the guest range is not mapped executable",
             Self::NoRegion => "no region starts at that address",
+            Self::OutOfMemory => "the guest address space has no free run for the request",
             Self::TooLarge => "the guest range is too large",
             Self::Host(_) => "the host refused the memory operation",
         })
@@ -118,6 +121,18 @@ impl From<io::Error> for SpaceError {
 struct FreeRun {
     start: u64,
     len: u64,
+}
+
+/// A diagnostic snapshot of a [`GuestSpace`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpaceDiagnostics {
+    pub memory: crate::MemoryStats,
+    pub regions: usize,
+    pub free_runs: usize,
+    pub free_bytes: u64,
+    pub largest_free: u64,
+    pub fragmentation_basis_points: u32,
+    pub conflicts: usize,
 }
 
 /// A reserved guest address space with mapped regions and a first-fit allocator.
@@ -149,6 +164,12 @@ impl GuestSpace {
             .map(|len| len & !(host_page - 1))
             .filter(|len| *len > 0)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "space length overflows"))?;
+        base.checked_add(len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the guest address space wraps around",
+            )
+        })?;
         let arena = GuestArena::reserve(usize::try_from(len).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -235,31 +256,39 @@ impl GuestSpace {
                 return Err(SpaceError::TooLarge);
             }
         }
+        let previous_free = self.free.clone();
         self.take_free(start, len)?;
-        self.regions.push(Region {
+        let region = Region {
             label: label.to_owned(),
             start,
             len,
             protection,
             kind,
-        });
+        };
+        self.regions.push(region.clone());
         self.regions.sort_by_key(|region| region.start);
         // The bytes are installed while the range is writable; the region's own protection is
         // applied afterwards, so a read-only or executable mapping still receives its contents.
-        self.apply_protections(start, end, Some(Protection::ReadWrite))?;
-        if let Some(bytes) = bytes {
-            self.arena
-                .write(offset_of(self.base, start)?, bytes.len())?
-                .copy_from_slice(bytes);
+        // A host refusal must not leave a region that is mapped in bookkeeping but not in the
+        // host, so every step after `take_free` is rolled back on error.
+        let installed = (|| -> Result<(), SpaceError> {
+            self.apply_protections(start, end, Some(Protection::ReadWrite))?;
+            if let Some(bytes) = bytes {
+                self.arena
+                    .write(offset_of(self.base, start)?, bytes.len())?
+                    .copy_from_slice(bytes);
+            }
+            self.apply_protections(start, end, None)
+        })();
+        if let Err(error) = installed {
+            self.regions.retain(|mapped| mapped.start != start);
+            self.free = previous_free;
+            // Restore the pages that still belong to neighbours after the partially applied
+            // mapping; a best-effort restore is better than leaving a writable code page.
+            let _ = self.apply_protections(start, end, None);
+            return Err(error);
         }
-        self.apply_protections(start, end, None)?;
-        Ok(Region {
-            label: label.to_owned(),
-            start,
-            len,
-            protection,
-            kind,
-        })
+        Ok(region)
     }
 
     /// Allocates a fresh guest range, first fit, with `align` (default: guest page).
@@ -286,7 +315,7 @@ impl GuestSpace {
                 let start = align_up(run.start, align)?;
                 (start.checked_add(len)? <= run.start + run.len).then_some(start)
             })
-            .ok_or(SpaceError::TooLarge)?;
+            .ok_or(SpaceError::OutOfMemory)?;
         self.map(start, len, protection, kind, label, None)
     }
 
@@ -297,14 +326,23 @@ impl GuestSpace {
             .iter()
             .position(|region| region.start == start)
             .ok_or(SpaceError::NoRegion)?;
+        let previous_free = self.free.clone();
         let region = self.regions.remove(index);
         self.free.push(FreeRun {
             start: region.start,
             len: region.len,
         });
         self.coalesce_free();
-        // Release only the host pages no other region still uses.
-        self.apply_protections(region.start, region.end(), None)?;
+        // Release only the host pages no other region still uses. If the host refuses, put the
+        // region and the allocator back exactly as they were; a partial host decommit is
+        // repaired by re-applying the still-live neighbours' protections.
+        if let Err(error) = self.apply_protections(region.start, region.end(), None) {
+            self.free = previous_free;
+            self.regions.push(region.clone());
+            self.regions.sort_by_key(|region| region.start);
+            let _ = self.apply_protections(region.start, region.end(), None);
+            return Err(error);
+        }
         Ok(region)
     }
 
@@ -317,13 +355,14 @@ impl GuestSpace {
     ) -> Result<(), SpaceError> {
         let end = start.checked_add(len).ok_or(SpaceError::TooLarge)?;
         let mut covered = 0_u64;
-        for region in &mut self.regions {
+        let mut targets = Vec::new();
+        for (index, region) in self.regions.iter().enumerate() {
             if region.start < end && start < region.end() {
                 let from = region.start.max(start);
                 let to = region.end().min(end);
                 covered += to - from;
                 if from == region.start && to == region.end() {
-                    region.protection = protection;
+                    targets.push(index);
                     continue;
                 }
                 return Err(SpaceError::Overlap);
@@ -332,7 +371,46 @@ impl GuestSpace {
         if covered != end.saturating_sub(start) {
             return Err(SpaceError::NoRegion);
         }
-        self.apply_protections(start, end, None)
+        let previous: Vec<Protection> = targets
+            .iter()
+            .map(|index| self.regions[*index].protection)
+            .collect();
+        for index in &targets {
+            self.regions[*index].protection = protection;
+        }
+        if let Err(error) = self.apply_protections(start, end, None) {
+            for (index, old) in targets.iter().zip(previous) {
+                self.regions[*index].protection = old;
+            }
+            let _ = self.apply_protections(start, end, None);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// A diagnostic snapshot of the address space and its allocator.
+    ///
+    /// `fragmentation_basis_points` is `(free - largest_free) / free` in hundredths of a
+    /// percent. It is zero when there is no free memory. These counters are cheap to compute
+    /// and are intended for loader/runtime reports, not the interpreter's hot path.
+    pub fn diagnostics(&self) -> SpaceDiagnostics {
+        let free_bytes: u64 = self.free.iter().map(|run| run.len).sum();
+        let largest_free = self.free.iter().map(|run| run.len).max().unwrap_or(0);
+        let fragmentation_basis_points = if free_bytes == 0 {
+            0
+        } else {
+            let fragmented = free_bytes.saturating_sub(largest_free);
+            u32::try_from(fragmented.saturating_mul(10_000) / free_bytes).unwrap_or(u32::MAX)
+        };
+        SpaceDiagnostics {
+            memory: self.arena.stats(),
+            regions: self.regions.len(),
+            free_runs: self.free.len(),
+            free_bytes,
+            largest_free,
+            fragmentation_basis_points,
+            conflicts: self.conflicts.len(),
+        }
     }
 
     /// Reads guest memory, enforcing every region the range touches.
@@ -789,6 +867,79 @@ mod tests {
             Err(SpaceError::NotWritable)
         ));
         assert_eq!(space.read(BASE, 1).expect("read").len(), 1);
+    }
+
+    #[test]
+    fn protection_changes_are_transactional() {
+        let mut space = space();
+        space
+            .map(
+                BASE,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Custom,
+                "a",
+                None,
+            )
+            .expect("first");
+        space
+            .map(
+                BASE + 0x1000,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Custom,
+                "b",
+                None,
+            )
+            .expect("second");
+        // Covers all of `a` but only half of `b`; the request must be refused before any region
+        // is changed, not after the first region has already been updated.
+        assert!(matches!(
+            space.protect(BASE, 0x1800, Protection::Read),
+            Err(SpaceError::Overlap)
+        ));
+        assert_eq!(
+            space.region_at(BASE).map(|region| region.protection),
+            Some(Protection::ReadWrite)
+        );
+        assert_eq!(
+            space
+                .region_at(BASE + 0x1000)
+                .map(|region| region.protection),
+            Some(Protection::ReadWrite)
+        );
+    }
+
+    #[test]
+    fn diagnostics_report_free_fragmentation_without_hiding_regions() {
+        let mut space = space();
+        let first = space
+            .allocate(
+                0x3000,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Heap,
+                "first",
+            )
+            .expect("first");
+        let second = space
+            .allocate(
+                0x1000,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Heap,
+                "second",
+            )
+            .expect("second");
+        space.unmap(first.start).expect("unmap");
+        let diagnostics = space.diagnostics();
+        assert_eq!(diagnostics.regions, 1);
+        assert_eq!(diagnostics.memory.reserved_bytes, space.len() as usize);
+        assert_eq!(diagnostics.free_bytes, space.len() - second.len);
+        assert!(diagnostics.largest_free >= 0x3000);
+        assert_eq!(diagnostics.free_runs, 2);
+        assert!(diagnostics.fragmentation_basis_points > 0);
+        assert_eq!(diagnostics.conflicts, 0);
     }
 
     #[test]

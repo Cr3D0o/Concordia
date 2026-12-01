@@ -217,6 +217,19 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
         }
     };
     print!("{}", loaded.render());
+    if let Some(diagnostics) = loaded.diagnostics() {
+        println!(
+            "memory: reserved={} committed={} writable={} regions={} free={} largest_free={} fragmentation={}.{:02}%",
+            diagnostics.memory.reserved_bytes,
+            diagnostics.memory.committed_bytes,
+            diagnostics.memory.writable_bytes,
+            diagnostics.regions,
+            diagnostics.free_bytes,
+            diagnostics.largest_free,
+            diagnostics.fragmentation_basis_points / 100,
+            diagnostics.fragmentation_basis_points % 100
+        );
+    }
     if limit == 0 {
         println!("execute: not requested (pass --execute <n> to run the interpreter)");
         return ExitCode::SUCCESS;

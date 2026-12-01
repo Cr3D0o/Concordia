@@ -746,6 +746,20 @@ impl Interpreter {
             }
             0x0f => {
                 let second = cursor.u8(memory)?;
+                // 66 and REP/F2/F3 change the meaning of most 0F forms. Only the verified SSE
+                // encodings (which inspect the exact combination themselves) and the 66-prefixed
+                // multi-byte NOP may carry them; every other form is rejected, not mis-decoded by
+                // ignoring the prefix.
+                let sse = matches!(
+                    second,
+                    0x10 | 0x11 | 0x28 | 0x29 | 0x57 | 0x58 | 0x2e | 0x2f | 0x6f | 0x7f | 0xef
+                );
+                if (repeat.is_some() || (operand_override && second != 0x1f)) && !sse {
+                    return Err(CpuError::Unsupported {
+                        rip: start,
+                        opcode: second,
+                    });
+                }
                 match second {
                     // SSE/SSE2 forms verified against the Intel encoding tables. The prefix
                     // combinations that would name a packed-double or scalar-single form this
@@ -2288,6 +2302,12 @@ mod tests {
                 opcode: 0x10
             }
         );
+        // 66 0F B6 would be movzx r16, r/m8; the 16-bit destination is not implemented.
+        let error = try_run(&[0x66, 0x0f, 0xb6, 0xc0], &[]).unwrap_err();
+        assert!(matches!(error, CpuError::Unsupported { opcode: 0xb6, .. }));
+        // F3 0F B6 is not a valid alternative spelling of movzx.
+        let error = try_run(&[0xf3, 0x0f, 0xb6, 0xc0], &[]).unwrap_err();
+        assert!(matches!(error, CpuError::Unsupported { opcode: 0xb6, .. }));
         // movapd xmm0, xmm1 is 66 0F 28 C1; only packed-single is implemented.
         let error = try_run(&[0x66, 0x0f, 0x28, 0xc1], &[]).unwrap_err();
         assert_eq!(

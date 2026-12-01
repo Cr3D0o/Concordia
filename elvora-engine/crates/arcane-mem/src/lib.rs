@@ -8,7 +8,10 @@
 
 mod space;
 
-pub use space::{GuestSpace, Region, RegionKind, SharedPage, SharedSpace, SpaceError, GUEST_PAGE};
+pub use space::{
+    GuestSpace, Region, RegionKind, SharedPage, SharedSpace, SpaceDiagnostics, SpaceError,
+    GUEST_PAGE,
+};
 
 use arcane_abi::{align_up, GUEST_PAGE_SIZE};
 use std::io;

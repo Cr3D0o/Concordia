@@ -181,6 +181,12 @@ impl LoadedXbox {
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     }
 
+    /// A snapshot of the unified space's committed memory and allocator health. Returns `None`
+    /// only if the shared-space lock is poisoned.
+    pub fn diagnostics(&self) -> Option<arcane_mem::SpaceDiagnostics> {
+        self.space.with(|space| space.diagnostics()).ok()
+    }
+
     /// Runs the image's TLS callbacks with `DLL_PROCESS_ATTACH`, before the title's entry point.
     ///
     /// Each callback is entered as Microsoft x64 code with `RCX` the image base, `RDX` the
@@ -455,9 +461,11 @@ pub fn load(
 
     // The GDK heap is part of this space from the start: a pointer XMemVirtualAlloc returns is
     // an address the CPU and every guest thread can read and write like any other guest page.
+    // XMemVirtualAlloc exposes 64 KiB allocation granularity. Reserve the heap on that boundary
+    // so every returned pointer, not just every offset, meets the contract.
     let heap = space.allocate(
         DEFAULT_GDK_HEAP,
-        arcane_mem::GUEST_PAGE,
+        crate::gdk::ALLOCATION_GRANULARITY,
         Protection::ReadWrite,
         RegionKind::Heap,
         "gdk heap",

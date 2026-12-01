@@ -69,18 +69,21 @@ The interpreter now runs a documented subset with a real flags register:
 | Shifts | `shl`, `sal`, `shr`, `sar` (imm8 and `cl`) |
 | SSE/SSE2 subset | `movups`, `movaps`, `movdqa`, `xorps`/`pxor`, `addps`, `ucomiss`/`comiss`; 16-byte XMM file |
 | Strings | `movs`, `stos`, `lods`, `cmps`, `scas` in 8/16/32/64-bit forms, `REP`/`REPE`/`REPNE`, `CLD`/`STD` |
-| Leaves | `cpuid` (virtual vendor, implemented feature bits, extended long-mode leaf), `rdtsc` (monotonic virtual nanoseconds) |
+| Leaves | `cpuid` (virtual vendor, implemented feature bits, extended long-mode leaf), `rdtsc` (monotonic virtual nanoseconds shared by all interpreters in the process) |
 | Addressing | ModR/M, SIB, RIP-relative, disp8/disp32, REX, high-byte registers |
 | Boundary | host dispatch through a patched GOT/IAT token |
 
 Anything outside this subset — AVX/VEX, SSE3+, packed-double forms, x87, 16-bit operand size —
 is a `CpuError::Unsupported` naming the instruction address and rejected opcode. The prefix pairs
 that would name those forms (for example `F3 0F 10` for `movss`, `66 0F 28` for `movapd`) are
-rejected rather than executed as their packed-single lookalike. Misaligned `movaps`/`movdqa` is a
-`CpuError::Misaligned` with the guest address. String code with a segment or address-size override
-is rejected because this subset has no segment model. Memory access goes through a `Memory` trait,
-so the same core runs the PS5 ELF arena and the mapped Xbox image, and guest protections are
-enforced by the arena rather than assumed.
+rejected rather than executed as their packed-single lookalike. `66` or `F2`/`F3` on any other
+`0F` form is rejected (for example `66 0F B6` would be 16-bit `movzx` and `F3 0F B6` is not a
+valid spelling of the 32-bit form); the one exception is the architectural `66`-prefixed
+multi-byte NOP. Segment, address-size and `LOCK` prefixes are rejected everywhere because this
+subset has no segment model and does not provide locked read-modify-write atomicity. Misaligned
+`movaps`/`movdqa` is a `CpuError::Misaligned` with the guest address. Memory access goes through a
+`Memory` trait, so the same core runs the PS5 ELF arena and the mapped Xbox image, and guest
+protections are enforced by the arena rather than assumed.
 
 ## 3. Xbox GDK HLE (`elvora-xbox::gdk`)
 
@@ -94,11 +97,14 @@ enforced by the arena rather than assumed.
 An unknown module is an error instead of a silent success. Each call is logged with module,
 function and status, so a startup trace can point at the exact import that stopped it.
 
-The heap is not a second arena. `LoadedXbox` reserves a read-write heap region inside the one
-guest space at load time and hands that range to `Gdk`; every `XMemVirtualAlloc` result is therefore
-an ordinary guest address that x86-64 code can dereference. The heap's end is a mapped boundary,
-an allocation past it is `OutOfMemory`, and the region's protection is the one the guest space
-records. The detached `xbox-map` path still uses the conventional base `0x7f00_0000_0000`.
+The heap is not a second arena. `LoadedXbox` reserves a 64 KiB-aligned read-write heap region
+inside the one guest space at load time and hands that range to `Gdk`; every `XMemVirtualAlloc`
+result is therefore an ordinary guest address that x86-64 code can dereference. The `Gdk` slab is
+a coalescing first-fit free list: freed blocks are reusable, allocations are zeroed before being
+returned, and fixed-address requests only succeed inside a free run. The heap's end is a mapped
+boundary, an allocation past it is `OutOfMemory`, and the region's protection is the one the guest
+space records. `HeapStats` reports free fragments, largest free run, peak use, requests and
+failures. The detached `xbox-map` path still uses the conventional base `0x7f00_0000_0000`.
 
 ## 4. D3D12.X → Metal and RDNA shaders (`elvora-xbox::graphics`)
 
@@ -168,6 +174,10 @@ and kind (image, heap, stack, TLS, stub). The space owns a first-fit allocator, 
 addresses to arena offsets, refuses overlapping mappings and re-applies protections per **host**
 page: a 16 KiB page that would need to be writable and executable stays writable, and the conflict
 is recorded instead of silently executed. `SharedSpace` wraps it in a mutex for guest threads.
+Mapping and protection changes are transactional: a host `mprotect` failure rolls back the
+region/free-run bookkeeping instead of leaving a half-mapped space. `GuestSpace::diagnostics`
+reports region count, free runs, largest hole, fragmentation and W^X conflicts without adding
+work to individual guest reads.
 
 ### IAT binding (`elvora-xbox::imports`)
 
@@ -277,11 +287,13 @@ bound tokens, the zero unbound slot, the relocated pointer, the TLS index and bl
 The interpreter now decodes a verified SSE/SSE2 subset with an XMM register file, the five x86
 string operations with `REP`/`REPE`/`REPNE` and the direction flag, `CLD`/`STD`, `CPUID` and
 `RDTSC`. Every encoding is exercised by an exact-byte test, including misaligned `movaps`, the
-REPE early-exit count and the rejected `movss`/`movapd`/VEX forms. `CPUID` advertises only
-features this CPU implements (TSC, CX8, CMOV, SSE, SSE2, long mode) and returns a virtual vendor
-string; it does not claim AVX or x87. `RDTSC` is a monotonic virtual nanosecond counter, not the
-host TSC. Still absent: AVX, SSE3+, packed double precision, x87, `SYSCALL`, exceptions and
-16-bit operand-size semantics generally.
+REPE early-exit count, the rejected `movss`/`movapd`/VEX forms and the rejected `66 0F B6` /
+`F3 0F B6` prefix combinations. `CPUID` advertises only features this CPU implements (TSC, CX8,
+CMOV, SSE, SSE2, long mode) and returns a virtual vendor string; it does not claim AVX or x87.
+`RDTSC` reads one process-wide monotonic virtual nanosecond counter, so guest threads and nested
+interpreters cannot observe contradictory timelines; it is not the host TSC. Still absent: AVX,
+SSE3+, packed double precision, x87, `SYSCALL`, exceptions and 16-bit operand-size semantics
+generally.
 
 ### What this can and cannot do
 
