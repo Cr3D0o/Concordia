@@ -2,7 +2,8 @@
 
 Date: 2026-12-01. Scope: the launcher's Rust engine (`elvora-launcher/rust/engine`) and the Xbox runtime path. This review
 answers whether Elvora needs a new central memory manager. It does **not** claim a retail game
-boots; no retail Xbox image or Metal device exists in this workspace.
+boots. The retail Xbox image is present and was exercised read-only through CRT startup; no Metal
+device exists, and execution stops in the CRT initialization wait.
 
 ## Decision
 
@@ -127,9 +128,9 @@ instruction-fetch and legacy-mapper fixes.
   diagnostics; `OutOfMemory` for an exhausted heap.
 - The thread test exercises a guest allocation store, a real host thread and a join; the earlier
   `GuestArena::decommit` regression test guards shared host pages.
-- No retail title, Metal device or profiler is available, so no frame-time, GPU-bandwidth or
-  loading-time benchmark is claimed. The allocator evidence is functional, not a fabricated
-  performance number.
+- No Metal device or profiler is available, and the title does not reach a frame, so no frame-time,
+  GPU-bandwidth or loading-time benchmark is claimed. The allocator evidence is functional, not a
+  fabricated performance number.
 
 ## Remaining gates
 

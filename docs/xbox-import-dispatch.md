@@ -5,6 +5,14 @@ The short version: IAT binding alone was not execution. The dispatch layer now r
 handler per bound stub token, gives it the guest memory the instruction is running against, and
 applies the Microsoft x64 calling convention.
 
+> **Current startup coverage (2026-12-01).** The retail title now binds **45** imports and leaves
+> **542 unresolved** across 68 modules. The bound set is no longer only GDK: it includes the
+> Windows system-info, profile, library-loader, interlocked, synchronization and CRT runtime/stdio
+> exports listed below. `xbox-load --probe-unresolved` reaches CRT startup; it then
+> spins in `WaitForSingleObjectEx` on a guest event with no producer thread. `GetProcAddress`
+> currently returns `NULL` with `ERROR_PROC_NOT_FOUND` because dynamic exports have no callable
+> guest token yet; the virtual registry is empty and reports `ERROR_FILE_NOT_FOUND`.
+
 ## Pipeline
 
 1. `imports::bind` walks the PE import directory, resolves each name through `gdk::resolve_export`,
@@ -39,11 +47,26 @@ applies the Microsoft x64 calling convention.
 | `kernel32` | `CloseHandle` | 1 | `ThreadRuntime` | releases the handle; a running thread is detached and frees its own memory | yes | dispatch test |
 | `kernel32` | `GetCurrentThreadId` | 0 | `ThreadRuntime` | per-host-thread guest id, main thread 1 | sometimes | through `ThreadRuntime` |
 | `kernel32` | `Sleep` | 1 | `ThreadRuntime` | real host sleep | sometimes | through `kernel32` binding |
+| `api-ms-win-core-synch-*` | `CreateEventW/A`, `SetEvent`, `ResetEvent` | 4, 4, 1, 1 | `ThreadRuntime` | real guest-handle event objects; named events refused | yes | dispatch + event tests |
+| `api-ms-win-core-synch-*` | `WaitForSingleObjectEx` | 3 | `ThreadRuntime` | waits on a thread or event with a real deadline; no APC queue | yes | dispatch |
+| `api-ms-win-core-synch-*` | `InitializeCriticalSection`, `...AndSpinCount`, `Enter`, `Leave`, `Delete` | 1, 2, 1, 1, 1 | `GdkImport` | guest 40-byte object + ownership/recursion; contended wait is explicitly refused | yes | unit |
+| `api-ms-win-core-libraryloader-*` | `GetModuleHandleW/A` | 1 | `GdkImport` | stable opaque HLE module handles; NULL returns the real image base | yes | unit |
+| `api-ms-win-core-libraryloader-*` | `GetProcAddress` | 2 | `GdkImport` | validates handle/name, records request, returns NULL + error 127; no fake pointer | yes | unit |
+| `api-ms-win-core-sysinfo/profile` | `GetSystemTimeAsFileTime`, `GetSystemTime`, `QueryPerformanceCounter/Frequency` | 1 | `windows` | real host clock/counter, guest out-parameters | yes | unit |
+| `api-ms-win-core-processthreads` | `GetCurrentProcess(Id)`, `GetCurrentThread(Id)`, `GetLastError`, `SetLastError` | 0/1 | `windows` | host process/thread identity and per-host-thread last error | yes | unit |
+| `api-ms-win-core-interlocked` | `InitializeSListHead` | 1 | `windows` | writes the 16-byte zeroed x64 SLIST header | yes | unit |
+| `api-ms-win-crt-runtime/stdio/locale` | `_initterm`, `_initterm_e`, `_set_app_type`, `_configure_narrow_argv`, `_initialize_narrow_environment`, `_set_fmode`, `_get_fmode`, `__p__commode`, `__p__fmode`, `_register_onexit_function`, `_configthreadlocale` | varies | dispatch + `Gdk` | re-entrant initializer execution, guest-backed globals, onexit registry, locale state | yes | guest trace + unit |
+| `vcruntime140` / CRT string | `memset`, `memcpy`, `memmove`, `memcmp`, `strlen` | 3/1 | `windows` | bounded/chunked guest-memory semantics; 256 MiB per-call safety limit and explicit refusal above it | yes | unit |
+| `advapi32` | `RegOpenKeyW` | 3 | `GdkImport` | known predefined hives, empty virtual registry -> `ERROR_FILE_NOT_FOUND`, null output handle | yes | unit |
 | `d3d12_xs` | `D3D12X*` | 3 | `GdkImport` | bound, then explicit `NotSupported` | yes for graphics | refusal test |
 
 Everything else in `xgameruntime` or `xmem` is `Unresolved` at load time rather than bound to a
 guess. Modules outside the GDK surface are `MissingModule`; a Windows module imported by mistake is
 never silently zero-filled with a different function.
+
+The 542 remaining unresolved imports are listed individually by `xbox-load`; the first one reached
+is whichever the guest calls next, not a whitelist. Dynamic `GetProcAddress` exports, named events,
+contended critical sections and alertable/APC waits are explicit limitations, not success paths.
 
 ## Invariants enforced
 
@@ -85,6 +108,6 @@ stack must not decommit a neighbour that shares its 16 KiB host page.
 ## Remaining work
 
 - D3D12.X device objects behind the currently explicit refusal.
-- More kernel32 exports (`ExitThread`, `GetExitCodeThread`, events/mutexes as guest handles) and
+- More kernel32 exports (`ExitThread`, `GetExitCodeThread`, mutexes as guest handles) and per-thread
   TEB/TLS attach callbacks for guest threads.
-- The rest of the interpreter (AVX, SSE3+, x87, exceptions) and the RDNA decoder.
+- The rest of the interpreter (AVX-256 arithmetic, SSE3+, x87, exceptions) and the RDNA decoder.

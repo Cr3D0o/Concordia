@@ -18,7 +18,9 @@
 //! space's protections.
 
 use arcane_cpu::Memory;
+use std::collections::HashMap;
 use std::fmt;
+use std::thread::ThreadId;
 
 /// Conventional base for a detached GDK heap (the driver's `xbox-map` path). Loaded games use
 /// the heap the loader reserved inside their own guest space.
@@ -110,6 +112,12 @@ struct FreeRun {
     size: u64,
 }
 
+#[derive(Default)]
+struct CriticalSectionState {
+    owner: Option<ThreadId>,
+    recursion: u32,
+}
+
 /// The result of one guest import call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdkCall {
@@ -153,6 +161,15 @@ pub struct Gdk {
     allocation_requests: u64,
     free_requests: u64,
     allocation_failures: u64,
+    commode: Option<u64>,
+    fmode: Option<u64>,
+    onexit: Vec<u64>,
+    thread_locale: u32,
+    image_base: u64,
+    modules: Vec<(String, u64)>,
+    dynamic_requests: Vec<(String, String)>,
+    critical_sections: HashMap<u64, CriticalSectionState>,
+    registry_requests: Vec<(u64, String)>,
 }
 
 impl Gdk {
@@ -187,6 +204,15 @@ impl Gdk {
             allocation_requests: 0,
             free_requests: 0,
             allocation_failures: 0,
+            commode: None,
+            fmode: None,
+            onexit: Vec::new(),
+            thread_locale: 0,
+            image_base: 0,
+            modules: Vec::new(),
+            dynamic_requests: Vec::new(),
+            critical_sections: HashMap::new(),
+            registry_requests: Vec::new(),
         }
     }
 
@@ -255,53 +281,65 @@ impl Gdk {
         arguments: &[u64],
     ) -> Result<GdkCall, GdkError> {
         let module = normalize_module(module);
-        if !GDK_MODULES
-            .iter()
-            .any(|known| normalize_module(known) == module)
-        {
+        if !is_gdk_module(&module) {
             return Err(GdkError::UnknownModule(module));
         }
-        let (value, status) = match (module.as_str(), function) {
-            ("xgameruntime", "XGameRuntimeInitialize") => {
-                self.initialized = true;
-                (0, GdkStatus::Success)
-            }
-            ("xgameruntime", "XGameRuntimeUninitialize") => {
-                self.initialized = false;
-                (0, GdkStatus::Success)
-            }
-            ("xgameruntime", "XGameRuntimeIsInitialized") => {
-                (u64::from(self.initialized), GdkStatus::Success)
-            }
-            ("xgameruntime", "XGameGetXboxTitleId") => {
-                let pointer = arguments.first().copied().unwrap_or(0);
-                self.write_title_id(memory, pointer)?
-            }
-            ("xgameruntime", "XGameIsCurrentGameActive") => {
-                (u64::from(self.active), GdkStatus::Success)
-            }
-            ("xgameruntime", "XGameActivate") => {
-                self.active = true;
-                (0, GdkStatus::Success)
-            }
-            ("xgameruntime", "XGameDeactivate") => {
-                self.active = false;
-                (0, GdkStatus::Success)
-            }
-            ("xmem", "XMemVirtualAlloc") => self.virtual_alloc(memory, arguments)?,
-            ("xmem", "XMemVirtualFree") => self.virtual_free(arguments),
-            ("xmem", "XMemGetStats") => self.get_stats(memory, arguments)?,
-            ("d3d12_xs", function) if function.starts_with("D3D12X") => (
-                0,
-                GdkStatus::NotSupported(
-                    "no D3D12.X device, queue or swap chain exists; the Metal translation \
+        let windows = crate::windows::call(memory, &module, function, arguments)?;
+        let (value, status) = match windows {
+            Some(call) => call,
+            None => match (module.as_str(), function) {
+                (_, "__p__commode") => self.crt_global(memory, true)?,
+                (_, "__p__fmode") => self.crt_global(memory, false)?,
+                (_, "_register_onexit_function") => self.register_onexit(arguments),
+                (_, "_configthreadlocale") => self.config_thread_locale(arguments),
+                (_, "GetModuleHandleW") => self.get_module_handle(memory, arguments, true)?,
+                (_, "GetModuleHandleA") => self.get_module_handle(memory, arguments, false)?,
+                (_, "GetProcAddress") => self.get_proc_address(memory, arguments)?,
+                (_, "EnterCriticalSection") => self.enter_critical_section(memory, arguments)?,
+                (_, "LeaveCriticalSection") => self.leave_critical_section(memory, arguments)?,
+                (_, "DeleteCriticalSection") => self.delete_critical_section(memory, arguments)?,
+                (_, "RegOpenKeyW") => self.reg_open_key(memory, arguments)?,
+                ("xgameruntime", "XGameRuntimeInitialize") => {
+                    self.initialized = true;
+                    (0, GdkStatus::Success)
+                }
+                ("xgameruntime", "XGameRuntimeUninitialize") => {
+                    self.initialized = false;
+                    (0, GdkStatus::Success)
+                }
+                ("xgameruntime", "XGameRuntimeIsInitialized") => {
+                    (u64::from(self.initialized), GdkStatus::Success)
+                }
+                ("xgameruntime", "XGameGetXboxTitleId") => {
+                    let pointer = arguments.first().copied().unwrap_or(0);
+                    self.write_title_id(memory, pointer)?
+                }
+                ("xgameruntime", "XGameIsCurrentGameActive") => {
+                    (u64::from(self.active), GdkStatus::Success)
+                }
+                ("xgameruntime", "XGameActivate") => {
+                    self.active = true;
+                    (0, GdkStatus::Success)
+                }
+                ("xgameruntime", "XGameDeactivate") => {
+                    self.active = false;
+                    (0, GdkStatus::Success)
+                }
+                ("xmem", "XMemVirtualAlloc") => self.virtual_alloc(memory, arguments)?,
+                ("xmem", "XMemVirtualFree") => self.virtual_free(arguments),
+                ("xmem", "XMemGetStats") => self.get_stats(memory, arguments)?,
+                ("d3d12_xs", function) if function.starts_with("D3D12X") => (
+                    0,
+                    GdkStatus::NotSupported(
+                        "no D3D12.X device, queue or swap chain exists; the Metal translation \
                      backend is not implemented",
+                    ),
                 ),
-            ),
-            _ => (
-                0,
-                GdkStatus::NotImplemented("export is not in the Elvora GDK table"),
-            ),
+                _ => (
+                    0,
+                    GdkStatus::NotImplemented("export is not in the Elvora GDK table"),
+                ),
+            },
         };
         self.calls.push(CallRecord {
             module,
@@ -324,6 +362,268 @@ impl Gdk {
             .write(pointer, &bytes)
             .map_err(|_| GdkError::GuestMemory(pointer, bytes.len()))?;
         Ok((0, GdkStatus::Success))
+    }
+
+    /// A pointer to a CRT-owned 32-bit setting. The value lives in the same guest heap the title
+    /// can dereference; the allocation is reused so repeated `__p__` calls return one address.
+    fn crt_global(
+        &mut self,
+        memory: &mut dyn Memory,
+        commode: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let existing = if commode { self.commode } else { self.fmode };
+        if let Some(pointer) = existing {
+            return Ok((pointer, GdkStatus::Success));
+        }
+        let (pointer, status) = self.virtual_alloc(memory, &[0, 8])?;
+        if !status.is_success() {
+            return Ok((0, status));
+        }
+        memory
+            .write(pointer, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(pointer, 4))?;
+        if commode {
+            self.commode = Some(pointer);
+        } else {
+            self.fmode = Some(pointer);
+        }
+        Ok((pointer, GdkStatus::Success))
+    }
+
+    /// Records a CRT onexit callback. The runtime has no process-exit hook yet, so this is a
+    /// real registration (the address is retained and inspectable) but not a claim that shutdown
+    /// callbacks have run.
+    fn register_onexit(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        let function = arguments.get(1).copied().unwrap_or(0);
+        if function == 0 {
+            return (0, GdkStatus::InvalidParameter);
+        }
+        self.onexit.push(function);
+        (0, GdkStatus::Success)
+    }
+
+    pub fn onexit_functions(&self) -> &[u64] {
+        &self.onexit
+    }
+
+    fn config_thread_locale(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        let mode = arguments.first().copied().unwrap_or(0) as u32;
+        let previous = self.thread_locale;
+        if mode == u32::MAX {
+            return (u64::from(previous), GdkStatus::Success);
+        }
+        if mode > 2 {
+            return (u64::from(u32::MAX), GdkStatus::InvalidParameter);
+        }
+        self.thread_locale = mode;
+        (u64::from(previous), GdkStatus::Success)
+    }
+
+    /// Records the main image base so `GetModuleHandle(NULL)` returns the real guest image.
+    pub fn set_image_base(&mut self, image_base: u64) {
+        self.image_base = image_base;
+    }
+
+    fn get_module_handle(
+        &mut self,
+        memory: &dyn Memory,
+        arguments: &[u64],
+        wide: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let name_pointer = arguments.first().copied().unwrap_or(0);
+        if name_pointer == 0 {
+            return Ok(if self.image_base == 0 {
+                (0, GdkStatus::InvalidParameter)
+            } else {
+                (self.image_base, GdkStatus::Success)
+            });
+        }
+        let name = if wide {
+            read_wide_string(memory, name_pointer)?
+        } else {
+            read_ansi_string(memory, name_pointer)?
+        };
+        let lower = name.to_ascii_lowercase();
+        let recognised = lower == "kernel32.dll"
+            || lower == "kernel32"
+            || lower.starts_with("api-ms-win-")
+            || lower.starts_with("ext-ms-win-")
+            || matches!(
+                lower.as_str(),
+                "xgameruntime.dll"
+                    | "xmem.dll"
+                    | "d3d12_xs.dll"
+                    | "chad.dll"
+                    | "xg_xs.dll"
+                    | "xcrdapi.dll"
+                    | "xapu.dll"
+                    | "acphal.dll"
+            );
+        if !recognised {
+            crate::windows::set_last_error(126); // ERROR_MOD_NOT_FOUND
+            return Ok((0, GdkStatus::Success));
+        }
+        if let Some((_, handle)) = self
+            .modules
+            .iter()
+            .find(|(module, _)| module.eq_ignore_ascii_case(&lower))
+        {
+            return Ok((*handle, GdkStatus::Success));
+        }
+        // HMODULEs are opaque. These values are stable for the process, never dereferenced as
+        // memory, and deliberately outside the guest address ranges used by the loader.
+        let handle = 0x7ff0_0000_0000_u64 + ((self.modules.len() as u64 + 1) * 0x1000);
+        self.modules.push((lower, handle));
+        Ok((handle, GdkStatus::Success))
+    }
+
+    /// Dynamic export resolution is not wired to guest-callable tokens yet. The module handle is
+    /// real, but the export is reported as absent instead of returning an address that would fault
+    /// or silently do nothing.
+    fn get_proc_address(
+        &mut self,
+        memory: &dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let module = arguments.first().copied().unwrap_or(0);
+        let name_pointer = arguments.get(1).copied().unwrap_or(0);
+        if module == 0 || name_pointer == 0 {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        let Some((module_name, _)) = self
+            .modules
+            .iter()
+            .find(|(_, handle)| *handle == module)
+            .cloned()
+        else {
+            crate::windows::set_last_error(6); // ERROR_INVALID_HANDLE
+            return Ok((0, GdkStatus::Success));
+        };
+        let name = read_ansi_string(memory, name_pointer)?;
+        self.dynamic_requests.push((module_name, name));
+        crate::windows::set_last_error(127); // ERROR_PROC_NOT_FOUND
+        Ok((0, GdkStatus::Success))
+    }
+
+    pub fn dynamic_export_requests(&self) -> &[(String, String)] {
+        &self.dynamic_requests
+    }
+
+    fn enter_critical_section(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let pointer = arguments.first().copied().unwrap_or(0);
+        if pointer == 0 {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        let current = std::thread::current().id();
+        let state = self.critical_sections.entry(pointer).or_default();
+        match state.owner {
+            None => {
+                state.owner = Some(current);
+                state.recursion = 1;
+            }
+            Some(owner) if owner == current => {
+                state.recursion = state.recursion.saturating_add(1);
+            }
+            Some(_) => return Ok((
+                0,
+                GdkStatus::NotSupported(
+                    "contended EnterCriticalSection cannot block in this single-process runtime",
+                ),
+            )),
+        }
+        let recursion = state.recursion;
+        memory
+            .write(pointer + 8, &(-1_i32).to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(pointer + 8, 4))?;
+        memory
+            .write(pointer + 12, &recursion.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(pointer + 12, 4))?;
+        memory
+            .write(pointer + 16, &u64::MAX.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(pointer + 16, 8))?;
+        Ok((0, GdkStatus::Success))
+    }
+
+    fn leave_critical_section(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let pointer = arguments.first().copied().unwrap_or(0);
+        let current = std::thread::current().id();
+        let Some(state) = self.critical_sections.get_mut(&pointer) else {
+            return Ok((0, GdkStatus::InvalidParameter));
+        };
+        if state.owner != Some(current) || state.recursion == 0 {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        state.recursion -= 1;
+        if state.recursion == 0 {
+            state.owner = None;
+        }
+        let recursion = state.recursion;
+        memory
+            .write(pointer + 12, &recursion.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(pointer + 12, 4))?;
+        if recursion == 0 {
+            memory
+                .write(pointer + 16, &0_u64.to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(pointer + 16, 8))?;
+        }
+        Ok((0, GdkStatus::Success))
+    }
+
+    fn delete_critical_section(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let pointer = arguments.first().copied().unwrap_or(0);
+        self.critical_sections.remove(&pointer);
+        memory
+            .write(pointer, &[0_u8; 40])
+            .map_err(|_| GdkError::GuestMemory(pointer, 40))?;
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// The runtime exposes an empty virtual registry. Predefined hive handles are accepted, the
+    /// requested key is recorded for diagnostics, and a missing key is reported as Windows does.
+    fn reg_open_key(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const ERROR_FILE_NOT_FOUND: u64 = 2;
+        const ERROR_INVALID_PARAMETER: u64 = 87;
+        const PREDEFINED: [u64; 7] = [
+            0x8000_0000,
+            0x8000_0001,
+            0x8000_0002,
+            0x8000_0003,
+            0x8000_0004,
+            0x8000_0005,
+            0x8000_0006,
+        ];
+        let hive = arguments.first().copied().unwrap_or(0);
+        let subkey_pointer = arguments.get(1).copied().unwrap_or(0);
+        let output_pointer = arguments.get(2).copied().unwrap_or(0);
+        if !PREDEFINED.contains(&hive) || subkey_pointer == 0 || output_pointer == 0 {
+            return Ok((ERROR_INVALID_PARAMETER, GdkStatus::Success));
+        }
+        let subkey = read_wide_string(memory, subkey_pointer)?;
+        self.registry_requests.push((hive, subkey));
+        memory
+            .write(output_pointer, &0_u64.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(output_pointer, 8))?;
+        Ok((ERROR_FILE_NOT_FOUND, GdkStatus::Success))
+    }
+
+    pub fn registry_requests(&self) -> &[(u64, String)] {
+        &self.registry_requests
     }
 
     /// Appends a call made outside this layer (kernel32 thread APIs), so diagnostics keep the
@@ -538,6 +838,7 @@ pub fn is_gdk_module(module: &str) -> bool {
     GDK_MODULES
         .iter()
         .any(|known| normalize_module(known) == module)
+        || crate::windows::is_module(&module)
 }
 
 /// Whether an export is implemented, so the loader can bind it or report why it cannot.
@@ -546,6 +847,9 @@ pub fn is_gdk_module(module: &str) -> bool {
 /// `NotSupported` result — the call is recorded, not silently replaced.
 pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
     let module = normalize_module(module);
+    if crate::windows::resolve_export(&module, function) {
+        return Ok(());
+    }
     let known = match module.as_str() {
         "xgameruntime" => matches!(
             function,
@@ -562,8 +866,7 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
             "XMemVirtualAlloc" | "XMemVirtualFree" | "XMemGetStats"
         ),
         "d3d12_xs" => function.starts_with("D3D12X"),
-        "kernel32" => crate::dispatch::is_thread_export("kernel32", function),
-        _ => false,
+        _ => crate::dispatch::is_thread_export(&module, function),
     };
     if known {
         Ok(())
@@ -576,6 +879,37 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
 pub fn normalize_module(module: &str) -> String {
     let lower = module.to_ascii_lowercase();
     lower.strip_suffix(".dll").unwrap_or(&lower).to_owned()
+}
+
+fn read_ansi_string(memory: &dyn Memory, pointer: u64) -> Result<String, GdkError> {
+    let mut bytes = Vec::new();
+    for offset in 0..32_768_u64 {
+        let mut byte = [0_u8; 1];
+        memory
+            .read(pointer + offset, &mut byte)
+            .map_err(|_| GdkError::GuestMemory(pointer + offset, 1))?;
+        if byte[0] == 0 {
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        bytes.push(byte[0]);
+    }
+    Err(GdkError::GuestMemory(pointer, 32_768))
+}
+
+fn read_wide_string(memory: &dyn Memory, pointer: u64) -> Result<String, GdkError> {
+    let mut units = Vec::new();
+    for offset in 0..32_768_u64 {
+        let mut pair = [0_u8; 2];
+        memory
+            .read(pointer + offset * 2, &mut pair)
+            .map_err(|_| GdkError::GuestMemory(pointer + offset * 2, 2))?;
+        let unit = u16::from_le_bytes(pair);
+        if unit == 0 {
+            return Ok(String::from_utf16_lossy(&units));
+        }
+        units.push(unit);
+    }
+    Err(GdkError::GuestMemory(pointer, 65_536))
 }
 
 #[cfg(test)]
@@ -875,7 +1209,7 @@ mod tests {
         let mut gdk = gdk();
         let mut image = Image::new(0x10, 0x4_0000);
         let error = gdk
-            .call(&mut image, "user32.dll", "MessageBoxW", &[0])
+            .call(&mut image, "made-up-module.dll", "MessageBoxW", &[0])
             .unwrap_err();
         assert!(matches!(error, GdkError::UnknownModule(_)));
         assert!(gdk.calls().is_empty());

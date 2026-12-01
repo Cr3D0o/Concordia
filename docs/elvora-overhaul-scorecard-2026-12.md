@@ -1,8 +1,8 @@
 # Elvora overhaul scorecard — 2026-12
 
-This is a measured snapshot, not a production-complete claim. The primary GTA VI startup milestone
-cannot be scored because the `GTA6` folder is not present in the workspace and no retail image was
-executed.
+This is a measured snapshot, not a production-complete claim. The GTA VI package is present and the
+retail image was executed read-only through CRT startup; a playable startup milestone still cannot
+be scored because execution stops in an unsignaled CRT initialization wait and no frame is reached.
 
 | Area | Score | Evidence | Remaining gap |
 | --- | ---: | --- | --- |

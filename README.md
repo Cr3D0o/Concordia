@@ -44,7 +44,7 @@ Everything is native: no Electron, no Windows runtime, and no external runtime d
 | Area | State |
 | --- | --- |
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
-| ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads, a unified guest heap and a growing x86-64 interpreter run under tests. D3D12.X device objects, RDNA decoding, AVX and the full GDK surface are not implemented. |
+| ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. D3D12.X device objects, RDNA decoding, most AVX-256 arithmetic and the full GDK surface are not implemented. |
 | Xbox tools | **Working.** Read-only reports, archive carving, mesh decoding and PE memory plans; the launcher runs the compatibility preflight on an Xbox title and shows its report. They never modify a game file. |
 | Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
 
@@ -106,6 +106,7 @@ cargo run -q -p arcane -- inspect <elf>
 cargo run -q -p arcane -- xbox <dump-folder-or-image>
 cargo run -q -p arcane -- xbox-map <dump> [--execute <n>]
 cargo run -q -p arcane -- xbox-load <dump> [--execute <n>]
+cargo run -q -p arcane -- xbox-stages <dump-folder-or-image>
 cargo run -q -p arcane -- run <elf> [--root <game-root>] [--frames <n>]
 ```
 
@@ -116,10 +117,10 @@ Implemented and tested:
 - Host dispatch: every bound import token reaches a registered handler with guest memory access and the Microsoft x64 calling convention ([coverage matrix](docs/xbox-import-dispatch.md)); GDK and kernel32 thread exports are covered.
 - Guest threads: `CreateThread` starts a real host thread with a stack and return sentinel allocated in the guest space, the start routine receives its parameter in `RCX`, and `WaitForSingleObject`/`CloseHandle` join and release handles.
 - Unified heap: `XMemVirtualAlloc` allocates inside the loaded image's guest space, so the pointer it returns is directly readable and writable by guest code under the space's bounds and protections.
-- TLS: callbacks run in order before entry with `DLL_PROCESS_ATTACH`; each guest thread gets its own block from the template.
+- TLS: callbacks run in order before entry with `DLL_PROCESS_ATTACH`; the main thread and `CreateThread` workers get their own TEB and zero-filled TLS block from the template.
 - CPU: CMOVcc, SETcc, SHLD/SHRD, BSWAP, a verified SSE/SSE2 subset (`movups`, `movaps`, `movdqa`, `xorps`/`pxor`, `addps`, `ucomiss`/`comiss`), string operations with REP/REPE/REPNE and DF, `CPUID`, `RDTSC`, and the earlier interpreter subset.
 
-Not implemented yet: a D3D12.X device, RDNA decoding, AVX/SSE3+, x87, and the Metal presenter. See [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) for the exact boundary.
+Not implemented yet: a D3D12.X device, RDNA decoding, most AVX-256 arithmetic, SSE3+, x87, and the Metal presenter. See [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) for the exact boundary.
 
 ## Architecture
 

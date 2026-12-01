@@ -17,6 +17,7 @@ pub(crate) mod pe_view;
 pub mod relocations;
 pub mod threads;
 pub mod tls;
+pub mod windows;
 
 use std::io;
 use std::path::Path;

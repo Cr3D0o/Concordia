@@ -145,7 +145,7 @@ impl CompatibilityReport {
             "import"
         };
         format!(
-            "The dump is readable, but this Mac cannot launch the title yet: {subject} {verb} {missing} distinct console {module_noun} with no macOS provider. The host mapper and an x86-64 interpreter subset exist, but PE IAT binding, base relocations, most GDK coverage, a D3D12.X device and an RDNA decoder do not. The read-only asset path is usable now."
+            "The dump is readable, but this Mac cannot launch the title yet: {subject} {verb} {missing} distinct console {module_noun} with no macOS provider. PE32+ mapping, DIR64/HIGHLOW relocations, a provider-backed IAT, TLS/TEB initialisation and a documented x86-64 interpreter subset exist; most Windows CRT/GDK coverage, a D3D12.X device, Metal presentation and an RDNA decoder do not. The real title reaches CRT startup and then stops in a guest lock/event wait with no producer thread; guest static initialisation has not been established by the current trace. The read-only asset path is usable now."
         )
     }
 
@@ -383,14 +383,16 @@ fn runtime_layers() -> [(Readiness, &'static str, &'static str); 4] {
         (
             Readiness::Partial,
             "PE32+ mapper / x86-64 guest execution",
-            "the host mapper reserves, loads and protects the image; the interpreter covers a \
-             documented x86-64 subset, and PE IAT binding and base relocations are still missing",
+            "the host mapper reserves, loads and protects the image; relocations and a \
+             provider-backed IAT bind, TLS/TEB slots are installed, and the interpreter covers a \
+             documented x86-64/SSE/AVX-128 subset. Remaining gaps are listed per import",
         ),
         (
             Readiness::Partial,
             "Xbox GDK HLE (xgameruntime, xmem, d3d12_xs, ...)",
-            "xgameruntime state and an xmem-hosted heap exist; d3d12_xs refuses device creation \
-             with a structured reason instead of faking one",
+            "xgameruntime state and an xmem-hosted heap exist; Windows CRT/API-set providers cover \
+             only the exports named in docs/xbox-import-dispatch.md. d3d12_xs refuses device \
+             creation with a structured reason instead of faking one",
         ),
         (
             Readiness::Partial,

@@ -10,8 +10,9 @@ that GTA VI runs.
 > guest / 16 KiB host page boundary, refusing a host page that would be writable and executable.
 > The read-only plan below is still the input to that mapper. See
 > `docs/elvora-xbox-runtime.md` for the mapper, the x86-64 interpreter subset, the GDK HLE
-> modules, the graphics boundary and the remaining gaps. No `GTA6` folder exists in this workspace, so no retail title image was mapped or
-executed during this pass.
+> modules, the graphics boundary and the remaining gaps. The retail package is present at
+> `/Volumes/T7 Shield/PS5/GTA6`; it was mapped and executed read-only through CRT initialisation,
+> not to playability. See `docs/gta6-runtime-status.md` for the current staged evidence.
 >
 > **Update (2026-12-01):** the loaded runtime path now uses one `GuestSpace` for image, TLS,
 > thread stacks and an 8 MiB GDK heap. `XMemVirtualAlloc` returns guest-dereferenceable addresses,
@@ -87,4 +88,5 @@ and emulate the finer granularity.
 4. Add Metal shared buffers and fences only after the guest synchronization model is represented.
    There is no `MTLDevice` or GPU resource allocator yet, so no CPU/GPU memory path is claimed.
 5. Run the plan and startup trace against the actual GTA VI files and record each completed stage;
-   do not infer playability from a parsed header. No retail image is present in this workspace.
+   do not infer playability from a parsed header. The real image is now exercised through CRT
+   initialisation and stops in an unsignaled CRT initialization wait; it has not reached a frame.

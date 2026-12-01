@@ -19,12 +19,13 @@ use crate::gdk::{self, Gdk, GdkStatus};
 use crate::imports::{ImportReport, ImportStatus};
 use crate::loader::LoadedXbox;
 use crate::threads::ThreadMemory;
+use crate::tls::TlsLayout;
 use arcane_cpu::{CpuError, GuestState, HostCall, Interpreter, Memory};
 use arcane_mem::{Protection, RegionKind};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Registers that carry the first four Microsoft x64 arguments: RCX, RDX, R8, R9.
@@ -48,6 +49,8 @@ pub struct DispatchEntry {
 pub struct DispatchReport {
     pub entries: Vec<DispatchEntry>,
     pub registered: usize,
+    /// Unresolved imports installed as explicit diagnostic probes.
+    pub probes: usize,
     pub skipped: usize,
 }
 
@@ -65,6 +68,9 @@ impl DispatchReport {
             "dispatch: {} handler(s) registered, {} import(s) without a handler",
             self.registered, self.skipped
         );
+        if self.probes > 0 {
+            let _ = writeln!(out, "  {} diagnostic probe(s)", self.probes);
+        }
         for entry in &self.entries {
             match entry.token {
                 Some(token) if entry.registered => {
@@ -100,6 +106,45 @@ struct GdkImport {
     function: String,
     gdk: Arc<Mutex<Gdk>>,
     runtime: Option<Arc<ThreadRuntime>>,
+    routes: Arc<Vec<Route>>,
+}
+
+/// A diagnostic token for an unresolved import. It never returns a value: reaching it stops the
+/// guest with the import's identity and the guest return address, which is more useful than a
+/// silent zero and cannot be mistaken for a working binding.
+struct ProbeImport {
+    module: String,
+    function: String,
+}
+
+impl fmt::Debug for ProbeImport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProbeImport")
+            .field("module", &self.module)
+            .field("function", &self.function)
+            .finish()
+    }
+}
+
+impl HostCall for ProbeImport {
+    fn call(&mut self, token: u64, _state: &mut GuestState) -> Result<(), CpuError> {
+        Err(CpuError::Host(format!(
+            "unresolved import {}!{} (probe token 0x{token:x})",
+            self.module, self.function
+        )))
+    }
+
+    fn call_with_memory(
+        &mut self,
+        token: u64,
+        state: &mut GuestState,
+        _memory: &mut dyn Memory,
+    ) -> Result<(), CpuError> {
+        Err(CpuError::Host(format!(
+            "unresolved import {}!{} (probe token 0x{token:x}, guest return 0x{:x})",
+            self.module, self.function, state.rip
+        )))
+    }
 }
 
 impl fmt::Debug for GdkImport {
@@ -129,6 +174,9 @@ impl HostCall for GdkImport {
         let mut arguments = [0_u64; 8];
         for (index, slot) in arguments.iter_mut().take(count.min(8)).enumerate() {
             *slot = read_argument(memory, state, index)?;
+        }
+        if matches!(self.function.as_str(), "_initterm" | "_initterm_e") {
+            return self.initterm(state, memory, &arguments[..count]);
         }
         if let Some(runtime) = &self.runtime {
             if is_thread_export(&self.module, &self.function) {
@@ -162,6 +210,183 @@ impl HostCall for GdkImport {
                     self.module, self.function
                 )))
             }
+        }
+    }
+}
+
+impl GdkImport {
+    /// Runs a CRT initializer table. Windows passes two pointers to an array of function
+    /// pointers; each non-null initializer runs on the guest stack, and `_initterm_e` returns the
+    /// first non-zero callback result. The table and the stack are guest memory and are validated
+    /// before use; malformed tables stop execution instead of walking arbitrary memory.
+    fn initterm(
+        &self,
+        state: &mut GuestState,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(), CpuError> {
+        const MAX_INITIALIZERS: u64 = 4096;
+        const INITIALIZER_LIMIT: u64 = 10_000_000;
+        let begin = arguments.first().copied().unwrap_or(0);
+        let end = arguments.get(1).copied().unwrap_or(0);
+        if end < begin || (end - begin) % 8 != 0 {
+            return Err(CpuError::Host(format!(
+                "{}: initializer table 0x{begin:x}..0x{end:x} is not an aligned pointer array",
+                self.function
+            )));
+        }
+        let count = (end - begin) / 8;
+        if count > MAX_INITIALIZERS {
+            return Err(CpuError::Host(format!(
+                "{}: initializer table has {count} entries",
+                self.function
+            )));
+        }
+        let shared = memory.shared_space().ok_or_else(|| {
+            CpuError::Host(format!(
+                "{} needs a shared guest space for its initializer stack",
+                self.function
+            ))
+        })?;
+        let sentinel = shared
+            .with(|space| {
+                space.allocate(
+                    arcane_mem::GUEST_PAGE,
+                    arcane_mem::GUEST_PAGE,
+                    Protection::ReadWrite,
+                    RegionKind::Stub,
+                    "crt initializer return",
+                )
+            })
+            .map_err(|error| CpuError::Host(format!("cannot lock the guest space: {error}")))?
+            .map_err(|error| {
+                CpuError::Host(format!("cannot allocate a CRT return page: {error}"))
+            })?;
+        let prepared = shared.with(|space| -> Result<(), String> {
+            space
+                .write(sentinel.start, &[0xf4])
+                .map_err(|error| error.to_string())?;
+            space
+                .protect(sentinel.start, sentinel.len, Protection::ReadExecute)
+                .map_err(|error| error.to_string())
+        });
+        if let Err(error) = prepared {
+            let _ = shared.with(|space| space.unmap(sentinel.start));
+            return Err(CpuError::Host(format!(
+                "{}: cannot prepare the return page: {error}",
+                self.function
+            )));
+        }
+
+        let mut outcome = Ok(());
+        let mut result_code = 0_u32;
+        for index in 0..count {
+            let pointer_address = begin + index * 8;
+            let mut raw = [0_u8; 8];
+            if let Err(error) = memory.read(pointer_address, &mut raw) {
+                outcome = Err(CpuError::Host(format!(
+                    "{}: cannot read initializer {} at 0x{pointer_address:x}: {error}",
+                    self.function, index
+                )));
+                break;
+            }
+            let callback = u64::from_le_bytes(raw);
+            if callback == 0 {
+                continue;
+            }
+            // `execute_state` pops the host stub's return address before entering this handler,
+            // so RSP here is either 0 or 8 modulo 16 depending on how the host stub was reached.
+            // A nested guest call must enter the initializer at RSP % 16 == 8, exactly as a real
+            // `call` would. Choose the slot below the current stack that satisfies that contract;
+            // both choices preserve the caller's live frame.
+            let return_slot = match initializer_return_slot(state.rsp()) {
+                Ok(slot) => slot,
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            };
+            if let Err(error) = memory.write(return_slot, &sentinel.start.to_le_bytes()) {
+                outcome = Err(CpuError::Host(format!(
+                    "{}: cannot write the return address at 0x{return_slot:x}: {error}",
+                    self.function
+                )));
+                break;
+            }
+            let mut child = GuestState::at(callback);
+            child.registers[GuestState::RSP] = return_slot;
+            child.gs_base = state.gs_base;
+            let mut interpreter = Interpreter::new()
+                .with_instruction_limit(INITIALIZER_LIMIT)
+                .with_gs_base(state.gs_base);
+            register_routes(
+                &mut interpreter,
+                &self.routes,
+                &self.gdk,
+                self.runtime.as_ref(),
+            );
+            match interpreter.execute_state(memory, child) {
+                Ok(run) => {
+                    let result = run.state.rax() as u32;
+                    if self.function == "_initterm_e" && result != 0 {
+                        result_code = result;
+                        break;
+                    }
+                }
+                Err(error) => {
+                    outcome = Err(CpuError::Host(format!(
+                        "{}: initializer 0x{callback:x} stopped: {error}",
+                        self.function
+                    )));
+                    break;
+                }
+            }
+        }
+        let _ = shared.with(|space| space.unmap(sentinel.start));
+        outcome?;
+        if self.function == "_initterm_e" {
+            state.registers[GuestState::RAX] = u64::from(result_code);
+        }
+        Ok(())
+    }
+}
+
+fn initializer_return_slot(stack: u64) -> Result<u64, CpuError> {
+    let slot = if stack.is_multiple_of(16) {
+        stack.checked_sub(8)
+    } else {
+        stack.checked_sub(16)
+    };
+    slot.filter(|slot| slot % 16 == 8)
+        .ok_or_else(|| CpuError::Host("CRT initializer: the guest stack underflows".to_owned()))
+}
+
+fn register_routes(
+    interpreter: &mut Interpreter,
+    routes: &Arc<Vec<Route>>,
+    gdk: &Arc<Mutex<Gdk>>,
+    runtime: Option<&Arc<ThreadRuntime>>,
+) {
+    for route in routes.iter() {
+        if route.probe {
+            interpreter.register_host(
+                route.token,
+                Box::new(ProbeImport {
+                    module: route.module.clone(),
+                    function: route.function.clone(),
+                }),
+            );
+        } else {
+            interpreter.register_host(
+                route.token,
+                Box::new(GdkImport {
+                    module: route.module.clone(),
+                    function: route.function.clone(),
+                    gdk: Arc::clone(gdk),
+                    runtime: runtime.cloned(),
+                    routes: Arc::clone(routes),
+                }),
+            );
         }
     }
 }
@@ -203,7 +428,14 @@ impl XboxDispatch {
         loaded: &LoadedXbox,
         interpreter: &mut Interpreter,
     ) -> DispatchReport {
-        self.install_imports(&loaded.imports, interpreter)
+        if let Ok(mut gdk) = self.gdk.lock() {
+            gdk.set_image_base(loaded.image_base);
+        }
+        self.install_imports_with_tls(
+            &loaded.imports,
+            interpreter,
+            loaded.tls.as_ref().map(|tls| Arc::new(tls.clone())),
+        )
     }
 
     /// The same registration over an import report, so a caller can test it without an image.
@@ -211,6 +443,15 @@ impl XboxDispatch {
         &mut self,
         imports: &ImportReport,
         interpreter: &mut Interpreter,
+    ) -> DispatchReport {
+        self.install_imports_with_tls(imports, interpreter, None)
+    }
+
+    fn install_imports_with_tls(
+        &mut self,
+        imports: &ImportReport,
+        interpreter: &mut Interpreter,
+        tls: Option<Arc<TlsLayout>>,
     ) -> DispatchReport {
         let routes: Vec<Route> = imports
             .symbols
@@ -220,11 +461,12 @@ impl XboxDispatch {
                     module: symbol.module.clone(),
                     function: symbol.display_name(),
                     token,
+                    probe: symbol.probe,
                 })
             })
             .collect();
         let routes = Arc::new(routes);
-        let runtime = Arc::new(ThreadRuntime::new(Arc::clone(&routes)));
+        let runtime = Arc::new(ThreadRuntime::new(Arc::clone(&routes)).with_tls_layout(tls));
         let mut report = DispatchReport::default();
         for symbol in &imports.symbols {
             let function = symbol.display_name();
@@ -237,6 +479,7 @@ impl XboxDispatch {
                             function: function.clone(),
                             gdk: Arc::clone(&self.gdk),
                             runtime: Some(Arc::clone(&runtime)),
+                            routes: Arc::clone(&routes),
                         }),
                     );
                     report.registered += 1;
@@ -246,6 +489,23 @@ impl XboxDispatch {
                         token: Some(token),
                         registered: true,
                         detail: String::new(),
+                    });
+                }
+                (_, Some(token)) if symbol.probe => {
+                    interpreter.register_host(
+                        token,
+                        Box::new(ProbeImport {
+                            module: symbol.module.clone(),
+                            function: function.clone(),
+                        }),
+                    );
+                    report.probes += 1;
+                    report.entries.push(DispatchEntry {
+                        module: symbol.module.clone(),
+                        function,
+                        token: Some(token),
+                        registered: false,
+                        detail: "diagnostic probe for an unresolved import".to_owned(),
                     });
                 }
                 (status, token) => {
@@ -295,6 +555,7 @@ struct Route {
     module: String,
     function: String,
     token: u64,
+    probe: bool,
 }
 
 struct GuestThread {
@@ -302,6 +563,12 @@ struct GuestThread {
     done: Option<Receiver<Result<u64, String>>>,
     join: Option<std::thread::JoinHandle<()>>,
     finished: bool,
+}
+
+struct GuestEvent {
+    handle: u64,
+    manual: bool,
+    signaled: bool,
 }
 
 /// Host-backed guest threads and the handles the guest waits on.
@@ -314,7 +581,11 @@ struct ThreadRuntime {
     routes: Arc<Vec<Route>>,
     threads: Mutex<Vec<GuestThread>>,
     next_handle: AtomicU64,
+    next_event_handle: AtomicU64,
     next_id: AtomicU32,
+    events: Mutex<Vec<GuestEvent>>,
+    event_condition: Condvar,
+    tls: Option<Arc<TlsLayout>>,
 }
 
 impl ThreadRuntime {
@@ -323,8 +594,17 @@ impl ThreadRuntime {
             routes,
             threads: Mutex::new(Vec::new()),
             next_handle: AtomicU64::new(1),
+            next_event_handle: AtomicU64::new(0x1000),
             next_id: AtomicU32::new(2),
+            events: Mutex::new(Vec::new()),
+            event_condition: Condvar::new(),
+            tls: None,
         }
+    }
+
+    fn with_tls_layout(mut self, tls: Option<Arc<TlsLayout>>) -> Self {
+        self.tls = tls;
+        self
     }
 
     fn call(
@@ -336,7 +616,10 @@ impl ThreadRuntime {
     ) -> Result<u64, CpuError> {
         match function {
             "CreateThread" => self.create(arguments, memory, gdk),
-            "WaitForSingleObject" => self.wait(arguments),
+            "CreateEventW" | "CreateEventA" => self.create_event(arguments),
+            "SetEvent" => self.set_event(arguments),
+            "ResetEvent" => self.reset_event(arguments),
+            "WaitForSingleObject" | "WaitForSingleObjectEx" => self.wait(arguments),
             "CloseHandle" => self.close(arguments),
             "GetCurrentThreadId" => Ok(u64::from(CURRENT_THREAD_ID.with(std::cell::Cell::get))),
             "Sleep" => {
@@ -474,24 +757,74 @@ impl ThreadRuntime {
         let routes = Arc::clone(&self.routes);
         let gdk = Arc::clone(gdk);
         let shared_for_thread = Arc::clone(&shared);
+        let tls_layout = self.tls.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("guest-{id}"))
             .spawn(move || {
                 CURRENT_THREAD_ID.with(|current| current.set(id));
+                let prepared = tls_layout.map(|layout| {
+                    match shared_for_thread.with(|space| -> Result<_, String> {
+                        let block = layout
+                            .new_thread_block(space, "guest tls block")
+                            .map_err(|error| error.to_string())?;
+                        let slots = space
+                            .allocate(
+                                0x800,
+                                8,
+                                Protection::ReadWrite,
+                                RegionKind::Tls,
+                                "guest teb tls slots",
+                            )
+                            .map_err(|error| error.to_string())?;
+                        let teb = space
+                            .allocate(
+                                0x1000,
+                                0x1000,
+                                Protection::ReadWrite,
+                                RegionKind::Custom,
+                                "guest teb",
+                            )
+                            .map_err(|error| error.to_string())?;
+                        space
+                            .write_u64(teb.start + 0x08, stack.start + stack.len)
+                            .map_err(|error| error.to_string())?;
+                        space
+                            .write_u64(teb.start + 0x10, stack.start)
+                            .map_err(|error| error.to_string())?;
+                        space
+                            .write_u64(teb.start + 0x30, teb.start)
+                            .map_err(|error| error.to_string())?;
+                        space
+                            .write_u64(teb.start + 0x58, slots.start)
+                            .map_err(|error| error.to_string())?;
+                        let slot = slots.start + u64::from(layout.index) * 8;
+                        if slot >= slots.start + slots.len {
+                            return Err(
+                                "the guest TLS index does not fit its TEB slot array".to_owned()
+                            );
+                        }
+                        space
+                            .write_u64(slot, block.start)
+                            .map_err(|error| error.to_string())?;
+                        Ok((teb, slots, block))
+                    }) {
+                        Ok(result) => result,
+                        Err(error) => Err(format!("cannot lock the guest space: {error}")),
+                    }
+                });
+                let (gs_base, tls_regions) = match prepared {
+                    Some(Ok((teb, slots, block))) => (teb.start, Some((teb, slots, block))),
+                    Some(Err(error)) => {
+                        let _ = sender.send(Err(format!("cannot prepare thread TEB/TLS: {error}")));
+                        return;
+                    }
+                    None => (0, None),
+                };
                 let mut interpreter = Interpreter::new()
                     .with_instruction_limit(THREAD_INSTRUCTION_LIMIT)
-                    .with_stack_top(entry_rsp);
-                for route in routes.iter() {
-                    interpreter.register_host(
-                        route.token,
-                        Box::new(GdkImport {
-                            module: route.module.clone(),
-                            function: route.function.clone(),
-                            gdk: Arc::clone(&gdk),
-                            runtime: Some(Arc::clone(&runtime_for_thread)),
-                        }),
-                    );
-                }
+                    .with_stack_top(entry_rsp)
+                    .with_gs_base(gs_base);
+                register_routes(&mut interpreter, &routes, &gdk, Some(&runtime_for_thread));
                 let mut state = GuestState::at(start);
                 state.registers[GuestState::RCX] = parameter;
                 state.registers[GuestState::RSP] = entry_rsp;
@@ -503,6 +836,13 @@ impl ThreadRuntime {
                     let _ = space.unmap(sentinel.start);
                     space.unmap(stack.start)
                 });
+                if let Some((teb, slots, block)) = tls_regions {
+                    let _ = shared_for_thread.with(|space| {
+                        let _ = space.unmap(teb.start);
+                        let _ = space.unmap(slots.start);
+                        let _ = space.unmap(block.start);
+                    });
+                }
                 let _ = sender.send(outcome);
             });
 
@@ -532,6 +872,15 @@ impl ThreadRuntime {
         let handle = arguments.first().copied().unwrap_or(0);
         // WaitForSingleObject's timeout is a DWORD; INFINITE is 0xffff_ffff in that width.
         let timeout = arguments.get(1).copied().unwrap_or(INFINITE) as u32;
+        let is_thread = self
+            .threads
+            .lock()
+            .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?
+            .iter()
+            .any(|record| record.handle == handle);
+        if !is_thread {
+            return self.wait_event(handle, timeout);
+        }
         let (receiver, join) = {
             let mut threads = self
                 .threads
@@ -597,7 +946,16 @@ impl ThreadRuntime {
             .lock()
             .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?;
         let Some(index) = threads.iter().position(|record| record.handle == handle) else {
-            return Ok(0);
+            drop(threads);
+            let mut events = self
+                .events
+                .lock()
+                .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?;
+            let Some(index) = events.iter().position(|event| event.handle == handle) else {
+                return Ok(0);
+            };
+            events.remove(index);
+            return Ok(1);
         };
         let record = threads.remove(index);
         if let Some(join) = record.join {
@@ -607,26 +965,148 @@ impl ThreadRuntime {
         }
         Ok(1)
     }
+
+    fn create_event(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        if arguments.get(3).copied().unwrap_or(0) != 0 {
+            return Err(CpuError::Host(
+                "kernel32!CreateEventW: named events are not implemented".to_owned(),
+            ));
+        }
+        let manual = arguments.get(1).copied().unwrap_or(0) != 0;
+        let signaled = arguments.get(2).copied().unwrap_or(0) != 0;
+        let handle = self.next_event_handle.fetch_add(1, Ordering::Relaxed);
+        self.events
+            .lock()
+            .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?
+            .push(GuestEvent {
+                handle,
+                manual,
+                signaled,
+            });
+        Ok(handle)
+    }
+
+    fn wait_event(&self, handle: u64, timeout: u32) -> Result<u64, CpuError> {
+        let mut events = self
+            .events
+            .lock()
+            .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?;
+        let deadline = (u64::from(timeout) != INFINITE)
+            .then(|| std::time::Instant::now() + Duration::from_millis(u64::from(timeout)));
+        loop {
+            let event = events
+                .iter_mut()
+                .find(|event| event.handle == handle)
+                .ok_or_else(|| {
+                    CpuError::Host(format!("WaitForSingleObject: handle {handle} is not open"))
+                })?;
+            if event.signaled {
+                if !event.manual {
+                    event.signaled = false;
+                }
+                return Ok(WAIT_OBJECT_0);
+            }
+            let Some(deadline) = deadline else {
+                events = self
+                    .event_condition
+                    .wait(events)
+                    .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?;
+                continue;
+            };
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Ok(WAIT_TIMEOUT);
+            }
+            let (next, timed_out) = self
+                .event_condition
+                .wait_timeout(events, deadline.saturating_duration_since(now))
+                .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?;
+            events = next;
+            if timed_out.timed_out() && std::time::Instant::now() >= deadline {
+                return Ok(WAIT_TIMEOUT);
+            }
+        }
+    }
+
+    fn set_event(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let mut events = self
+            .events
+            .lock()
+            .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?;
+        let Some(event) = events.iter_mut().find(|event| event.handle == handle) else {
+            return Ok(0);
+        };
+        event.signaled = true;
+        self.event_condition.notify_all();
+        Ok(1)
+    }
+
+    fn reset_event(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let mut events = self
+            .events
+            .lock()
+            .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?;
+        let Some(event) = events.iter_mut().find(|event| event.handle == handle) else {
+            return Ok(0);
+        };
+        event.signaled = false;
+        Ok(1)
+    }
 }
 
 /// Whether `function` is one of the kernel32 thread exports this runtime implements.
 pub fn is_thread_export(module: &str, function: &str) -> bool {
-    gdk::normalize_module(module) == "kernel32"
+    let module = gdk::normalize_module(module);
+    (module == "kernel32"
+        || module.starts_with("api-ms-win-core-synch-")
+        || module.starts_with("api-ms-win-core-processthreads-")
+        || module.starts_with("api-ms-win-core-handle-"))
         && matches!(
             function,
-            "CreateThread" | "WaitForSingleObject" | "CloseHandle" | "GetCurrentThreadId" | "Sleep"
+            "CreateThread"
+                | "CreateEventW"
+                | "CreateEventA"
+                | "SetEvent"
+                | "ResetEvent"
+                | "WaitForSingleObject"
+                | "WaitForSingleObjectEx"
+                | "CloseHandle"
+                | "GetCurrentThreadId"
+                | "Sleep"
         )
 }
 
 /// How many arguments an export takes, so only real arguments are read from the stack.
 pub fn argument_count(module: &str, function: &str) -> usize {
+    if is_thread_export(module, function) {
+        return match function {
+            "CreateThread" => 6,
+            "CreateEventW" | "CreateEventA" => 4,
+            "SetEvent" | "ResetEvent" => 1,
+            "WaitForSingleObject" => 2,
+            "WaitForSingleObjectEx" => 3,
+            "CloseHandle" | "Sleep" => 1,
+            "GetCurrentThreadId" => 0,
+            _ => 0,
+        };
+    }
+    if crate::windows::is_module(module) {
+        if let Some(count) = crate::windows::argument_count(function) {
+            return count;
+        }
+    }
     match (gdk::normalize_module(module).as_str(), function) {
         ("xmem", "XMemVirtualAlloc") => 4,
         ("xmem", "XMemVirtualFree") => 3,
         ("xmem", "XMemGetStats") => 1,
         ("xgameruntime", "XGameGetXboxTitleId") => 1,
         ("kernel32", "CreateThread") => 6,
+        ("kernel32", "CreateEventW") | ("kernel32", "CreateEventA") => 4,
+        ("kernel32", "SetEvent") | ("kernel32", "ResetEvent") => 1,
         ("kernel32", "WaitForSingleObject") => 2,
+        ("kernel32", "WaitForSingleObjectEx") => 3,
         ("kernel32", "CloseHandle") => 1,
         ("kernel32", "GetCurrentThreadId") => 0,
         ("kernel32", "Sleep") => 1,
@@ -705,6 +1185,7 @@ mod tests {
             ordinal: None,
             slot: 0x1000,
             token,
+            probe: false,
             status: if token.is_some() {
                 ImportStatus::Bound
             } else {
@@ -723,12 +1204,13 @@ mod tests {
                 .collect(),
             bound: symbols
                 .iter()
-                .filter(|symbol| symbol.token.is_some())
+                .filter(|symbol| !symbol.probe && symbol.token.is_some())
                 .count(),
             unresolved: symbols
                 .iter()
-                .filter(|symbol| symbol.token.is_none())
+                .filter(|symbol| symbol.token.is_none() || symbol.probe)
                 .count(),
+            probes: symbols.iter().filter(|symbol| symbol.probe).count(),
             symbols,
             truncated: false,
         }
@@ -783,6 +1265,7 @@ mod tests {
             function: "XGameGetXboxTitleId".to_owned(),
             gdk: dispatch.gdk(),
             runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
         };
         handler
             .call_with_memory(0x1_5000_0000, &mut state, &mut memory)
@@ -801,6 +1284,7 @@ mod tests {
             function: "XGameGetXboxTitleId".to_owned(),
             gdk: Arc::new(Mutex::new(gdk())),
             runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
         };
         let error = handler
             .call_with_memory(0, &mut state, &mut memory)
@@ -818,6 +1302,7 @@ mod tests {
             function: "D3D12XCreateDevice".to_owned(),
             gdk: Arc::new(Mutex::new(gdk())),
             runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
         };
         let error = handler
             .call_with_memory(0, &mut state, &mut memory)
@@ -848,6 +1333,132 @@ mod tests {
             read_argument(&memory, &state, 4).expect("fifth argument"),
             0x55
         );
+    }
+
+    #[test]
+    fn api_set_thread_aliases_resolve_with_their_microsoft_argument_counts() {
+        for (module, function, arguments) in [
+            (
+                "api-ms-win-core-processthreads-l1-1-0.dll",
+                "CreateThread",
+                6,
+            ),
+            ("api-ms-win-core-handle-l1-1-0.dll", "CloseHandle", 1),
+            ("api-ms-win-core-synch-l1-1-0.dll", "WaitForSingleObject", 2),
+            ("api-ms-win-core-synch-l1-2-0.dll", "Sleep", 1),
+        ] {
+            assert!(is_thread_export(module, function), "{module}!{function}");
+            assert_eq!(argument_count(module, function), arguments);
+            crate::gdk::resolve_export(module, function).expect("alias must bind");
+        }
+    }
+
+    #[test]
+    fn a_crt_initializer_enters_at_rsp_mod_16_equal_8() {
+        for stack in [0x1000_u64, 0xff8] {
+            let slot = initializer_return_slot(stack).expect("valid stack");
+            assert_eq!(slot % 16, 8, "stack 0x{stack:x}");
+            assert!(slot < stack);
+        }
+    }
+
+    #[test]
+    fn initterm_e_runs_a_guest_initializer_and_returns_its_nonzero_result() {
+        let _guard = crate::loader::tests::SPACE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (path, _) = crate::loader::tests::write_fixture();
+        let mut bytes = crate::loader::tests::fixture();
+        // .text callback: mov eax, 9; ret.
+        bytes[0x200..0x206].copy_from_slice(&[0xb8, 9, 0, 0, 0, 0xc3]);
+        std::fs::write(&path, &bytes).expect("write fixture");
+        let mut loaded = crate::loader::load_path(&path, crate::loader::LoadOptions::default())
+            .expect("load fixture");
+        let table = loaded.image_base + 0x2800;
+        loaded
+            .write(table, &(loaded.image_base + 0x1000).to_le_bytes())
+            .expect("callback pointer");
+        let mut handler = GdkImport {
+            module: "api-ms-win-crt-runtime-l1-1-0.dll".to_owned(),
+            function: "_initterm_e".to_owned(),
+            gdk: Arc::new(Mutex::new(gdk())),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        let mut state = GuestState::at(0x1000);
+        state.registers[GuestState::RSP] = loaded.heap.start + 0x800;
+        state.registers[GuestState::RCX] = table;
+        state.registers[GuestState::RDX] = table + 8;
+        handler
+            .call_with_memory(0, &mut state, &mut loaded)
+            .expect("_initterm_e");
+        assert_eq!(state.rax(), 9);
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn api_set_synch_exports_create_signal_reset_and_time_out_real_events() {
+        let runtime = Arc::new(ThreadRuntime::new(Arc::new(Vec::<Route>::new())));
+        let gdk = Arc::new(Mutex::new(gdk()));
+        let routes = Arc::new(Vec::<Route>::new());
+        let mut memory = Bytes(vec![0_u8; 0x100]);
+        let mut state = GuestState::at(0x1000);
+        state.registers[GuestState::RCX] = 0; // attributes
+        state.registers[GuestState::RDX] = 0; // auto-reset
+        state.registers[GuestState::R8] = 0; // initially unsignaled
+        state.registers[GuestState::R9] = 0; // unnamed
+        let module = "api-ms-win-core-synch-l1-1-0.dll";
+        let mut create = GdkImport {
+            module: module.to_owned(),
+            function: "CreateEventW".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: Some(Arc::clone(&runtime)),
+            routes: Arc::clone(&routes),
+        };
+        create
+            .call_with_memory(0, &mut state, &mut memory)
+            .expect("CreateEventW");
+        let handle = state.rax();
+        assert_ne!(handle, 0);
+        let mut set = GdkImport {
+            module: module.to_owned(),
+            function: "SetEvent".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: Some(Arc::clone(&runtime)),
+            routes: Arc::clone(&routes),
+        };
+        state.registers[GuestState::RCX] = handle;
+        set.call_with_memory(0, &mut state, &mut memory)
+            .expect("SetEvent");
+        assert_eq!(state.rax(), 1);
+        state.registers[GuestState::RCX] = handle;
+        state.registers[GuestState::RDX] = 0;
+        let mut wait = GdkImport {
+            module: module.to_owned(),
+            function: "WaitForSingleObject".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: Some(Arc::clone(&runtime)),
+            routes: Arc::clone(&routes),
+        };
+        wait.call_with_memory(0, &mut state, &mut memory)
+            .expect("WaitForSingleObject");
+        assert_eq!(state.rax(), WAIT_OBJECT_0);
+        let mut reset = GdkImport {
+            module: module.to_owned(),
+            function: "ResetEvent".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: Some(Arc::clone(&runtime)),
+            routes,
+        };
+        state.registers[GuestState::RCX] = handle;
+        reset
+            .call_with_memory(0, &mut state, &mut memory)
+            .expect("ResetEvent");
+        state.registers[GuestState::RCX] = handle;
+        state.registers[GuestState::RDX] = 0;
+        wait.call_with_memory(0, &mut state, &mut memory)
+            .expect("timed wait");
+        assert_eq!(state.rax(), WAIT_TIMEOUT);
     }
 
     /// The GDK heap is inside the loaded guest space: an `XMemVirtualAlloc` result can be written
@@ -942,11 +1553,13 @@ mod tests {
         const BASE: u64 = 0x1_6000_0000;
 
         let mut space = GuestSpace::reserve(BASE, 0x40_0000).expect("reserve");
-        // 0x00: mov [rcx], rsp; and qword [rcx], 0xf; mov qword [rcx+8], 0x99; hlt
+        // 0x00: mov rax, gs:[0x58]; mov [rcx+0x10], rax; mov [rcx], rsp; and qword [rcx], 0xf;
+        //      mov qword [rcx+8], 0x99; hlt
         // 0x10: mov rax, [rcx]; test rax, rax; jz 0x10; hlt
         let code = [
-            0x48, 0x89, 0x21, 0x48, 0x83, 0x21, 0x0f, 0x48, 0xc7, 0x41, 0x08, 0x99, 0x00, 0x00,
-            0x00, 0xf4, 0x48, 0x8b, 0x01, 0x48, 0x85, 0xc0, 0x74, 0xf8, 0xf4,
+            0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x89, 0x41, 0x10, 0x48,
+            0x89, 0x21, 0x48, 0x83, 0x21, 0x0f, 0x48, 0xc7, 0x41, 0x08, 0x99, 0x00, 0x00, 0x00,
+            0xf4, 0x48, 0x8b, 0x01, 0x48, 0x85, 0xc0, 0x74, 0xf8, 0xf4,
         ];
         space
             .map(
@@ -986,12 +1599,41 @@ mod tests {
             crate::gdk::HEAP_GUEST_BASE,
             0x1_0000,
         )));
-        let runtime = Arc::new(ThreadRuntime::new(Arc::new(Vec::<Route>::new())));
+        let template = shared
+            .with(|space| {
+                space.allocate(
+                    16,
+                    16,
+                    Protection::ReadWrite,
+                    RegionKind::Tls,
+                    "thread tls template",
+                )
+            })
+            .expect("space")
+            .expect("template");
+        shared
+            .with(|space| space.write(template.start, b"TLS\0"))
+            .expect("space")
+            .expect("template bytes");
+        let runtime = Arc::new(
+            ThreadRuntime::new(Arc::new(Vec::<Route>::new())).with_tls_layout(Some(Arc::new(
+                TlsLayout {
+                    template,
+                    template_len: 4,
+                    zero_fill: 0,
+                    index: 0,
+                    index_slot: 0,
+                    index_allocated: false,
+                    callbacks: Vec::new(),
+                },
+            ))),
+        );
         let mut create = GdkImport {
             module: "kernel32.dll".to_owned(),
             function: "CreateThread".to_owned(),
             gdk: Arc::clone(&gdk),
             runtime: Some(Arc::clone(&runtime)),
+            routes: Arc::new(Vec::<Route>::new()),
         };
         let mut create_state = GuestState::at(0x1000);
         create_state.registers[GuestState::RSP] = scratch;
@@ -1018,6 +1660,7 @@ mod tests {
             function: "WaitForSingleObject".to_owned(),
             gdk: Arc::clone(&gdk),
             runtime: Some(Arc::clone(&runtime)),
+            routes: Arc::new(Vec::<Route>::new()),
         };
         let mut wait_state = GuestState::at(0x1000);
         wait_state.registers[GuestState::RCX] = handle;
@@ -1025,7 +1668,7 @@ mod tests {
         wait.call_with_memory(0, &mut wait_state, &mut memory)
             .expect("WaitForSingleObject");
         assert_eq!(wait_state.rax(), WAIT_OBJECT_0);
-        let mut written = [0_u8; 16];
+        let mut written = [0_u8; 24];
         memory.read(data.start, &mut written).expect("read result");
         assert_eq!(
             u64::from_le_bytes(written[..8].try_into().expect("alignment word")),
@@ -1033,8 +1676,13 @@ mod tests {
             "the start routine enters with RSP % 16 == 8, as after a call"
         );
         assert_eq!(
-            u64::from_le_bytes(written[8..].try_into().expect("payload word")),
+            u64::from_le_bytes(written[8..16].try_into().expect("payload word")),
             0x99
+        );
+        assert_ne!(
+            u64::from_le_bytes(written[16..24].try_into().expect("TEB TLS pointer")),
+            0,
+            "the worker reads a real gs:[0x58] TLS slot array"
         );
 
         let mut close = GdkImport {
@@ -1042,6 +1690,7 @@ mod tests {
             function: "CloseHandle".to_owned(),
             gdk: Arc::clone(&gdk),
             runtime: Some(Arc::clone(&runtime)),
+            routes: Arc::new(Vec::<Route>::new()),
         };
         let mut close_state = GuestState::at(0x1000);
         close_state.registers[GuestState::RCX] = handle;
@@ -1061,7 +1710,7 @@ mod tests {
         create_state.registers[GuestState::RSP] = scratch;
         create_state.registers[GuestState::RCX] = 0;
         create_state.registers[GuestState::RDX] = 0;
-        create_state.registers[GuestState::R8] = BASE + 0x10;
+        create_state.registers[GuestState::R8] = BASE + 0x1d;
         create_state.registers[GuestState::R9] = second_parameter;
         create
             .call_with_memory(0, &mut create_state, &mut memory)

@@ -20,11 +20,21 @@ use std::sync::{Mutex, OnceLock};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestState {
     pub registers: [u64; 16],
-    /// The sixteen 128-bit SSE registers, low 128 bits. AVX's upper halves are not modelled.
+    /// The sixteen 128-bit SSE registers, low 128 bits of each YMM register.
     pub xmm: [u128; 16],
+    /// The upper 128 bits of each YMM register. VEX.128 writes clear these halves, as AVX
+    /// requires; legacy SSE writes leave them unchanged.
+    pub ymm_high: [u128; 16],
     pub rip: u64,
     /// Arithmetic flags. See [`flags`].
     pub rflags: u64,
+    /// The 64-bit GS base used by `gs:` memory operands (the Windows TEB on x86-64).
+    pub gs_base: u64,
+    /// The segment override active for the instruction being decoded. This is a decoder detail,
+    /// reset at the start of every step; it is not architectural CPU state.
+    pub active_segment: Option<u8>,
+    /// The instruction carried a `lock` prefix. Reset at the start of every step.
+    pub lock_prefix: bool,
 }
 
 /// Named bits of [`GuestState::rflags`]. Only the flags the interpreter maintains are listed.
@@ -57,8 +67,12 @@ impl GuestState {
         Self {
             registers: [0; 16],
             xmm: [0; 16],
+            ymm_high: [0; 16],
             rip,
             rflags: flags::RESERVED,
+            gs_base: 0,
+            active_segment: None,
+            lock_prefix: false,
         }
     }
 
@@ -175,6 +189,7 @@ pub struct Interpreter {
     stack_top: Option<u64>,
     hosts: HashMap<u64, Box<dyn HostCall>>,
     tsc: VirtualTsc,
+    gs_base: u64,
 }
 
 /// A monotonic virtual timestamp counter shared by every interpreter in the process, so guest
@@ -189,6 +204,12 @@ struct TscState {
 }
 
 static VIRTUAL_TSC: OnceLock<Mutex<TscState>> = OnceLock::new();
+
+/// Serialises locked guest read-modify-write operations across every interpreter in the process.
+/// A single interpreter is already serial, but guest threads have their own interpreters over the
+/// same shared guest space. Non-locked accesses are not made atomic by this guard; x86 only
+/// promises atomicity for the locked operations themselves.
+static ATOMIC_GUEST_LOCK: Mutex<()> = Mutex::new(());
 
 impl VirtualTsc {
     fn next(&mut self) -> u64 {
@@ -214,6 +235,7 @@ impl Interpreter {
             stack_top: None,
             hosts: HashMap::new(),
             tsc: VirtualTsc,
+            gs_base: 0,
         }
     }
 
@@ -230,6 +252,18 @@ impl Interpreter {
         self
     }
 
+    /// Sets the guest GS base for every run. Windows x64 code reads its TEB through `gs:`; a
+    /// base of zero is the default for tests and non-Windows guests.
+    pub fn with_gs_base(mut self, gs_base: u64) -> Self {
+        self.gs_base = gs_base;
+        self
+    }
+
+    /// Sets the guest GS base for a caller that reuses one interpreter across callbacks.
+    pub fn set_gs_base(&mut self, gs_base: u64) {
+        self.gs_base = gs_base;
+    }
+
     /// Makes a guest call to `token` dispatch to `host`.
     pub fn register_host(&mut self, token: u64, host: Box<dyn HostCall>) {
         self.hosts.insert(token, host);
@@ -239,6 +273,7 @@ impl Interpreter {
     /// uncommitted address, or the instruction budget runs out.
     pub fn execute(&mut self, memory: &mut dyn Memory, entry: u64) -> Result<RunResult, CpuError> {
         let mut state = GuestState::at(entry);
+        state.gs_base = self.gs_base;
         if let Some(stack_top) = self.stack_top {
             state.registers[GuestState::RSP] = stack_top;
         }
@@ -253,6 +288,7 @@ impl Interpreter {
         mut state: GuestState,
     ) -> Result<RunResult, CpuError> {
         let mut executed = 0_u64;
+        state.gs_base = self.gs_base;
         loop {
             if let Some(limit) = self.max_instructions {
                 if executed >= limit {
@@ -284,6 +320,8 @@ impl Interpreter {
 
     fn step(&mut self, memory: &mut dyn Memory, state: &mut GuestState) -> Result<Step, CpuError> {
         let start = state.rip;
+        state.active_segment = None;
+        state.lock_prefix = false;
         let mut cursor = Cursor::new(start);
         let mut rex = 0_u8;
         let mut rex_present = false;
@@ -327,16 +365,17 @@ impl Interpreter {
         // A 16-bit operand size changes register semantics the interpreter does not model, except
         // for the string operations where it selects the element width. 0F instructions decide
         // for themselves whether 66 names a real SSE2 form.
-        if operand_override && opcode != 0x90 && opcode != 0x0f && !string_opcode {
+        if operand_override && opcode != 0x90 && opcode != 0x0f && opcode != 0xc7 && !string_opcode
+        {
             return Err(CpuError::Unsupported { rip: start, opcode });
         }
         if repeat.is_some() && !string_opcode && opcode != 0x0f {
             return Err(CpuError::Unsupported { rip: start, opcode });
         }
-        // There is no segment model or locked read-modify-write, and the string path rejects
-        // segment/address overrides itself. Ignoring any of these would silently change which
-        // memory is accessed or imply an atomic update that did not happen.
-        if lock_prefix {
+        // Only the instructions with a verified atomic form accept `lock`. Everything else is a
+        // hard error, not a silently non-atomic update.
+        state.lock_prefix = lock_prefix;
+        if lock_prefix && opcode != 0x0f {
             return Err(CpuError::Unsupported {
                 rip: start,
                 opcode: 0xf0,
@@ -344,17 +383,41 @@ impl Interpreter {
         }
         if !string_opcode {
             if let Some(prefix) = override_prefix {
-                return Err(CpuError::Unsupported {
-                    rip: start,
-                    opcode: prefix,
-                });
+                if prefix == 0x65 {
+                    state.active_segment = Some(prefix);
+                } else {
+                    return Err(CpuError::Unsupported {
+                        rip: start,
+                        opcode: prefix,
+                    });
+                }
             }
         }
 
-        let size = if rex & 0x08 != 0 { 8 } else { 4 };
+        let size = if operand_override {
+            2
+        } else if rex & 0x08 != 0 {
+            8
+        } else {
+            4
+        };
 
         match opcode {
             0x90 => state.rip = cursor.address,
+            0xc4 | 0xc5 => {
+                execute_vex(
+                    memory,
+                    &mut cursor,
+                    state,
+                    opcode,
+                    start,
+                    rex_present,
+                    operand_override,
+                    repeat,
+                    lock_prefix,
+                )?;
+                state.rip = cursor.address;
+            }
             0xfc => {
                 state.rflags &= !flags::DF;
                 state.rip = cursor.address;
@@ -379,6 +442,15 @@ impl Interpreter {
             }
             0xf4 => return Ok(Step::Halt),
             0xc3 => state.rip = pop_u64(memory, state)?,
+            0xc2 => {
+                let extra = u64::from(cursor.u16(memory)?);
+                state.rip = pop_u64(memory, state)?;
+                state.registers[GuestState::RSP] = state.registers[GuestState::RSP]
+                    .checked_add(extra)
+                    .ok_or_else(|| {
+                        CpuError::Host("ret imm16 stack adjustment overflows".to_owned())
+                    })?;
+            }
             0x50..=0x57 => {
                 let index = (opcode & 7) | rex_extension(rex, 0x01);
                 push_u64(memory, state, state.registers[usize::from(index & 15)])?;
@@ -513,26 +585,34 @@ impl Interpreter {
                 let width = if opcode == 0xc6 { 1 } else { size };
                 let value = match width {
                     1 => u64::from(cursor.u8(memory)?),
+                    2 => u64::from(cursor.u16(memory)?),
                     4 => u64::from(cursor.u32(memory)?),
                     _ => cursor.u32(memory)? as i32 as i64 as u64,
                 };
                 write_operand(memory, decoded.operand, width, value, state, rex_present)?;
                 state.rip = cursor.address;
             }
-            0x01 | 0x03 | 0x09 | 0x0b | 0x11 | 0x13 | 0x19 | 0x1b | 0x21 | 0x23 | 0x29 | 0x2b
-            | 0x31 | 0x33 | 0x39 | 0x3b => {
+            0x00..=0x03
+            | 0x08..=0x0b
+            | 0x10..=0x13
+            | 0x18..=0x1b
+            | 0x20..=0x23
+            | 0x28..=0x2b
+            | 0x30..=0x33
+            | 0x38..=0x3b => {
                 let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
                 let operation = opcode >> 3;
+                let width = if opcode & 1 == 0 { 1 } else { size };
                 let (destination, source) = if opcode & 2 == 0 {
                     (decoded.operand, Operand::Register(decoded.reg))
                 } else {
                     (Operand::Register(decoded.reg), decoded.operand)
                 };
-                let left = read_operand(memory, destination, size, state, rex_present)?;
-                let right = read_operand(memory, source, size, state, rex_present)?;
-                let result = alu(operation, left, right, size, state);
+                let left = read_operand(memory, destination, width, state, rex_present)?;
+                let right = read_operand(memory, source, width, state, rex_present)?;
+                let result = alu(operation, left, right, width, state);
                 if operation != 7 {
-                    write_operand(memory, destination, size, result, state, rex_present)?;
+                    write_operand(memory, destination, width, result, state, rex_present)?;
                 }
                 state.rip = cursor.address;
             }
@@ -752,6 +832,12 @@ impl Interpreter {
             }
             0x0f => {
                 let second = cursor.u8(memory)?;
+                if lock_prefix && second != 0xb1 {
+                    return Err(CpuError::Unsupported {
+                        rip: start,
+                        opcode: 0xf0,
+                    });
+                }
                 // 66 and REP/F2/F3 change the meaning of most 0F forms. Only the verified SSE
                 // encodings (which inspect the exact combination themselves) and the 66-prefixed
                 // multi-byte NOP may carry them; every other form is rejected, not mis-decoded by
@@ -767,6 +853,48 @@ impl Interpreter {
                     });
                 }
                 match second {
+                    // CMPXCHG r/m32/64, r32/64. The lock form is the common spinlock primitive;
+                    // the guard makes the read/compare/write one atomic step for guest threads.
+                    0xb1 => {
+                        let _atomic = state.lock_prefix.then(|| {
+                            ATOMIC_GUEST_LOCK
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        });
+                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        if state.lock_prefix && matches!(decoded.operand, Operand::Register(_)) {
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: second,
+                            });
+                        }
+                        let value =
+                            read_operand(memory, decoded.operand, size, state, rex_present)?;
+                        let accumulator = read_register(state, 0, size, rex_present);
+                        // Compare flags, then write only on equality. Do not write RAX when the
+                        // comparison succeeds: the source operand is independent of the accumulator.
+                        let _ = alu(5, accumulator, value, size, state);
+                        if accumulator == value {
+                            let source = read_operand(
+                                memory,
+                                Operand::Register(decoded.reg),
+                                size,
+                                state,
+                                rex_present,
+                            )?;
+                            write_operand(
+                                memory,
+                                decoded.operand,
+                                size,
+                                source,
+                                state,
+                                rex_present,
+                            )?;
+                        } else {
+                            write_register(state, 0, size, value, rex_present);
+                        }
+                        state.rip = cursor.address;
+                    }
                     // SSE/SSE2 forms verified against the Intel encoding tables. The prefix
                     // combinations that would name a packed-double or scalar-single form this
                     // subset does not implement are rejected, not executed as their packed
@@ -870,6 +998,105 @@ impl Interpreter {
                             state,
                             rex_present,
                         )?;
+                        state.rip = cursor.address;
+                    }
+                    // BT/BTS/BTR/BTC r/m32/64, imm8. Group 8 sub-opcodes 4..7. The immediate
+                    // can address beyond one operand for a memory destination; that is part of
+                    // the instruction, not a decoder error.
+                    0xba => {
+                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        let operation = decoded.reg & 7;
+                        if !(4..=7).contains(&operation) {
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: second,
+                            });
+                        }
+                        let immediate = u64::from(cursor.u8(memory)?);
+                        let bits = u64::from(bit_count(size));
+                        let (operand, bit) = match decoded.operand {
+                            Operand::Memory(address) => {
+                                let word = immediate / bits;
+                                let offset =
+                                    word.checked_mul(u64::from(size)).ok_or_else(|| {
+                                        CpuError::Host(format!(
+                                            "bit test address overflows at 0x{address:x}"
+                                        ))
+                                    })?;
+                                let address = address.checked_add(offset).ok_or_else(|| {
+                                    CpuError::Host(format!(
+                                        "bit test address overflows at 0x{address:x}"
+                                    ))
+                                })?;
+                                (Operand::Memory(address), immediate % bits)
+                            }
+                            operand => (operand, immediate & (bits - 1)),
+                        };
+                        let value = read_operand(memory, operand, size, state, rex_present)?;
+                        let mask = 1_u64 << bit;
+                        state.rflags = (state.rflags & !flags::CF)
+                            | if value & mask != 0 { flags::CF } else { 0 };
+                        let updated = match operation {
+                            5 => Some(value | mask),
+                            6 => Some(value & !mask),
+                            7 => Some(value ^ mask),
+                            _ => None,
+                        };
+                        if let Some(updated) = updated {
+                            write_operand(memory, operand, size, updated, state, rex_present)?;
+                        }
+                        state.rip = cursor.address;
+                    }
+                    // BT/BTS/BTR/BTC r/m32/64, r32/64. The index is in ModR/M.reg; the base is
+                    // the r/m operand. A memory base is a bit string, so the index selects both a
+                    // word and a bit within it.
+                    0xa3 | 0xab | 0xb3 | 0xbb => {
+                        if state.lock_prefix {
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: second,
+                            });
+                        }
+                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        let index = read_operand(
+                            memory,
+                            Operand::Register(decoded.reg),
+                            size,
+                            state,
+                            rex_present,
+                        )?;
+                        let bits = u64::from(bit_count(size));
+                        let (operand, bit) = match decoded.operand {
+                            Operand::Memory(address) => {
+                                let word = index / bits;
+                                let offset =
+                                    word.checked_mul(u64::from(size)).ok_or_else(|| {
+                                        CpuError::Host(format!(
+                                            "bit test address overflows at 0x{address:x}"
+                                        ))
+                                    })?;
+                                let address = address.checked_add(offset).ok_or_else(|| {
+                                    CpuError::Host(format!(
+                                        "bit test address overflows at 0x{address:x}"
+                                    ))
+                                })?;
+                                (Operand::Memory(address), index % bits)
+                            }
+                            operand => (operand, index & (bits - 1)),
+                        };
+                        let value = read_operand(memory, operand, size, state, rex_present)?;
+                        let mask = 1_u64 << bit;
+                        state.rflags = (state.rflags & !flags::CF)
+                            | if value & mask != 0 { flags::CF } else { 0 };
+                        let updated = match second {
+                            0xab => Some(value | mask),
+                            0xb3 => Some(value & !mask),
+                            0xbb => Some(value ^ mask),
+                            _ => None,
+                        };
+                        if let Some(updated) = updated {
+                            write_operand(memory, operand, size, updated, state, rex_present)?;
+                        }
                         state.rip = cursor.address;
                     }
                     // CMOVcc r32/64, r/m32/64. The source is read unconditionally, as the
@@ -1063,6 +1290,10 @@ impl Cursor {
         Ok(self.bytes::<1>(memory)?[0])
     }
 
+    fn u16(&mut self, memory: &dyn Memory) -> Result<u16, CpuError> {
+        Ok(u16::from_le_bytes(self.bytes::<2>(memory)?))
+    }
+
     fn u32(&mut self, memory: &dyn Memory) -> Result<u32, CpuError> {
         Ok(u32::from_le_bytes(self.bytes::<4>(memory)?))
     }
@@ -1157,6 +1388,9 @@ fn decode_modrm(
         address = (cursor.address as i64).wrapping_add(displacement) as u64;
     } else {
         address = address.wrapping_add(displacement as u64);
+    }
+    if state.active_segment == Some(0x65) {
+        address = address.wrapping_add(state.gs_base);
     }
     Ok(Decoded {
         reg,
@@ -1293,9 +1527,63 @@ fn write_xmm_operand(
     }
 }
 
-/// Executes one verified SSE/SSE2 instruction and advances RIP. `66` selects movdqa/pxor;
-/// without it the same opcodes are movups/movaps/xorps/allps. Forms such as movupd, addpd,
-/// movss and ucomisd are not implemented and are reported rather than mistranslated.
+fn read_ymm_operand(
+    memory: &dyn Memory,
+    operand: Operand,
+    state: &GuestState,
+    aligned: bool,
+    start: u64,
+) -> Result<(u128, u128), CpuError> {
+    match operand {
+        Operand::Register(index) => {
+            let index = usize::from(index & 15);
+            Ok((state.xmm[index], state.ymm_high[index]))
+        }
+        Operand::Memory(address) => {
+            if aligned {
+                aligned_address(address, 32, start)?;
+            }
+            let mut bytes = [0_u8; 32];
+            memory.read(address, &mut bytes)?;
+            Ok((
+                u128::from_le_bytes(bytes[..16].try_into().expect("low")),
+                u128::from_le_bytes(bytes[16..].try_into().expect("high")),
+            ))
+        }
+    }
+}
+
+fn write_ymm_operand(
+    memory: &mut dyn Memory,
+    operand: Operand,
+    state: &mut GuestState,
+    aligned: bool,
+    start: u64,
+    value: (u128, u128),
+) -> Result<(), CpuError> {
+    match operand {
+        Operand::Register(index) => {
+            let index = usize::from(index & 15);
+            state.xmm[index] = value.0;
+            state.ymm_high[index] = value.1;
+            Ok(())
+        }
+        Operand::Memory(address) => {
+            if aligned {
+                aligned_address(address, 32, start)?;
+            }
+            let mut bytes = [0_u8; 32];
+            bytes[..16].copy_from_slice(&value.0.to_le_bytes());
+            bytes[16..].copy_from_slice(&value.1.to_le_bytes());
+            memory.write(address, &bytes)
+        }
+    }
+}
+
+/// Executes one verified SSE/SSE2 instruction and advances RIP. `66` selects movdqa/pxor, `F3`
+/// selects the unaligned movdqu forms, and without a prefix the same opcodes are
+/// movups/movaps/xorps/allps. Forms such as movupd, addpd, movss and ucomisd are not implemented
+/// and are reported rather than mistranslated.
 #[allow(clippy::too_many_arguments)]
 fn execute_sse(
     memory: &mut dyn Memory,
@@ -1308,7 +1596,10 @@ fn execute_sse(
     start: u64,
 ) -> Result<(), CpuError> {
     let packed_integer = matches!(second, 0x6f | 0x7f | 0xef);
-    if repeat.is_some() || packed_integer != operand_override {
+    let unaligned_move = repeat == Some(0xf3) && matches!(second, 0x6f | 0x7f);
+    if (repeat.is_some() && !unaligned_move)
+        || (!unaligned_move && packed_integer != operand_override)
+    {
         return Err(CpuError::Unsupported {
             rip: start,
             opcode: second,
@@ -1328,12 +1619,19 @@ fn execute_sse(
             write_xmm_operand(memory, decoded.operand, state, aligned, start, value)?;
         }
         0x6f => {
-            let value = read_xmm_operand(memory, decoded.operand, state, true, start)?;
+            let value = read_xmm_operand(memory, decoded.operand, state, !unaligned_move, start)?;
             write_xmm_operand(memory, register, state, false, start, value)?;
         }
         0x7f => {
             let value = state.xmm[usize::from(decoded.reg & 15)];
-            write_xmm_operand(memory, decoded.operand, state, true, start, value)?;
+            write_xmm_operand(
+                memory,
+                decoded.operand,
+                state,
+                !unaligned_move,
+                start,
+                value,
+            )?;
         }
         0x57 | 0xef => {
             let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
@@ -1389,6 +1687,213 @@ fn execute_sse(
         }
     }
     state.rip = cursor.address;
+    Ok(())
+}
+
+/// Executes the VEX-encoded 128-bit AVX forms used by static initializers. VEX.vvvv is the
+/// three-operand source for logical/arithmetic forms. 256-bit forms are rejected because the
+/// interpreter has no YMM state; truncating them to XMM would be silent miscompilation.
+#[allow(clippy::too_many_arguments)]
+fn execute_vex(
+    memory: &mut dyn Memory,
+    cursor: &mut Cursor,
+    state: &mut GuestState,
+    first: u8,
+    start: u64,
+    rex_present: bool,
+    operand_override: bool,
+    repeat: Option<u8>,
+    lock_prefix: bool,
+) -> Result<(), CpuError> {
+    if rex_present || operand_override || repeat.is_some() || lock_prefix {
+        return Err(CpuError::Unsupported {
+            rip: start,
+            opcode: first,
+        });
+    }
+    let p1 = cursor.u8(memory)?;
+    let (r, x, b, w, vvvv, l, pp, map) = if first == 0xc5 {
+        (
+            (p1 >> 7) & 1 == 0,
+            false,
+            false,
+            false,
+            (!(p1 >> 3)) & 0xf,
+            (p1 >> 2) & 1,
+            p1 & 3,
+            1_u8,
+        )
+    } else {
+        let p2 = cursor.u8(memory)?;
+        (
+            (p1 >> 7) & 1 == 0,
+            (p1 >> 6) & 1 == 0,
+            (p1 >> 5) & 1 == 0,
+            (p2 >> 7) & 1 != 0,
+            (!(p2 >> 3)) & 0xf,
+            (p2 >> 2) & 1,
+            p2 & 3,
+            p1 & 0x1f,
+        )
+    };
+    let second = cursor.u8(memory)?;
+    if map != 1 || w {
+        return Err(CpuError::Unsupported {
+            rip: start,
+            opcode: second,
+        });
+    }
+    // VZEROUPPER / VZEROALL have no ModR/M byte. They are the only VEX instructions that do not.
+    if second == 0x77 && pp == 0 {
+        if l == 0 {
+            state.ymm_high = [0; 16];
+        } else {
+            state.xmm = [0; 16];
+            state.ymm_high = [0; 16];
+        }
+        return Ok(());
+    }
+    let rex = (if r { 0x04 } else { 0 }) | (if x { 0x02 } else { 0 }) | (if b { 0x01 } else { 0 });
+    let decoded = decode_modrm(memory, cursor, rex, state)?;
+    let register = Operand::Register(decoded.reg);
+    let source1 = usize::from(vvvv & 15);
+    if l != 0 {
+        match (second, pp) {
+            (0x10, 0) | (0x28, 0) => {
+                let aligned = second == 0x28;
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, aligned, start)?;
+                state.xmm[usize::from(decoded.reg & 15)] = low;
+                state.ymm_high[usize::from(decoded.reg & 15)] = high;
+            }
+            (0x11, 0) | (0x29, 0) => {
+                let aligned = second == 0x29;
+                let value = (
+                    state.xmm[usize::from(decoded.reg & 15)],
+                    state.ymm_high[usize::from(decoded.reg & 15)],
+                );
+                write_ymm_operand(memory, decoded.operand, state, aligned, start, value)?;
+            }
+            (0x6f, 1) | (0x6f, 2) => {
+                let aligned = pp == 1;
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, aligned, start)?;
+                state.xmm[usize::from(decoded.reg & 15)] = low;
+                state.ymm_high[usize::from(decoded.reg & 15)] = high;
+            }
+            (0x7f, 1) | (0x7f, 2) => {
+                let aligned = pp == 1;
+                let value = (
+                    state.xmm[usize::from(decoded.reg & 15)],
+                    state.ymm_high[usize::from(decoded.reg & 15)],
+                );
+                write_ymm_operand(memory, decoded.operand, state, aligned, start, value)?;
+            }
+            (0x57, 0) | (0x57, 1) | (0xef, 1) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = state.xmm[source1] ^ low;
+                state.ymm_high[index] = state.ymm_high[source1] ^ high;
+            }
+            (0x58, 0) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let left_low = state.xmm[source1];
+                let left_high = state.ymm_high[source1];
+                let mut lanes = [0_u8; 32];
+                for (half, (left, right)) in
+                    [(left_low, low), (left_high, high)].into_iter().enumerate()
+                {
+                    for lane in 0..4 {
+                        let base = half * 16 + lane * 4;
+                        let a = f32::from_le_bytes(
+                            left.to_le_bytes()[lane * 4..lane * 4 + 4]
+                                .try_into()
+                                .expect("lane"),
+                        );
+                        let b = f32::from_le_bytes(
+                            right.to_le_bytes()[lane * 4..lane * 4 + 4]
+                                .try_into()
+                                .expect("lane"),
+                        );
+                        lanes[base..base + 4].copy_from_slice(&(a + b).to_le_bytes());
+                    }
+                }
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = u128::from_le_bytes(lanes[..16].try_into().expect("low"));
+                state.ymm_high[index] = u128::from_le_bytes(lanes[16..].try_into().expect("high"));
+            }
+            _ => {
+                return Err(CpuError::Unsupported {
+                    rip: start,
+                    opcode: second,
+                })
+            }
+        }
+        return Ok(());
+    }
+    match (second, pp) {
+        // vmovaps / vmovups
+        (0x28, 0) => {
+            let value = read_xmm_operand(memory, decoded.operand, state, true, start)?;
+            write_xmm_operand(memory, register, state, false, start, value)?;
+            state.ymm_high[usize::from(decoded.reg & 15)] = 0;
+        }
+        (0x29, 0) => {
+            let value = state.xmm[usize::from(decoded.reg & 15)];
+            write_xmm_operand(memory, decoded.operand, state, true, start, value)?;
+        }
+        (0x10, 0) => {
+            let value = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            write_xmm_operand(memory, register, state, false, start, value)?;
+            state.ymm_high[usize::from(decoded.reg & 15)] = 0;
+        }
+        (0x11, 0) => {
+            let value = state.xmm[usize::from(decoded.reg & 15)];
+            write_xmm_operand(memory, decoded.operand, state, false, start, value)?;
+        }
+        // vmovdqa / vmovdqu
+        (0x6f, 1) | (0x6f, 2) => {
+            let aligned = pp == 1;
+            let value = read_xmm_operand(memory, decoded.operand, state, aligned, start)?;
+            write_xmm_operand(memory, register, state, false, start, value)?;
+            state.ymm_high[usize::from(decoded.reg & 15)] = 0;
+        }
+        (0x7f, 1) | (0x7f, 2) => {
+            let aligned = pp == 1;
+            let value = state.xmm[usize::from(decoded.reg & 15)];
+            write_xmm_operand(memory, decoded.operand, state, aligned, start, value)?;
+        }
+        // vxorps / vxorpd / vpxor: bitwise, so the same implementation is exact for all three.
+        (0x57, 0) | (0x57, 1) | (0xef, 1) => {
+            let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = state.xmm[source1] ^ source2;
+            state.ymm_high[index] = 0;
+        }
+        (0x58, 0) => {
+            let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let a = f32::from_le_bytes(
+                    left.to_le_bytes()[base..base + 4].try_into().expect("lane"),
+                );
+                let b = f32::from_le_bytes(
+                    source2.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 4].copy_from_slice(&(a + b).to_le_bytes());
+            }
+            state.xmm[usize::from(decoded.reg & 15)] = u128::from_le_bytes(lanes);
+            state.ymm_high[usize::from(decoded.reg & 15)] = 0;
+        }
+        _ => {
+            return Err(CpuError::Unsupported {
+                rip: start,
+                opcode: second,
+            })
+        }
+    }
     Ok(())
 }
 
@@ -1922,6 +2427,105 @@ mod tests {
     }
 
     #[test]
+    fn ret_imm16_pops_the_return_and_adjusts_the_stack() {
+        // mov rax, 0x1100; push rax; ret 8; then hlt at 0x1100.
+        let code = [
+            0x48, 0xb8, 0x00, 0x11, 0, 0, 0, 0, 0, 0, 0x50, 0xc2, 0x08, 0x00,
+        ];
+        let mut image = arcane_loader::load(&synthetic(&code, &[(0x1100, 0xf4)])).expect("load");
+        let result = Interpreter::new()
+            .with_stack_top(0x1180)
+            .run(&mut image)
+            .expect("run");
+        assert_eq!(result.state.rip, 0x1100);
+        assert_eq!(result.state.rsp(), 0x1188);
+    }
+
+    #[test]
+    fn byte_alu_operations_keep_the_upper_register_bits() {
+        // mov rdi, 0x1234; xor dil, dil; mov rax, rdi; hlt
+        let code = [
+            0x48, 0xbf, 0x34, 0x12, 0, 0, 0, 0, 0, 0, 0x40, 0x32, 0xff, 0x48, 0x89, 0xf8, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 0x1200);
+    }
+
+    #[test]
+    fn gs_segment_reads_the_supplied_teb_base() {
+        // mov rax, gs:[0x30]; hlt -- the TEB self pointer at offset 0x30.
+        let code = [0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0, 0, 0, 0xf4];
+        let mut image = arcane_loader::load(&synthetic(&code, &[(0x1030, 0x1234)])).expect("load");
+        let mut interpreter = Interpreter::new().with_gs_base(0x1000);
+        let result = interpreter.run(&mut image).expect("run");
+        assert_eq!(result.state.rax(), 0x1234);
+    }
+
+    #[test]
+    fn lock_cmpxchg_updates_only_on_equality() {
+        // mov rax, 1; mov rcx, 2; mov rdx, 0x1100; lock cmpxchg [rdx], rcx;
+        // mov rax, [rdx]; hlt
+        let mut code = vec![
+            0x48, 0xb8, 1, 0, 0, 0, 0, 0, 0, 0, 0x48, 0xb9, 2, 0, 0, 0, 0, 0, 0, 0, 0x48, 0xba, 0,
+            0x11, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x48, 0x0f, 0xb1, 0x0a, 0x48, 0x8b, 0x02, 0xf4,
+        ];
+        let result = run(&code, &[(0x1100, 1)]);
+        assert_eq!(result.state.rax(), 2);
+        assert!(result.state.flag(flags::ZF));
+
+        // The same sequence with a mismatched accumulator leaves memory unchanged and loads it
+        // back into RAX.
+        code[2] = 3;
+        let result = run(&code, &[(0x1100, 1)]);
+        assert_eq!(result.state.rax(), 1);
+        assert!(!result.state.flag(flags::ZF));
+    }
+
+    #[test]
+    fn bit_tests_read_and_modify_registers_and_set_carry() {
+        // mov rax, 8; bt rax, 3; setc cl; movzx eax, cl; hlt
+        let code = [
+            0x48, 0xb8, 8, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x0f, 0xba, 0xe0, 3, 0x0f, 0x92, 0xc1, 0x0f,
+            0xb6, 0xc1, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 1);
+        // bts rax, 4
+        assert_eq!(
+            run(&[0x48, 0x0f, 0xba, 0xe8, 4, 0xf4], &[]).state.rax(),
+            0x10
+        );
+        // btr rax, 0 after setting it
+        assert_eq!(
+            run(
+                &[0x48, 0xb8, 1, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x0f, 0xba, 0xf0, 0, 0xf4],
+                &[]
+            )
+            .state
+            .rax(),
+            0
+        );
+        // btc rax, 1
+        assert_eq!(
+            run(
+                &[0x48, 0xb8, 2, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x0f, 0xba, 0xf8, 1, 0xf4],
+                &[]
+            )
+            .state
+            .rax(),
+            0
+        );
+    }
+
+    #[test]
+    fn bit_tests_address_beyond_one_memory_word() {
+        // mov rax, 0x1100; bt qword ptr [rax], 70; setc cl; movzx eax, cl; hlt
+        let code = [
+            0x48, 0xb8, 0, 0x11, 0, 0, 0, 0, 0, 0, 0x48, 0x0f, 0xba, 0x20, 70, 0x0f, 0x92, 0xc1,
+            0x0f, 0xb6, 0xc1, 0xf4,
+        ];
+        assert_eq!(run(&code, &[(0x1100, 0), (0x1108, 0x40)]).state.rax(), 1);
+    }
+
+    #[test]
     fn sets_a_byte_from_a_condition_code() {
         // mov eax, 5; cmp eax, 5; sete cl; movzx eax, cl; hlt
         let code = [
@@ -2147,6 +2751,24 @@ mod tests {
     }
 
     #[test]
+    fn movdqu_accepts_unaligned_memory_but_movdqa_does_not() {
+        // mov rdx, 0x1101; movdqu xmm0, [rdx]; movdqu [rdx], xmm0; hlt
+        let movdqu = [
+            0x48, 0xba, 0x01, 0x11, 0, 0, 0, 0, 0, 0, 0xf3, 0x0f, 0x6f, 0x02, 0xf3, 0x0f, 0x7f,
+            0x02, 0xf4,
+        ];
+        assert!(try_run(&movdqu, &[]).is_ok());
+        // The aligned movdqa form has the same address and must fault with the exact address.
+        let movdqa = [
+            0x48, 0xba, 0x01, 0x11, 0, 0, 0, 0, 0, 0, 0x66, 0x0f, 0x6f, 0x02, 0xf4,
+        ];
+        assert!(matches!(
+            try_run(&movdqa, &[]),
+            Err(CpuError::Misaligned { .. })
+        ));
+    }
+
+    #[test]
     fn ucomiss_sets_the_unordered_comparison_flags() {
         // movaps xmm0, [rip+0xf9]; movaps xmm1, [rip+0x102];
         // ucomiss xmm0, xmm1; setb al; movzx eax, al; hlt
@@ -2326,8 +2948,10 @@ mod tests {
                 opcode: 0x28
             }
         );
-        // VEX-encoded instructions (AVX) start with C5; they must not be decoded as legacy.
-        let error = try_run(&[0xc5, 0xf8, 0x57, 0xc0], &[]).unwrap_err();
-        assert!(matches!(error, CpuError::Unsupported { opcode: 0xc5, .. }));
+        // VEX-encoded 128-bit AVX is decoded explicitly; a 256-bit form must still be refused.
+        let result = try_run(&[0xc5, 0xf8, 0x57, 0xc0, 0xf4], &[]).expect("vxorps");
+        assert_eq!(result.state.xmm[0], 0);
+        let error = try_run(&[0xc5, 0xfc, 0x59, 0xc0, 0xf4], &[]).unwrap_err();
+        assert!(matches!(error, CpuError::Unsupported { opcode: 0x59, .. }));
     }
 }

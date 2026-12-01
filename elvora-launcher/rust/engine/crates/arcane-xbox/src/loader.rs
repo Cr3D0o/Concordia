@@ -6,7 +6,7 @@
 //! protections applied. Applying protections first would make relocation and IAT writes fail on
 //! read-only and executable sections.
 
-use crate::imports::{self, ImportError, ImportReport};
+use crate::imports::{self, ImportError, ImportOptions, ImportReport};
 use crate::pe_view::PeView;
 use crate::relocations::{self, RelocationError, RelocationOptions, RelocationReport};
 use crate::tls::{self, TlsError, TlsLayout};
@@ -29,6 +29,12 @@ pub const DEFAULT_GDK_HEAP: u64 = 8 * 1024 * 1024;
 pub struct LoadOptions {
     /// Keep an image whose relocation table has a type the loader does not implement.
     pub allow_unsupported_relocations: bool,
+    /// Map at this guest base instead of the image's preferred base. A non-zero delta exercises
+    /// the relocation path and models a fallback allocation when the preferred range is taken.
+    pub image_base: Option<u64>,
+    /// Give unresolved imports diagnostic probe tokens. A probe stops with its import identity if
+    /// the guest calls it; it is never reported as a working binding.
+    pub probe_unresolved: bool,
 }
 
 #[derive(Debug)]
@@ -106,6 +112,8 @@ pub struct LoadedXbox {
     pub space: Arc<SharedSpace>,
     /// The GDK heap region, reserved read-write at load time.
     pub heap: Region,
+    /// The guest TEB synthesised for this image. Windows x64 reads it through `gs:`.
+    pub teb: u64,
     pub entry: u64,
     pub image_base: u64,
     pub preferred_base: u64,
@@ -113,6 +121,8 @@ pub struct LoadedXbox {
     pub imports: ImportReport,
     pub relocations: RelocationReport,
     pub tls: Option<TlsLayout>,
+    /// The main thread's TLS block, referenced from the TEB TLS slot array.
+    pub main_tls: Option<Region>,
     /// False when the host refused executable code pages or a page had to stay writable.
     pub execute_available: bool,
     pub conflicts: Vec<SharedPage>,
@@ -148,7 +158,12 @@ impl LoadedXbox {
                 "stack",
             )
         })?;
-        Ok(region.start + region.len - 16)
+        let stack_base = region.start + region.len;
+        self.with_space(|space| {
+            space.write_u64(self.teb + 0x08, stack_base)?;
+            space.write_u64(self.teb + 0x10, region.start)
+        })?;
+        Ok(stack_base - 16)
     }
 
     /// Runs `body` with the shared space locked, mapping a poisoned lock and a space error.
@@ -208,6 +223,10 @@ impl LoadedXbox {
         if callbacks.is_empty() {
             return Ok(Vec::new());
         }
+        // `execute_state` derives the guest GS base from the interpreter, not from GuestState.
+        // Set it here so the loader's callback contract (gs:[0x58] is the real TEB) holds for
+        // every caller, not only the CLI that configured it separately.
+        interpreter.set_gs_base(self.teb);
         let sentinel = self.with_space(|space| {
             space.allocate(
                 arcane_mem::GUEST_PAGE,
@@ -230,6 +249,12 @@ impl LoadedXbox {
         }
         let mut runs = Vec::with_capacity(callbacks.len());
         for address in callbacks {
+            if !self.executable_at(address) {
+                self.unmap_quietly(sentinel.start);
+                return Err(LoadError::Execution(format!(
+                    "TLS callback 0x{address:x} is not in an executable guest region"
+                )));
+            }
             let entry_rsp = match (stack_top & !0xf)
                 .checked_sub(0x40)
                 .and_then(|value| value.checked_sub(8))
@@ -253,6 +278,7 @@ impl LoadedXbox {
             state.registers[GuestState::RDX] = u64::from(DLL_PROCESS_ATTACH);
             state.registers[GuestState::R8] = 0;
             state.registers[GuestState::RSP] = entry_rsp;
+            state.gs_base = self.teb;
             match interpreter.execute_state(self, state) {
                 Ok(run) => runs.push(TlsCallbackRun {
                     address,
@@ -284,12 +310,17 @@ impl LoadedXbox {
         self.entry_executable() && self.imports.all_resolved()
     }
 
-    /// Whether the entry address is inside a region the guest may fetch instructions from.
-    pub fn entry_executable(&self) -> bool {
+    /// Whether an address is inside a region the guest may fetch instructions from.
+    pub fn executable_at(&self, address: u64) -> bool {
         self.sections
             .iter()
-            .find(|region| region.contains(self.entry))
+            .find(|region| region.contains(address))
             .is_some_and(|region| region.protection == Protection::ReadExecute)
+    }
+
+    /// Whether the entry address is inside a region the guest may fetch instructions from.
+    pub fn entry_executable(&self) -> bool {
+        self.executable_at(self.entry)
     }
 
     pub fn render(&self) -> String {
@@ -430,7 +461,8 @@ pub fn load(
         .checked_add(EXTRA_SPACE)
         .and_then(|size| size.checked_add(DEFAULT_GDK_HEAP))
         .ok_or_else(|| LoadError::Plan("the reservation overflows".to_owned()))?;
-    let mut space = GuestSpace::reserve(plan.image_base, reserved)?;
+    let requested_base = options.image_base.unwrap_or(plan.image_base);
+    let mut space = GuestSpace::reserve(requested_base, reserved)?;
     let actual_base = space.base();
 
     // Every section is writable while the loader installs bytes and patches addresses.
@@ -476,15 +508,26 @@ pub fn load(
         },
     )?;
 
-    // One read-only page holds every import's 16-byte stub token.
+    // Count every import before mapping the stub page. The title can declare hundreds of imports;
+    // a fixed page would fail after 256 tokens once providers cover more of the table.
+    let stub_bytes = imports::stub_bytes(&view)?.max(0x1000);
     let stubs = space.allocate(
-        0x1000,
+        stub_bytes,
         0x1000,
         Protection::Read,
         RegionKind::Stub,
         "import stubs",
     )?;
-    let imports = imports::bind(&view, actual_base, stubs.start, stubs.len, &mut space)?;
+    let imports = imports::bind(
+        &view,
+        actual_base,
+        stubs.start,
+        stubs.len,
+        &mut space,
+        ImportOptions {
+            probe_unresolved: options.probe_unresolved,
+        },
+    )?;
 
     let tls = tls::install(&view, plan.image_base, actual_base, &mut space)?;
 
@@ -499,6 +542,43 @@ pub fn load(
         RegionKind::Heap,
         "gdk heap",
     )?;
+
+    // Windows x64 code uses GS for its TEB. The TEB starts with NT_TIB: self at 0x30,
+    // stack base at 0x08 and stack limit at 0x10. The stack fields are filled when the runtime
+    // allocates the entry stack, so a callback that reads them sees the real stack.
+    let teb = space.allocate(
+        0x1000,
+        0x1000,
+        Protection::ReadWrite,
+        RegionKind::Custom,
+        "teb",
+    )?;
+    space.write_u64(teb.start + 0x30, teb.start)?;
+
+    // NT_TIB's ThreadLocalStoragePointer is at TEB+0x58 on x64. It points at an array indexed by
+    // the image's TLS index. Allocate both the array and the main thread's block here; otherwise
+    // a static CRT initializer reading gs:[0x58] dereferences NULL.
+    let main_tls = if let Some(layout) = &tls {
+        let block = layout.new_thread_block(&mut space, "main tls block")?;
+        let slots = space.allocate(
+            0x800,
+            8,
+            Protection::ReadWrite,
+            RegionKind::Tls,
+            "teb tls slots",
+        )?;
+        space.write_u64(teb.start + 0x58, slots.start)?;
+        let slot = slots.start + u64::from(layout.index) * 8;
+        if slot >= slots.start + slots.len {
+            return Err(LoadError::Plan(
+                "the image TLS index does not fit the TEB slot array".to_owned(),
+            ));
+        }
+        space.write_u64(slot, block.start)?;
+        Some(block)
+    } else {
+        None
+    };
 
     // The image's own protections are applied last, now that nothing else writes to it.
     let mut execute_available = true;
@@ -540,12 +620,14 @@ pub fn load(
         imports,
         relocations,
         tls,
+        main_tls,
         execute_available,
         conflicts,
         sections,
         mapped_bytes,
         space: Arc::new(SharedSpace::new(space)),
         heap,
+        teb: teb.start,
     })
 }
 
@@ -695,7 +777,7 @@ pub(crate) mod tests {
         bytes
     }
 
-    fn write_fixture() -> (std::path::PathBuf, Vec<u8>) {
+    pub(crate) fn write_fixture() -> (std::path::PathBuf, Vec<u8>) {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -737,7 +819,17 @@ pub(crate) mod tests {
                 .as_slice(),
             b"TLSDATA!"
         );
-        assert_eq!(loaded.read_guest_u32(BASE + 0x2100).expect("index"), 1);
+        assert_eq!(loaded.read_guest_u32(BASE + 0x2100).expect("index"), 0);
+        let slots = loaded
+            .read_guest_u64(loaded.teb + 0x58)
+            .expect("teb tls array");
+        assert_ne!(slots, 0, "the TEB must point at a TLS slot array");
+        assert_eq!(
+            loaded
+                .read_guest_u64(slots + u64::from(tls.index) * 8)
+                .expect("main tls block"),
+            loaded.main_tls.as_ref().expect("main tls").start
+        );
         // The relocated pointer still points at .text and the IAT slot is a token, not zero.
         assert_eq!(
             loaded.read_guest_u64(BASE + 0x2108).expect("relocated"),
@@ -789,6 +881,7 @@ pub(crate) mod tests {
             &plan,
             LoadOptions {
                 allow_unsupported_relocations: true,
+                ..LoadOptions::default()
             },
         )
         .expect("load");
@@ -816,10 +909,17 @@ pub(crate) mod tests {
             0x210,
             &[0x48, 0x89, 0xc8, 0x48, 0x01, 0xd0, 0xf4],
         );
+        // A second callback reads NT_TIB's TLS pointer: `mov rax, gs:[0x58]; hlt`.
+        put(
+            &mut bytes,
+            0x230,
+            &[0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0, 0xf4],
+        );
         // The callback table at RVA 0x2520 (raw 0x920) holds that callback, then its terminator.
         put64(&mut bytes, 0x718, BASE + 0x2520);
         put64(&mut bytes, 0x920, BASE + 0x1010);
-        put64(&mut bytes, 0x928, 0);
+        put64(&mut bytes, 0x928, BASE + 0x1030);
+        put64(&mut bytes, 0x930, 0);
 
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -831,17 +931,22 @@ pub(crate) mod tests {
         std::fs::write(&path, &bytes).expect("write");
         let mut loaded = load_path(&path, LoadOptions::default()).expect("load");
         let tls = loaded.tls.as_ref().expect("tls");
-        assert_eq!(tls.callbacks, vec![BASE + 0x1010]);
+        assert_eq!(tls.callbacks, vec![BASE + 0x1010, BASE + 0x1030]);
 
         let stack = loaded.allocate_stack(16).expect("stack");
         let mut interpreter = Interpreter::new();
         let runs = loaded
             .run_tls_callbacks(&mut interpreter, stack)
             .expect("callbacks");
-        assert_eq!(runs.len(), 1);
+        assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].address, BASE + 0x1010);
         assert_eq!(runs[0].rax, BASE + u64::from(DLL_PROCESS_ATTACH));
         assert_eq!(runs[0].instructions, 3);
+        assert_eq!(runs[1].address, BASE + 0x1030);
+        assert_eq!(
+            runs[1].rax,
+            loaded.read_guest_u64(loaded.teb + 0x58).expect("tls slots")
+        );
 
         // The title's own entry still runs afterwards.
         let entry = loaded.entry;

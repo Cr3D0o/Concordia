@@ -28,6 +28,9 @@ fn main() -> ExitCode {
         [command, path] if command == "xbox" => xbox(Path::new(path)),
         [command, path, rest @ ..] if command == "xbox-map" => xbox_map(Path::new(path), rest),
         [command, path, rest @ ..] if command == "xbox-load" => xbox_load(Path::new(path), rest),
+        [command, path, rest @ ..] if command == "xbox-stages" => {
+            xbox_stages(Path::new(path), rest)
+        }
         [command, path, rest @ ..] if command == "run" => run(Path::new(path), rest),
         [command, rest @ ..] if command == "session" => session(rest),
         _ => usage(),
@@ -42,6 +45,8 @@ fn usage() -> ExitCode {
          arcane xbox <dump-folder-or-image>\n       \
          arcane xbox-map <dump-folder-or-image> [--execute <n>] [--allow-shared-wx]\n       \
          arcane xbox-load <dump-folder-or-image> [--execute <n>] [--allow-unsupported-relocations]\n       \
+         [--base <hex>] [--probe-unresolved]\n       \
+         arcane xbox-stages <dump-folder-or-image>\n       \
          arcane run <elf> [--root <game-root>] [--frames <n>]\n       \
          arcane session   (reads Initialize from stdin; paths come from it)"
     );
@@ -211,6 +216,18 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                 limit = value;
             }
             "--allow-unsupported-relocations" => load_options.allow_unsupported_relocations = true,
+            "--probe-unresolved" => load_options.probe_unresolved = true,
+            "--base" => {
+                index += 1;
+                let Some(value) = options
+                    .get(index)
+                    .and_then(|value| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+                else {
+                    eprintln!("ARCANE: --base needs a hexadecimal guest base");
+                    return ExitCode::from(2);
+                };
+                load_options.image_base = Some(value);
+            }
             other => {
                 eprintln!("ARCANE: unknown option {other}");
                 return ExitCode::from(2);
@@ -271,10 +288,11 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
     let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
     let mut interpreter = Interpreter::new()
         .with_instruction_limit(limit)
-        .with_stack_top(stack);
+        .with_stack_top(stack)
+        .with_gs_base(loaded.teb);
     let installed = dispatch.install(&loaded, &mut interpreter);
     print!("{}", installed.render());
-    if !loaded.startable() {
+    if !loaded.startable() && !load_options.probe_unresolved {
         println!(
             "execute: image is not startable (entry_executable={}, imports_resolved={})",
             loaded.entry_executable(),
@@ -282,6 +300,10 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    if let Some(tls) = &loaded.tls {
+        println!("tls: {} callback(s) installed", tls.callbacks.len());
+    }
+    let mut callback_failed = false;
     match loaded.run_tls_callbacks(&mut interpreter, stack) {
         Ok(runs) => {
             for run in runs {
@@ -293,8 +315,11 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
         }
         Err(error) => {
             println!("tls callbacks: {error}");
-            return ExitCode::FAILURE;
+            callback_failed = true;
         }
+    }
+    if callback_failed && !load_options.probe_unresolved {
+        return ExitCode::FAILURE;
     }
     match interpreter.execute(&mut loaded, entry) {
         Ok(run) => {
@@ -374,6 +399,144 @@ fn locate_title_image(path: &Path) -> Result<PathBuf, String> {
             arcane_xbox::clean(&path.display().to_string())
         )
     })
+}
+
+/// A staged, read-only compatibility report. Each stage has its own result; a passing early stage
+/// never implies a later one passed. No guest instructions run here.
+fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
+    let image_path = match locate_title_image(path) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("ARCANE: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "image: {}",
+        arcane_xbox::clean(&image_path.display().to_string())
+    );
+    let loaded = match arcane_xbox::loader::load_path(&image_path, Default::default()) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            println!("A PARSE: BLOCKED — {error}");
+            for stage in [
+                "B MAP", "C RELOC", "D IAT", "E TLS", "F ENTRY", "G GDK", "H GFX", "I ASSET",
+                "J RENDER",
+            ] {
+                println!("{stage}: NOT RUN — earlier stage failed");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "A PARSE: READY — PE32+ accepted, {} section(s)",
+        loaded.sections.len()
+    );
+    println!(
+        "B MAP: READY — base 0x{:x}, image 0x{:x}, {} mapped section byte(s)",
+        loaded.image_base, loaded.image_size, loaded.mapped_bytes
+    );
+    let relocations = &loaded.relocations;
+    println!(
+        "C RELOC: {} — {} applied ({} HIGHLOW, {} DIR64), delta {:+}, {} unsupported",
+        if relocations.all_supported() {
+            "READY"
+        } else {
+            "PARTIAL"
+        },
+        relocations.applied(),
+        relocations.highlow,
+        relocations.dir64,
+        relocations.delta,
+        relocations.unsupported.len()
+    );
+    println!(
+        "D IAT: {} — {} bound, {} unresolved across {} module(s)",
+        if loaded.imports.all_resolved() {
+            "READY"
+        } else {
+            "PARTIAL"
+        },
+        loaded.imports.bound,
+        loaded.imports.unresolved,
+        loaded.imports.modules.len()
+    );
+    if let Some(tls) = &loaded.tls {
+        let slots = loaded.read_guest_u64(loaded.teb + 0x58).unwrap_or(0);
+        let block = if slots == 0 {
+            0
+        } else {
+            loaded
+                .read_guest_u64(slots + u64::from(tls.index) * 8)
+                .unwrap_or(0)
+        };
+        println!(
+            "E TLS: {} — index {} at 0x{:x}, {} byte template, {} callback(s), TEB slot block 0x{:x}",
+            if block != 0 { "PARTIAL" } else { "BLOCKED" },
+            tls.index,
+            tls.index_slot,
+            tls.template_len,
+            tls.callbacks.len(),
+            block
+        );
+    } else {
+        println!("E TLS: NOT PRESENT — the image has no TLS directory");
+    }
+    println!(
+        "F ENTRY: {} — entry 0x{:x}, executable={}, imports_resolved={}; this command does not execute",
+        if loaded.startable() { "READY" } else { "BLOCKED" },
+        loaded.entry,
+        loaded.entry_executable(),
+        loaded.imports.all_resolved()
+    );
+    let gdk = arcane_xbox::gdk::Gdk::new(
+        0,
+        loaded.heap.start,
+        usize::try_from(loaded.heap.len).unwrap_or(usize::MAX),
+    );
+    let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
+    let installed = dispatch.install(&loaded, &mut Interpreter::new());
+    println!(
+        "G GDK: {} — {} host handler(s), {} import(s) without a provider",
+        if installed.skipped == 0 {
+            "PARTIAL"
+        } else {
+            "BLOCKED"
+        },
+        installed.registered,
+        installed.skipped
+    );
+    let d3d_imports = loaded
+        .imports
+        .symbols
+        .iter()
+        .filter(|symbol| arcane_xbox::gdk::normalize_module(&symbol.module) == "d3d12_xs")
+        .count();
+    println!(
+        "H GFX: BLOCKED — {d3d_imports} d3d12_xs import(s); no device exists and Metal device creation is not wired"
+    );
+    let packages = std::fs::read_dir(image_path.parent().unwrap_or(Path::new(".")))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("rpf"))
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    println!("I ASSET: NOT RUN — {packages} top-level RPF package(s); streaming is a separate read-only pipeline");
+    println!("J RENDER: BLOCKED — depends on H (graphics device) and a sustained guest run");
+    println!(
+        "verdict: execution has not reached game startup; earliest full-boot blockers are D ({} unresolved imports) and G/H",
+        loaded.imports.unresolved
+    );
+    ExitCode::SUCCESS
 }
 
 fn inspect(path: &Path) -> ExitCode {

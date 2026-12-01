@@ -23,6 +23,15 @@ const MAX_NAME: usize = 256;
 /// The spacing between two import stubs.
 pub const STUB_STRIDE: u64 = 16;
 
+/// How an unresolved import is represented in the guest image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportOptions {
+    /// Give every unresolved import a diagnostic token that stops with its module and function
+    /// when the guest calls it. This is for an explicit stage probe; it is never a binding and
+    /// `all_resolved()` stays false.
+    pub probe_unresolved: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportStatus {
     /// The GDK layer implements this export and the IAT slot holds its stub token.
@@ -63,6 +72,8 @@ pub struct ImportSymbol {
     pub slot: u64,
     /// The guest address of the stub token, when bound.
     pub token: Option<u64>,
+    /// True when `token` is a diagnostic probe, not a host implementation.
+    pub probe: bool,
     pub status: ImportStatus,
 }
 
@@ -82,6 +93,8 @@ pub struct ImportReport {
     pub modules: Vec<String>,
     pub bound: usize,
     pub unresolved: usize,
+    /// Unresolved imports that received a diagnostic probe token.
+    pub probes: usize,
     /// Set when a table was longer than the loader reads.
     pub truncated: bool,
 }
@@ -120,6 +133,16 @@ impl ImportReport {
                         symbol.display_name(),
                         symbol.slot,
                         symbol.token.unwrap_or(0)
+                    );
+                }
+                _ if symbol.probe => {
+                    let _ = writeln!(
+                        out,
+                        "  {}!{} -> probe token 0x{:x} ({})",
+                        symbol.module,
+                        symbol.display_name(),
+                        symbol.token.unwrap_or(0),
+                        symbol.status.reason().unwrap_or("unresolved")
                     );
                 }
                 status => {
@@ -175,6 +198,53 @@ struct Descriptor {
     first_thunk: u32,
 }
 
+/// The stub bytes needed for every import the image declares, including unresolved ones. The
+/// caller allocates this much so a provider added later cannot run out of the old fixed page.
+pub fn stub_bytes(view: &PeView<'_>) -> Result<u64, ImportError> {
+    let Some((directory_rva, directory_size)) = view.import_directory() else {
+        return Ok(0);
+    };
+    if directory_size < 20 {
+        return Ok(0);
+    }
+    let descriptor_limit = (directory_size as usize / 20).min(MAX_DESCRIPTORS);
+    let mut symbols = 0_u64;
+    for index in 0..descriptor_limit {
+        let at = directory_rva
+            .checked_add((index * 20) as u32)
+            .ok_or_else(|| ImportError::Malformed("the import directory overflows".to_owned()))?;
+        let Some(name_rva) = view.u32(at + 12) else {
+            break;
+        };
+        let lookup = view.u32(at).unwrap_or(0);
+        let first_thunk = view.u32(at + 16).unwrap_or(0);
+        if name_rva == 0 && lookup == 0 && first_thunk == 0 {
+            break;
+        }
+        let thunks = if lookup != 0 { lookup } else { first_thunk };
+        if thunks == 0 {
+            return Err(ImportError::Malformed(format!(
+                "import descriptor {index} has no thunk table"
+            )));
+        }
+        for thunk in 0..MAX_THUNKS {
+            let Some(at) = thunks.checked_add((thunk * 8) as u32) else {
+                break;
+            };
+            let Some(entry) = view.u64(at) else {
+                break;
+            };
+            if entry == 0 {
+                break;
+            }
+            symbols = symbols.saturating_add(1);
+        }
+    }
+    symbols
+        .checked_mul(STUB_STRIDE)
+        .ok_or_else(|| ImportError::Malformed("the import stub size overflows".to_owned()))
+}
+
 /// Resolves and patches every import.
 ///
 /// `actual_base` is the address the image was mapped at; `stub_base` is the first token address
@@ -186,6 +256,7 @@ pub fn bind(
     stub_base: u64,
     stub_len: u64,
     space: &mut GuestSpace,
+    options: ImportOptions,
 ) -> Result<ImportReport, ImportError> {
     let mut report = ImportReport::default();
     let Some((directory_rva, directory_size)) = view.import_directory() else {
@@ -195,8 +266,9 @@ pub fn bind(
         return Ok(report);
     }
 
+    let descriptor_limit = (directory_size as usize / 20).min(MAX_DESCRIPTORS);
     let mut descriptors = Vec::new();
-    for index in 0..MAX_DESCRIPTORS {
+    for index in 0..descriptor_limit {
         let at = directory_rva
             .checked_add((index * 20) as u32)
             .ok_or_else(|| ImportError::Malformed("the import directory overflows".to_owned()))?;
@@ -207,6 +279,11 @@ pub fn bind(
         let first_thunk = view.u32(at + 16).unwrap_or(0);
         if name_rva == 0 && lookup == 0 && first_thunk == 0 {
             break;
+        }
+        if first_thunk == 0 {
+            return Err(ImportError::Malformed(format!(
+                "import descriptor {index} has no IAT"
+            )));
         }
         let module = view.name_at(name_rva, MAX_NAME).ok_or_else(|| {
             ImportError::Malformed(format!("import descriptor {index} has no name"))
@@ -252,13 +329,16 @@ pub fn bind(
                 (None, None)
             } else {
                 let name_rva = u32::try_from(entry & 0x7fff_ffff).unwrap_or(u32::MAX);
-                match view.name_at(name_rva.wrapping_add(2), MAX_NAME) {
+                match name_rva
+                    .checked_add(2)
+                    .and_then(|rva| view.name_at(rva, MAX_NAME))
+                {
                     Some(name) => (Some(name), None),
                     None => (None, Some("the import name could not be read".to_owned())),
                 }
             };
 
-            let (status, token) = if let Some(reason) = invalid {
+            let (status, mut token) = if let Some(reason) = invalid {
                 (ImportStatus::Invalid(reason), None)
             } else if let Some(ordinal) = ordinal {
                 (
@@ -285,12 +365,29 @@ pub fn bind(
                     Err(reason) => (ImportStatus::Unresolved(reason), None),
                 }
             };
+            let mut probe = false;
+            if token.is_none() && options.probe_unresolved {
+                let probe_token = stub_base + index * STUB_STRIDE;
+                if probe_token + STUB_STRIDE > stub_base + stub_len {
+                    return Err(ImportError::StubSpaceTooSmall {
+                        needed: (index + 1) * STUB_STRIDE,
+                        available: stub_len,
+                    });
+                }
+                token = Some(probe_token);
+                probe = true;
+            }
             if token.is_some() {
                 index += 1;
             }
             match &status {
                 ImportStatus::Bound => report.bound += 1,
-                _ => report.unresolved += 1,
+                _ => {
+                    report.unresolved += 1;
+                    if probe {
+                        report.probes += 1;
+                    }
+                }
             }
             // An unbound slot is zero: calling it faults in the guest instead of running a
             // different function.
@@ -301,6 +398,7 @@ pub fn bind(
                 ordinal,
                 slot,
                 token,
+                probe,
                 status,
             });
         }
@@ -320,6 +418,7 @@ mod tests {
             ordinal: None,
             slot: 0x1_4000_2000,
             token: Some(0x1_5000_0000),
+            probe: false,
             status: ImportStatus::Bound,
         };
         assert_eq!(symbol.display_name(), "XGameRuntimeInitialize");
@@ -328,6 +427,7 @@ mod tests {
             modules: vec!["xgameruntime".to_owned()],
             bound: 1,
             unresolved: 0,
+            probes: 0,
             truncated: false,
         };
         assert!(report.all_resolved());

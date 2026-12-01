@@ -5,8 +5,9 @@
 //! writes the index value and records the callbacks. Every guest thread then gets its own block
 //! with [`TlsLayout::new_thread_block`], initialised from the template exactly as Windows does.
 //!
-//! The host thread does not read the guest's TEB; the runtime passes the block address to the
-//! guest's thread start routine. Nothing here claims to model the TEB's other fields.
+//! The loader installs the main thread's block in a TEB TLS-slot array at `gs:[0x58]`; guest
+//! threads created through `CreateThread` receive their own TEB and slot array before entering
+//! guest code. The other TEB fields are not modelled.
 
 use crate::pe_view::PeView;
 use arcane_mem::{GuestSpace, Protection, Region, RegionKind};
@@ -16,8 +17,8 @@ use std::fmt;
 const MAX_TEMPLATE: u64 = 1 << 20;
 /// Callback arrays longer than this are truncated rather than trusted forever.
 const MAX_CALLBACKS: usize = 64;
-/// The first index value Windows gives a module's TLS slot.
-pub const FIRST_INDEX: u32 = 1;
+/// Windows TLS indices are zero-based; the first module receives slot 0.
+pub const FIRST_INDEX: u32 = 0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsLayout {
@@ -47,7 +48,7 @@ impl TlsLayout {
         label: &str,
     ) -> Result<Region, TlsError> {
         let block = space.allocate(
-            self.block_len(),
+            self.block_len().max(1),
             16,
             Protection::ReadWrite,
             RegionKind::Tls,
@@ -55,6 +56,14 @@ impl TlsLayout {
         )?;
         let template = space.read(self.template.start, self.template_len as usize)?;
         let owned = template.to_vec();
+        // GuestSpace may reuse a freed TLS region. Clear the complete block first so the
+        // directory's zero-fill tail never exposes stale guest data.
+        let zeroes = vec![
+            0_u8;
+            usize::try_from(self.block_len().max(1))
+                .map_err(|_| { TlsError::TooLarge(self.block_len()) })?
+        ];
+        space.write(block.start, &zeroes)?;
         space.write(block.start, &owned)?;
         Ok(block)
     }
@@ -184,18 +193,25 @@ pub fn install(
     )?;
     space.write(template.start, template_bytes)?;
 
-    // The index usually lives in the image's writable data. When the directory names none (or an
-    // address outside the image), the loader provides one.
+    // The index usually lives in the image's writable data. When the directory names none, the
+    // loader allocates one; an address that is outside the image or not writable is malformed,
+    // not silently replaced, because the guest would keep reading its original slot.
     let (index_slot, index_allocated) = if index_va != 0 {
         match index_va.checked_sub(preferred_base) {
             Some(rva) if rva < u64::from(u32::MAX) => {
                 let guest = actual_base + rva;
-                match space.write_u32(guest, FIRST_INDEX) {
-                    Ok(()) => (guest, false),
-                    Err(_) => allocate_index(space)?,
-                }
+                space.write_u32(guest, FIRST_INDEX).map_err(|_| {
+                    TlsError::Malformed(format!(
+                        "the TLS index 0x{index_va:x} is not in a writable image region"
+                    ))
+                })?;
+                (guest, false)
             }
-            _ => allocate_index(space)?,
+            _ => {
+                return Err(TlsError::Malformed(format!(
+                    "the TLS index 0x{index_va:x} is outside the image"
+                )))
+            }
         }
     } else {
         allocate_index(space)?
@@ -319,15 +335,15 @@ mod tests {
             .expect("directory");
         assert_eq!(tls.template_len, 8);
         assert_eq!(tls.zero_fill, 4);
-        assert_eq!(tls.index, 1);
+        assert_eq!(tls.index, 0);
         assert_eq!(tls.index_slot, BASE + 0x2100);
         assert!(!tls.index_allocated);
-        assert_eq!(space.read_u32(BASE + 0x2100).expect("index"), 1);
+        assert_eq!(space.read_u32(BASE + 0x2100).expect("index"), 0);
         assert_eq!(
             space.read(tls.template.start, 8).expect("template"),
             b"ABCDEFGH"
         );
-        assert!(tls.render().contains("index 1"));
+        assert!(tls.render().contains("index 0"));
     }
 
     #[test]
@@ -353,6 +369,31 @@ mod tests {
         assert_eq!(space.read(second.start, 8).expect("read"), b"12345678");
         tls.release(&mut space, first.start).expect("release");
         assert!(space.region_at(first.start).is_none());
+    }
+
+    #[test]
+    fn a_reused_block_clears_the_zero_fill_tail() {
+        let image = image(8, 0, 0);
+        let mut raw = raw(8, 0, 0, 4);
+        raw[0xA00..0xA08].copy_from_slice(b"12345678");
+        let view = PeView::new(&raw, &image);
+        let mut space = space();
+        let tls = install(&view, BASE, BASE, &mut space)
+            .expect("tls")
+            .expect("directory");
+        let first = tls
+            .new_thread_block(&mut space, "tls reused block")
+            .expect("block");
+        space.write(first.start, &[0xaa; 12]).expect("stale fill");
+        tls.release(&mut space, first.start).expect("release");
+        let reused = tls
+            .new_thread_block(&mut space, "tls reused block")
+            .expect("reused block");
+        assert_eq!(reused.start, first.start, "the allocator reuses the block");
+        assert_eq!(
+            space.read(reused.start, 12).expect("block bytes"),
+            [b"12345678".as_slice(), &[0; 4]].concat()
+        );
     }
 
     #[test]

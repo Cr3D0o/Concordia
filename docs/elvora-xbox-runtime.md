@@ -1,9 +1,23 @@
 # Xbox runtime: mapper, x86-64 execution, GDK HLE, graphics and audio/input
 
-This document records what was implemented in the first runtime pass beyond the read-only
-preflight, and — with equal weight — what is still missing. No `GTA6` folder exists in this
-workspace, so no retail title image was mapped or executed. Every claim below is backed by a test
-or by the command output quoted in it.
+> **Current status (2026-12-01).** A retail `game_scarlett_master.exe` from the installed
+> `/Volumes/T7 Shield/PS5/GTA6` package is mapped read-only at `0x140000000`: 120,179,340 section
+> bytes, 598,282 DIR64 relocations, 45 bound imports and 542 unresolved imports across 68 modules.
+> The TLS template is 5,248 bytes with two callbacks; TLS index 0 and the main thread's TEB slot
+> are now installed. Both TLS callbacks run, guest entry executes, and the trace reaches Windows
+> CRT/API-set startup calls (an earlier instrumented run also reached a `_initterm` initializer). It
+> then spins in a guest CRT lock wait on an event (`WaitForSingleObjectEx`, 100 ms timeouts) with
+> zero live guest threads, so no producer can signal it. No GDK service, graphics device or frame
+> has been reached. The `xbox-stages` command reports this staged state; it does not execute.
+>
+> Earlier text below that says “no GTA6 folder”, “TLS index written to 1”, “AVX/VEX unsupported”
+> or “PE IAT binding and relocations are missing” is superseded by this section and by the current
+> implementation/tests. The concrete test commands are at the end of this document.
+
+This document records what was implemented beyond the read-only preflight, and — with equal
+weight — what is still missing. The retail package is present at `/Volumes/T7 Shield/PS5/GTA6` and
+was exercised read-only; see the current-status block above. Earlier synthetic-fixture commands
+below remain reproducible without the game.
 
 ## Verified command output
 
@@ -73,8 +87,8 @@ The interpreter now runs a documented subset with a real flags register:
 | Addressing | ModR/M, SIB, RIP-relative, disp8/disp32, REX, high-byte registers |
 | Boundary | host dispatch through a patched GOT/IAT token |
 
-Anything outside this subset — AVX/VEX, SSE3+, packed-double forms, x87, 16-bit operand size —
-is a `CpuError::Unsupported` naming the instruction address and rejected opcode. The prefix pairs
+Anything outside this subset — most AVX-256 arithmetic, SSE3+, packed-double forms, x87, 16-bit
+operand size — is a `CpuError::Unsupported` naming the instruction address and rejected opcode. The prefix pairs
 that would name those forms (for example `F3 0F 10` for `movss`, `66 0F 28` for `movapd`) are
 rejected rather than executed as their packed-single lookalike. `66` or `F2`/`F3` on any other
 `0F` form is rejected (for example `66 0F B6` would be 16-bit `movzx` and `F3 0F B6` is not a
@@ -221,10 +235,12 @@ checks both widths. Malformed blocks, overflows and truncated directories are er
 ### TLS (`arcane-xbox::tls`)
 
 The PE32+ TLS directory is read (template range, index address, callbacks, zero fill). The template
-is copied into the guest space, the shared index is written to 1, and callbacks are translated to
-guest addresses. `TlsLayout::new_thread_block` gives every guest thread its own copy initialised
-from the template; joining a thread releases it. The block address is passed to the thread start
-routine — the guest's TEB is not modelled.
+is copied into the guest space, the shared index is written with its zero-based value (the first
+module receives slot 0), and callbacks are translated to guest addresses. `TlsLayout::new_thread_block`
+gives every guest thread its own copy initialised from the template; joining a thread releases it.
+The main image's block is installed in an allocated TEB TLS-slot array at `gs:[0x58]`, so a CRT
+initialiser can dereference `gs:[0x58]` and its slot. `CreateThread` workers receive their own TEB,
+TLS slot array and zero-filled block; attach/detach callbacks for those workers are still missing.
 
 `LoadedXbox::run_tls_callbacks` runs the callbacks in table order before the entry point, with
 `DLL_PROCESS_ATTACH` (1): `RCX` is the image base, `RDX` the reason, `R8` zero, on a 16-byte
@@ -255,8 +271,10 @@ Guest code can now create threads through the kernel32 imports:
 * Every bound token is replayed into the new thread's interpreter, so an import called from a
   guest thread reaches the same GDK state and can itself create further threads.
 
-Not modelled yet: the guest TEB, per-thread TLS attach callbacks (the TLS block exists but is not
-installed in a TEB), `ExitThread`, APC delivery and priority scheduling.
+The main image's TLS block is installed in the main TEB slot array. `CreateThread` workers now get
+their own TEB, TLS slot array and zero-filled TLS block, and their interpreter runs with that TEB
+as the GS base. Not modelled yet: per-thread TLS attach/detach callbacks, `ExitThread`, APC
+delivery and priority scheduling.
 
 ### Verified loader output
 
@@ -287,16 +305,19 @@ bound tokens, the zero unbound slot, the relocated pointer, the TLS index and bl
 
 ### Instruction coverage after this pass
 
-The interpreter now decodes a verified SSE/SSE2 subset with an XMM register file, the five x86
+The interpreter now decodes a verified SSE/SSE2 subset with an XMM register file, VEX-encoded
+128-bit AVX forms (`vmovaps`/`vmovups`/`vmovdqa`/`vmovdqu`, `vxorps`/`vxorpd`/`vpxor`, `vaddps`),
+256-bit moves/logical/add forms with explicit YMM upper state, and `vzeroupper`/`vzeroall`. It also
+implements `movdqu`, `ret imm16`, 16-bit `C7` stores, register `BT/BTS/BTR/BTC`, `CMPXCHG`, and the five x86
 string operations with `REP`/`REPE`/`REPNE` and the direction flag, `CLD`/`STD`, `CPUID` and
 `RDTSC`. Every encoding is exercised by an exact-byte test, including misaligned `movaps`, the
 REPE early-exit count, the rejected `movss`/`movapd`/VEX forms and the rejected `66 0F B6` /
 `F3 0F B6` prefix combinations. `CPUID` advertises only features this CPU implements (TSC, CX8,
 CMOV, SSE, SSE2, long mode) and returns a virtual vendor string; it does not claim AVX or x87.
 `RDTSC` reads one process-wide monotonic virtual nanosecond counter, so guest threads and nested
-interpreters cannot observe contradictory timelines; it is not the host TSC. Still absent: AVX,
-SSE3+, packed double precision, x87, `SYSCALL`, exceptions and 16-bit operand-size semantics
-generally.
+interpreters cannot observe contradictory timelines; it is not the host TSC. Still absent: most
+AVX-256 arithmetic, SSE3+, FMA, packed double precision, x87, `SYSCALL`, exceptions and 16-bit
+operand-size semantics generally.
 
 ### What this can and cannot do
 
@@ -311,23 +332,27 @@ generally.
 * The guest heap, thread stacks and the stub page are all regions of the same guest space, so a
   pointer from one subsystem is valid in another and protections apply uniformly.
 * D3D12.X and RDNA remain unimplemented (below).
-* AVX/SSE3+/x87 remain unsupported; the interpreter stops with the exact encoding.
-* No retail title image is present in this workspace, so end-to-end game behavior is unverified.
+* AVX-128 and the listed AVX-256 moves/logical/add forms are implemented; AVX-256 arithmetic
+  beyond `vaddps`, SSE3+, FMA, x87 and most scalar forms remain unsupported, and the interpreter
+  stops with the exact encoding.
+* The retail title is present and was exercised read-only; end-to-end game behavior is still
+  unverified because execution stops in CRT startup.
 
 ## What still blocks a GTA VI boot
 
-1. The interpreter still covers a small subset; a real title will stop at the first AVX, SSE3+,
-   x87 or system instruction it needs. Every stop is an explicit error with its address.
-2. No TEB, per-thread TLS attach callbacks, `ExitThread` or APC delivery exists yet.
-3. `d3d12_xs` has no device, so no frame is ever produced by the title.
-4. RDNA decoding and resource binding do not exist, so no title shader can be translated.
-5. No GTA VI files are present in this workspace; the retail path is untested.
+1. The title's CRT startup spins waiting for a guest lock/event with no live producer thread;
+   per-thread CRT/TEB state and the missing producer path are the earliest current blocker.
+2. 542 imports remain unresolved across Windows CRT/API-set and console modules; every one is
+   listed by `xbox-load`/`xbox-stages`, and no unresolved import is bound to a dummy.
+3. Per-thread TLS attach/detach callbacks, `ExitThread` and APC delivery are incomplete.
+4. `d3d12_xs` has no device, so no frame is ever produced by the title.
+5. RDNA decoding and resource binding do not exist, so no title shader can be translated.
 
 ## Next gates
 
-1. Extend the interpreter toward the instruction mix an actual startup trace shows, in the order
-   the trace demands (next likely: AVX/SSE3+ and the remaining integer forms).
-2. Add a TEB with per-thread TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
+1. Diagnose the CRT lock/event wait: install per-thread CRT/TEB state and the producer that should
+   signal the event, rather than treating a timeout as success.
+2. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
 3. Replace the `d3d12_xs` refusal with a device object and a command-queue translation onto the
    existing `GpuBackend`, then add a real Metal backend behind that trait.
 4. Decode the RDNA instruction subset needed by the first translated shader with an authoritative
