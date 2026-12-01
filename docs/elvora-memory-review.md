@@ -105,14 +105,26 @@ retail workload. They are deliberately below 9.5 where the GPU/runtime gaps rema
   the loader/CPU/thread contracts, and still have no GPU resources to manage. It adds risk and code
   without evidence of a benefit.
 
+## Independent review result
+
+The adversarial reviewer re-audited the final code and scored the implementation Correctness 6.0,
+Performance 6.0, Memory efficiency 7.0, Compatibility 6.0, Stability 6.5, Architecture 6.5 and
+Integration 6.5. It confirmed that retain-and-improve remains justified, but the 8.3 in the table
+above is a comparative option score, not a measured implementation rating; the 9.5 target is not
+claimed. The score is capped by the absence of a retail workload, a Metal resource layer, and fault
+injection for host `mprotect` failures. The reviewer found no new correctness regression after the
+instruction-fetch and legacy-mapper fixes.
+
 ## Verification
 
-- `cargo test --workspace` and
-  `cargo clippy --workspace --all-targets -- -D warnings` pass.
+- `cargo test --workspace` (146 tests) and
+  `cargo clippy --workspace --all-targets -- -D warnings` pass; `arcane selftest` runs the PS5
+  fixture to `rax=42`.
 - New tests cover: 64 KiB-aligned heap reservation; free-block reuse; zeroing on reuse; free-run
   coalescing; fixed-address allocation and conflict rejection; peak/request/failure/fragment stats;
-  transactional protection rollback; guest fetch permission; allocator diagnostics; `OutOfMemory`
-  for an exhausted heap.
+  transactional protection rollback; guest fetch permission for every instruction byte, including
+  a cross-page instruction; legacy mapped-image fetch and relaxed-host-page behavior; allocator
+  diagnostics; `OutOfMemory` for an exhausted heap.
 - The thread test exercises a guest allocation store, a real host thread and a join; the earlier
   `GuestArena::decommit` regression test guards shared host pages.
 - No retail title, Metal device or profiler is available, so no frame-time, GPU-bandwidth or
@@ -129,3 +141,7 @@ retail workload. They are deliberately below 9.5 where the GPU/runtime gaps rema
    `GuestSpace` behind tests rather than keeping two address models.
 4. Add physical-page/XMem flag semantics and a guest-visible memory budget only against the exact
    target GDK contract; do not infer them from another Xbox generation.
+5. Add host-failure injection for `GuestSpace::map`/`protect`/`unmap` and drive a synthetic image
+   through `xbox-load --execute`/`xbox-map --execute`; the current rollback tests cover validation
+   failures, not a host that rejects the restoring `mprotect`, and the CLI gates are inspected but
+   not exercised end-to-end.
