@@ -1,0 +1,11 @@
+[package]
+name = "arcane-mem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reserved, lazily committed guest address space for the Elvora engine"
+
+[dependencies]
+libc.workspace = true
+arcane-abi = { path = "../arcane-abi" }

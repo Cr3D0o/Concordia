@@ -1,0 +1,10 @@
+[package]
+name = "arcane-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared guest ABI and host export registry for the Elvora engine"
+
+[dependencies]
+arcane-nid = { path = "../arcane-nid" }

@@ -1,6 +1,6 @@
 //! Turns a decrypted SELF or fSELF container into the clean ELF the engine and relinker read.
 //!
-//! This is the shared container reader used by `elvora-runtime` and the launcher's
+//! This is the shared container reader used by `arcane-runtime` and the launcher's
 //! `elvora-backend`. It replaces the earlier backend-only copy; the tests below build synthetic
 //! containers, and `scripts/compare-unwrap.sh` checks real dumps.
 

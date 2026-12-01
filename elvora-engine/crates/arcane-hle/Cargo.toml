@@ -1,0 +1,13 @@
+[package]
+name = "arcane-hle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room host library registry and import binding for the Elvora engine"
+
+[dependencies]
+arcane-cpu = { path = "../arcane-cpu" }
+arcane-elf = { path = "../arcane-elf" }
+arcane-loader = { path = "../arcane-loader" }
+arcane-nid = { path = "../arcane-nid" }

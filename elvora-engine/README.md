@@ -1,7 +1,7 @@
 # Elvora Engine
 
 The native Rust runtime for Elvora. This is the replacement program for the external
-AnyPS5/AnyPS5-ARM C++ runtime, not a wrapper around it. The `elvora-engine` binary owns its
+AnyPS5/AnyPS5-ARM C++ runtime, not a wrapper around it. The `ARCANE` binary owns its
 loader, guest execution, import boundary and platform services; it does not invoke a downloaded
 relinker, MoltenVK dylib or C++ engine.
 
@@ -20,19 +20,19 @@ relinker, MoltenVK dylib or C++ engine.
 
 | Layer | Owned by this workspace | Current state |
 | --- | --- | --- |
-| NID identity | `elvora-nid` | Clean-room algorithm, canonical vector, name index |
-| Guest ABI | `elvora-abi` | Addresses, import keys, host registry, page math |
+| NID identity | `arcane-nid` | Clean-room algorithm, canonical vector, name index |
+| Guest ABI | `arcane-abi` | Addresses, import keys, host registry, page math |
 | Container | `elvora-self` | Decrypted SELF/fSELF unwrap with layout/entropy checks; shared with the conversion backend |
-| ELF inspection | `elvora-elf` | ELF64, PS5 dynamic tags, import libraries, NID symbols and RELA/JMPREL relocations |
-| Guest memory | `elvora-mem` | Reserved arena, tracked commits, checked read/write |
-| Image loading | `elvora-loader` | PT_LOAD/BSS, entry/protection validation, relocation-import extraction, GOT binding |
-| CPU | `elvora-cpu` | Correctness interpreter with stack, call/return, indirect GOT calls and host dispatch; JIT is next |
-| HLE boundary | `elvora-hle` | Exact `(module, library, NID)` registry, token binding, explicit missing-import errors |
-| Platform services | `elvora-platform` | Contained game root, software GPU, bounded mixer, pad state/merge |
-| Runtime | `elvora-runtime` | Session lifecycle, container/ELF loading, HLE wiring, frame production |
-| Launcher protocol | `elvora-protocol` | Versioned typed NDJSON messages, hash-bearing Initialize and limits |
-| Xbox bridge | `elvora-xbox` | Read-only GTA VI/Xbox report and guest memory plan |
-| Executable | `elvora-engine` | `hello`, `inspect`, `xbox`, `run`, `session`, `selftest` |
+| ELF inspection | `arcane-elf` | ELF64, PS5 dynamic tags, import libraries, NID symbols and RELA/JMPREL relocations |
+| Guest memory | `arcane-mem` | Reserved arena, tracked commits, checked read/write |
+| Image loading | `arcane-loader` | PT_LOAD/BSS, entry/protection validation, relocation-import extraction, GOT binding |
+| CPU | `arcane-cpu` | Correctness interpreter with stack, call/return, indirect GOT calls and host dispatch; JIT is next |
+| HLE boundary | `arcane-hle` | Exact `(module, library, NID)` registry, token binding, explicit missing-import errors |
+| Platform services | `arcane-platform` | Contained game root, software GPU, bounded mixer, pad state/merge |
+| Runtime | `arcane-runtime` | Session lifecycle, container/ELF loading, HLE wiring, frame production |
+| Launcher protocol | `arcane-protocol` | Versioned typed NDJSON messages, hash-bearing Initialize and limits |
+| Xbox bridge | `arcane-xbox` | Read-only GTA VI/Xbox report and guest memory plan |
+| Executable | `ARCANE` | `hello`, `inspect`, `xbox`, `run`, `session`, `selftest` |
 
 The Rust conversion backend in `elvora-launcher/rust/core` now depends on the engine's
 `elvora-self` crate, so there is one SELF implementation rather than a second copy. The runtime
@@ -41,18 +41,18 @@ accepts either a bare ELF or a decrypted SELF container.
 ## Verified commands
 
 ```sh
-cd elvora-engine
+cd ARCANE
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-cargo run -p elvora-engine-driver -- hello
-cargo run -p elvora-engine-driver -- selftest
-cargo run -p elvora-engine-driver -- inspect /tmp/gta5-eboot.elf
-cargo run -p elvora-engine-driver -- xbox /path/to/GTA6
+cargo run -p arcane -- hello
+cargo run -p arcane -- selftest
+cargo run -p arcane -- inspect /tmp/gta5-eboot.elf
+cargo run -p arcane -- xbox /path/to/GTA6
 # One control-channel job: send Initialize on stdin; paths and SHA-256 come from it.
 printf '%s\n' '{"protocol_version":1,"session_id":"s","nonce":"n","game_root":"/tmp","image":"/tmp/elvora-tiny.elf","image_sha256":"<64 hex chars>","width":64,"height":64,"max_frames":2}' \
-  | cargo run -p elvora-engine-driver -- session
+  | cargo run -p arcane -- session
 ```
 
 `selftest` builds a tiny ELF in memory and runs it through the real runtime; it is expected to
@@ -63,7 +63,7 @@ silent zero for a missing host implementation.
 
 ## Runtime contract
 
-The launcher starts the signed `elvora-engine` process, reads one `engine.hello` line, sends a
+The launcher starts the signed `ARCANE` process, reads one `engine.hello` line, sends a
 versioned `Initialize` (including `game_root`, `image` and `image_sha256`), and observes
 `Ready`/`LogLine`/`Progress`/`Finished` events. The engine loads exactly those Initialize paths,
 resolves the image below the contained root when relative, and rejects a hash mismatch before

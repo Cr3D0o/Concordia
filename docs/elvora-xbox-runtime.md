@@ -10,7 +10,7 @@ or by the command output quoted in it.
 ```sh
 cd elvora-engine
 python3 /tmp/gen_pe.py            # a synthetic PE32+ dump in /tmp/elvora-xbox-fixture/GTA6
-cargo run -q -p elvora-engine-driver -- xbox-map /tmp/elvora-xbox-fixture/GTA6 --execute 64
+cargo run -q -p arcane -- xbox-map /tmp/elvora-xbox-fixture/GTA6 --execute 64
 ```
 
 ```text
@@ -207,7 +207,7 @@ shown it depends on them.
 
 ```sh
 cd elvora-engine
-cargo run -q -p elvora-engine-driver -- xbox-load /tmp/elvora-xbox-fixture/GTA6 --execute 8
+cargo run -q -p arcane -- xbox-load /tmp/elvora-xbox-fixture/GTA6 --execute 8
 ```
 
 ```text

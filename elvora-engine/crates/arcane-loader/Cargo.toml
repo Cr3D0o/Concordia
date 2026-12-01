@@ -1,0 +1,12 @@
+[package]
+name = "arcane-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Map a clean PS5 ELF into the Elvora guest arena"
+
+[dependencies]
+arcane-abi = { path = "../arcane-abi" }
+arcane-elf = { path = "../arcane-elf" }
+arcane-mem = { path = "../arcane-mem" }

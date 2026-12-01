@@ -1,0 +1,10 @@
+[package]
+name = "arcane-nid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room PS5 NID encoding and name mapping for the Elvora engine"
+
+[dependencies]
+sha1.workspace = true

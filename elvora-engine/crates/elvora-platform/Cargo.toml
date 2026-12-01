@@ -1,9 +1,0 @@
-[package]
-name = "elvora-platform"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-description = "Native platform services for the Elvora engine: sandboxed files, graphics, audio and input"
-
-[dependencies]

@@ -11,7 +11,7 @@ Elvora must launch one signed, native arm64 Rust process that owns the entire PS
 launcher (SwiftUI)
   │ image + game root + settings + session channel
   ▼
-elvora-engine (Rust)
+arcane (Rust)
   ├── container/image/module loader
   ├── guest CPU + memory + threads
   ├── HLE system libraries
@@ -29,18 +29,18 @@ listed below.
 | Domain | Required responsibility | Rust home | State |
 | --- | --- | --- | --- |
 | Container | SELF/fSELF unwrap, hashes, layout validation | `elvora-self` | unwrap + structural checks; launcher/runtime share it |
-| Image | ELF64 program/dynamic headers, TLS, RELA/RELR | `elvora-elf`, `elvora-loader` | ELF + RELA/JMPREL import path |
+| Image | ELF64 program/dynamic headers, TLS, RELA/RELR | `arcane-elf`, `arcane-loader` | ELF + RELA/JMPREL import path |
 | Modules | `.prx` loading, SONAME graph, exports/imports, initialization ordering | not yet | not started |
-| Memory | reserved arena, page protection, aliases, write tracking, guest stacks/TLS | `elvora-mem` | arena + protections; aliases/watch not started |
-| CPU | x86-64 decode, native arm64 translation, TSO/barriers, faults, TLS, threads | `elvora-cpu` | bring-up interpreter; JIT not started |
-| HLE core | libkernel/libc, time, sync, threads, APR/AMM, error contracts | `elvora-hle` | registry + one host-call spine; libraries not started |
+| Memory | reserved arena, page protection, aliases, write tracking, guest stacks/TLS | `arcane-mem` | arena + protections; aliases/watch not started |
+| CPU | x86-64 decode, native arm64 translation, TSO/barriers, faults, TLS, threads | `arcane-cpu` | bring-up interpreter; JIT not started |
+| HLE core | libkernel/libc, time, sync, threads, APR/AMM, error contracts | `arcane-hle` | registry + one host-call spine; libraries not started |
 | HLE services | VideoOut, AudioOut, Pad, SaveData, Net, NP, dialogs, decoders | not yet | not started |
-| Graphics | AGC packet builders, PM4 processor, RDNA shader translation, Metal/Vulkan resources | `elvora-platform::gpu` reference only | software clear/triangle; real path not started |
-| Audio | CoreAudio callback, mixing, resampling, ATRAC9 | `elvora-platform::audio` reference only | bounded mixer; device backend not started |
-| Input | DualSense/HID, keyboard mapping, remote pad merge | `elvora-platform::input` reference only | deterministic state/merge; HID not started |
-| Filesystem | FIOS2/PFS, mounts, overlays, read-only game root, saves | `elvora-platform::fs` | contained read-only root; game filesystem shims not started |
+| Graphics | AGC packet builders, PM4 processor, RDNA shader translation, Metal/Vulkan resources | `arcane-platform::gpu` reference only | software clear/triangle; real path not started |
+| Audio | CoreAudio callback, mixing, resampling, ATRAC9 | `arcane-platform::audio` reference only | bounded mixer; device backend not started |
+| Input | DualSense/HID, keyboard mapping, remote pad merge | `arcane-platform::input` reference only | deterministic state/merge; HID not started |
+| Filesystem | FIOS2/PFS, mounts, overlays, read-only game root, saves | `arcane-platform::fs` | contained read-only root; game filesystem shims not started |
 | Diagnostics | traces, import coverage, crash envelope, replay/probe reports | runtime/protocol beginnings | protocol + explicit missing imports |
-| Launcher | child process, hello/initialize/job events, fd passing, cancellation | `elvora-protocol`, `elvora-engine-driver` | CLI protocol + runtime; Swift integration not started |
+| Launcher | child process, hello/initialize/job events, fd passing, cancellation | `arcane-protocol`, `arcane` | CLI protocol + runtime; Swift integration not started |
 
 ## What the current spine actually proves
 

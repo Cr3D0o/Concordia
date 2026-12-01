@@ -1,21 +1,21 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/elvora-abi",
-    "crates/elvora-cpu",
-    "crates/elvora-elf",
-    "crates/elvora-engine-driver",
-    "crates/elvora-hle",
-    "crates/elvora-inspect",
-    "crates/elvora-loader",
-    "crates/elvora-mem",
-    "crates/elvora-nid",
-    "crates/elvora-platform",
-    "crates/elvora-protocol",
-    "crates/elvora-run",
-    "crates/elvora-runtime",
+    "crates/arcane-abi",
+    "crates/arcane-cpu",
+    "crates/arcane-elf",
+    "crates/arcane",
+    "crates/arcane-hle",
+    "crates/arcane-inspect",
+    "crates/arcane-loader",
+    "crates/arcane-mem",
+    "crates/arcane-nid",
+    "crates/arcane-platform",
+    "crates/arcane-protocol",
+    "crates/arcane-run",
+    "crates/arcane-runtime",
     "crates/elvora-self",
-    "crates/elvora-xbox",
+    "crates/arcane-xbox",
 ]
 
 [workspace.package]

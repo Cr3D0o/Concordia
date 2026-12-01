@@ -1,0 +1,22 @@
+[package]
+name = "arcane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ARCANE: the native Rust game engine executable"
+
+[[bin]]
+name = "arcane"
+path = "src/main.rs"
+
+[dependencies]
+arcane-cpu = { path = "../arcane-cpu" }
+arcane-elf = { path = "../arcane-elf" }
+arcane-hle = { path = "../arcane-hle" }
+arcane-protocol = { path = "../arcane-protocol" }
+arcane-runtime = { path = "../arcane-runtime" }
+elvora-self = { path = "../elvora-self" }
+arcane-xbox = { path = "../arcane-xbox" }
+serde.workspace = true
+serde_json.workspace = true

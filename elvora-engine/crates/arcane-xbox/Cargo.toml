@@ -1,0 +1,13 @@
+[package]
+name = "arcane-xbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only Xbox/GTA VI compatibility and memory-plan bridge for Elvora"
+
+[dependencies]
+arcane-cpu = { path = "../arcane-cpu" }
+arcane-mem = { path = "../arcane-mem" }
+arcane-platform = { path = "../arcane-platform" }
+xbox-detect = { path = "../../../xbox-reader/crates/xbox-detect" }

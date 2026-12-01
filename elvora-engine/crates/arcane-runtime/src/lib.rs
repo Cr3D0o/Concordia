@@ -1,0 +1,447 @@
+//! The Elvora runtime orchestration layer.
+//!
+//! The runtime owns an image, the native platform services, the HLE registry boundary and the
+//! execution loop. It is deliberately independent of AnyPS5's relinker/toolkit: the launcher
+//! supplies a game root and an image, and the engine either binds the exact imports it knows or
+//! reports the unbound identities.
+
+use arcane_cpu::{CpuBackend, CpuError, Interpreter, RunResult};
+use arcane_elf::ElfInfo;
+use arcane_hle::Hle;
+use arcane_loader::{load, LoadError, LoadedImage};
+use arcane_mem::MemoryStats;
+use arcane_platform::fs::{FsError, GameRoot};
+use arcane_platform::gpu::{Framebuffer, GpuBackend, GpuError, Rgba8, SoftwareGpu};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+const PF_W: u32 = 2;
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub image: PathBuf,
+    pub game_root: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub max_frames: u32,
+    pub max_instructions: u64,
+    /// Optional SHA-256 of the image bytes. The session path requires it; the developer CLI can
+    /// omit it when inspecting a local fixture.
+    pub image_sha256: Option<String>,
+}
+
+impl EngineConfig {
+    pub fn new(image: impl Into<PathBuf>, game_root: impl Into<PathBuf>) -> Self {
+        Self {
+            image: image.into(),
+            game_root: game_root.into(),
+            width: 1280,
+            height: 720,
+            max_frames: 1,
+            max_instructions: 1_000_000,
+            image_sha256: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum EngineError {
+    Io(String),
+    Filesystem(String),
+    Load(String),
+    Hle(String),
+    Gpu(String),
+    Cpu(String),
+    Hash(String),
+    Container(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(message)
+            | Self::Filesystem(message)
+            | Self::Load(message)
+            | Self::Hle(message)
+            | Self::Gpu(message)
+            | Self::Cpu(message)
+            | Self::Hash(message)
+            | Self::Container(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<FsError> for EngineError {
+    fn from(error: FsError) -> Self {
+        Self::Filesystem(error.to_string())
+    }
+}
+
+impl From<GpuError> for EngineError {
+    fn from(error: GpuError) -> Self {
+        Self::Gpu(error.to_string())
+    }
+}
+
+impl From<LoadError> for EngineError {
+    fn from(error: LoadError) -> Self {
+        Self::Load(error.to_string())
+    }
+}
+
+impl From<CpuError> for EngineError {
+    fn from(error: CpuError) -> Self {
+        Self::Cpu(error.to_string())
+    }
+}
+
+/// A loaded engine session. It owns the guest arena and the native frame until the session ends.
+pub struct Engine {
+    config: EngineConfig,
+    root: GameRoot,
+    elf_info: ElfInfo,
+    image: LoadedImage,
+    gpu: SoftwareGpu,
+    frames: u64,
+}
+
+impl Engine {
+    pub fn open(config: EngineConfig) -> Result<Self, EngineError> {
+        let root = GameRoot::new(&config.game_root)?;
+        let image_path = root.resolve_image(&config.image)?;
+        let bytes = std::fs::read(&image_path)
+            .map_err(|error| EngineError::Io(format!("{}: {error}", image_path.display())))?;
+        if let Some(expected) = &config.image_sha256 {
+            let actual = sha256_hex(&bytes);
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(EngineError::Hash(format!(
+                    "image hash mismatch: expected {expected}, got {actual}"
+                )));
+            }
+        }
+        // A retail dump is normally a SELF container around the ELF. Unwrap before parsing so
+        // the session accepts the same image the launcher hashes and hands over.
+        let bytes = if elvora_self::is_container(&bytes) {
+            elvora_self::unwrap(&bytes)
+                .map_err(|error| EngineError::Container(error.to_string()))?
+        } else {
+            bytes
+        };
+        let elf_info =
+            ElfInfo::parse(&bytes).map_err(|error| EngineError::Load(error.to_string()))?;
+        let image = load(&bytes)?;
+        let gpu = SoftwareGpu::new(config.width, config.height)?;
+        Ok(Self {
+            config,
+            root,
+            elf_info,
+            image,
+            gpu,
+            frames: 0,
+        })
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    pub fn game_root(&self) -> &Path {
+        self.root.path()
+    }
+
+    pub fn image(&self) -> &LoadedImage {
+        &self.image
+    }
+
+    pub fn framebuffer(&self) -> &Framebuffer {
+        self.gpu.framebuffer()
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// Guest memory accounting for diagnostics and the launcher status panel.
+    pub fn memory_stats(&self) -> MemoryStats {
+        self.image.arena.stats()
+    }
+
+    /// The parsed facts for the exact image that was hash-checked and loaded. This never
+    /// re-opens a path, so a relative path or a SELF container cannot bypass validation.
+    pub fn elf_info(&self) -> &ElfInfo {
+        &self.elf_info
+    }
+
+    /// Binds every relocation import through the HLE registry, then executes the guest.
+    ///
+    /// An image with an import the registry does not implement fails before execution, with the
+    /// exact NID/library identity. The bring-up guest is one-shot, so the runtime then presents
+    /// `max_frames` deterministic frames; a real CPU/render loop will replace that pairing.
+    pub fn run(&mut self, hle: &mut Hle) -> Result<EngineRun, EngineError> {
+        let stack_top = stack_top(&self.image).unwrap_or(self.image.entry);
+        let mut interpreter =
+            Interpreter::new().with_instruction_limit(self.config.max_instructions);
+        if stack_top != 0 {
+            interpreter = interpreter.with_stack_top(stack_top);
+        }
+        let bound = hle
+            .attach(&mut self.image, &mut interpreter)
+            .map_err(|error| EngineError::Hle(error.to_string()))?;
+        let result = interpreter.run(&mut self.image)?;
+
+        // The bring-up program is a one-shot guest, but the runtime still owns the frame
+        // count. A future CPU/render loop will replace this with guest-driven frames.
+        for _ in 0..self.config.max_frames.max(1) {
+            self.gpu.clear(Rgba8::BLACK);
+            self.gpu.present()?;
+            self.frames += 1;
+        }
+        Ok(EngineRun {
+            result,
+            bound_imports: bound,
+            memory: self.image.arena.stats(),
+            frame: self.gpu.framebuffer().clone(),
+        })
+    }
+}
+
+/// The observable result of one engine run.
+pub struct EngineRun {
+    pub result: RunResult,
+    pub bound_imports: usize,
+    pub memory: MemoryStats,
+    pub frame: Framebuffer,
+}
+
+/// The highest writable segment is a conservative initial stack. The real loader will allocate
+/// a dedicated stack and TLS block; keeping this separate makes that future change explicit.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut text = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut text, "{byte:02x}");
+    }
+    text
+}
+
+fn stack_top(image: &LoadedImage) -> Option<u64> {
+    image
+        .segments
+        .iter()
+        .filter(|segment| segment.flags & PF_W != 0)
+        .filter_map(|segment| segment.vaddr.checked_add(segment.memsz))
+        .max()
+        .or_else(|| {
+            image
+                .segments
+                .iter()
+                .filter_map(|segment| segment.vaddr.checked_add(segment.memsz))
+                .max()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcane_hle::{ImportName, ReturnValue};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
+        bytes[at..at + value.len()].copy_from_slice(value);
+    }
+
+    fn synthetic() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 0x200];
+        put(&mut bytes, 0, b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[6] = 1;
+        put(&mut bytes, 16, &0xfe10_u16.to_le_bytes());
+        put(&mut bytes, 18, &0x3e_u16.to_le_bytes());
+        put(&mut bytes, 20, &1_u32.to_le_bytes());
+        put(&mut bytes, 24, &0x1000_u64.to_le_bytes());
+        put(&mut bytes, 32, &0x40_u64.to_le_bytes());
+        put(&mut bytes, 52, &64_u16.to_le_bytes());
+        put(&mut bytes, 54, &56_u16.to_le_bytes());
+        put(&mut bytes, 56, &1_u16.to_le_bytes());
+        let header = 0x40;
+        put(&mut bytes, header, &1_u32.to_le_bytes());
+        put(&mut bytes, header + 4, &7_u32.to_le_bytes());
+        put(&mut bytes, header + 8, &0x100_u64.to_le_bytes());
+        put(&mut bytes, header + 16, &0x1000_u64.to_le_bytes());
+        put(&mut bytes, header + 32, &0x100_u64.to_le_bytes());
+        put(&mut bytes, header + 40, &0x100_u64.to_le_bytes());
+        put(&mut bytes, 0x100, &[0xb8, 42, 0, 0, 0, 0xf4]);
+        bytes
+    }
+
+    /// A synthetic image with a dynamic table, one undefined NID symbol, one JUMP_SLOT
+    /// relocation and a guest `call` through that GOT slot. This exercises the whole spine:
+    /// ELF -> relocation extraction -> HLE attach -> GOT patch -> host dispatch -> guest return.
+    fn import_fixture() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 0x600];
+        put(&mut bytes, 0, b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[6] = 1;
+        put(&mut bytes, 16, &0xfe10_u16.to_le_bytes());
+        put(&mut bytes, 18, &0x3e_u16.to_le_bytes());
+        put(&mut bytes, 20, &1_u32.to_le_bytes());
+        put(&mut bytes, 24, &0x1000_u64.to_le_bytes());
+        put(&mut bytes, 32, &0x40_u64.to_le_bytes());
+        put(&mut bytes, 52, &64_u16.to_le_bytes());
+        put(&mut bytes, 54, &56_u16.to_le_bytes());
+        put(&mut bytes, 56, &2_u16.to_le_bytes());
+
+        // PT_LOAD: file 0x100..0x500, guest 0x1000..0x1400.
+        let load = 0x40;
+        put(&mut bytes, load, &1_u32.to_le_bytes());
+        put(&mut bytes, load + 4, &7_u32.to_le_bytes());
+        put(&mut bytes, load + 8, &0x100_u64.to_le_bytes());
+        put(&mut bytes, load + 16, &0x1000_u64.to_le_bytes());
+        put(&mut bytes, load + 32, &0x400_u64.to_le_bytes());
+        put(&mut bytes, load + 40, &0x400_u64.to_le_bytes());
+        put(&mut bytes, load + 48, &0x1000_u64.to_le_bytes());
+
+        // PT_DYNAMIC: file 0x300..0x3a0, guest 0x1200..0x12a0.
+        let dynamic = 0x78;
+        put(&mut bytes, dynamic, &2_u32.to_le_bytes());
+        put(&mut bytes, dynamic + 4, &4_u32.to_le_bytes());
+        put(&mut bytes, dynamic + 8, &0x300_u64.to_le_bytes());
+        put(&mut bytes, dynamic + 16, &0x1200_u64.to_le_bytes());
+        put(&mut bytes, dynamic + 32, &0xa0_u64.to_le_bytes());
+        put(&mut bytes, dynamic + 40, &0xa0_u64.to_le_bytes());
+        put(&mut bytes, dynamic + 48, &8_u64.to_le_bytes());
+
+        // mov rsp, 0x13f0; call qword ptr [rip+0x70]; hlt
+        let mut code = vec![0x48, 0xbc];
+        code.extend_from_slice(&0x13f0_u64.to_le_bytes());
+        code.extend_from_slice(&[0xff, 0x15, 0x70, 0x00, 0x00, 0x00, 0xf4]);
+        put(&mut bytes, 0x100, &code);
+
+        put(&mut bytes, 0x1a0, b"libkernel\0");
+        put(&mut bytes, 0x1aa, b"GtuZGmN-tKw#A#B\0");
+        put(&mut bytes, 0x1d0, &1_u32.to_le_bytes());
+        put(&mut bytes, 0x1d4, &2_u32.to_le_bytes());
+        // Symbol 1: st_name = 10, st_info = 0x12, undefined.
+        put(&mut bytes, 0x1f8, &10_u32.to_le_bytes());
+        bytes[0x1fc] = 0x12;
+        // Relocation at 0x12c0: GOT 0x1080, symbol 1, JUMP_SLOT.
+        put(&mut bytes, 0x3c0, &0x1080_u64.to_le_bytes());
+        put(&mut bytes, 0x3c8, &(1_u64 << 32 | 7).to_le_bytes());
+
+        let entries = 0x300;
+        let mut entry = |index: usize, tag: u64, value: u64| {
+            put(&mut bytes, entries + index * 16, &tag.to_le_bytes());
+            put(&mut bytes, entries + index * 16 + 8, &value.to_le_bytes());
+        };
+        entry(0, 5, 0x10a0); // DT_STRTAB
+        entry(1, 1, 0); // DT_NEEDED
+        entry(2, 0x6100_0049, 10); // DT_SCE_IMPORT_LIB_NAME
+        entry(3, 4, 0x10d0); // DT_HASH
+        entry(4, 6, 0x10e0); // DT_SYMTAB
+        entry(5, 11, 24); // DT_SYMENT
+        entry(6, 23, 0x12c0); // DT_JMPREL
+        entry(7, 2, 24); // DT_PLTRELSZ
+        entry(8, 20, 7); // DT_PLTREL = DT_RELA
+        entry(9, 0, 0); // DT_NULL
+        bytes
+    }
+
+    fn fixture() -> (EngineConfig, PathBuf) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!(
+            "arcane-runtime-{}-{stamp}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(folder.join("game")).expect("game root");
+        std::fs::write(folder.join("game/eboot.elf"), synthetic()).expect("image");
+        (
+            EngineConfig::new(folder.join("game/eboot.elf"), folder.join("game")),
+            folder,
+        )
+    }
+
+    #[test]
+    fn loads_and_runs_a_fixture_through_the_runtime() {
+        let (mut config, folder) = fixture();
+        config.max_frames = 3;
+        let mut engine = Engine::open(config).expect("open");
+        assert_eq!(engine.image().entry, 0x1000);
+        assert_eq!(engine.elf_info().entry, 0x1000);
+        let run = engine.run(&mut Hle::new()).expect("run");
+        assert_eq!(run.result.state.rax(), 42);
+        assert_eq!(run.bound_imports, 0);
+        assert_eq!(run.frame.width(), 1280);
+        assert_eq!(engine.frames(), 3);
+        assert_eq!(run.memory.reserved_bytes, engine.image().arena.len());
+        assert!(run.memory.committed_bytes > 0);
+        assert!(run.memory.writable_bytes > 0);
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn binds_a_real_relocation_and_calls_the_host_from_guest_code() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "arcane-runtime-import-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(folder.join("game")).expect("game root");
+        let image = folder.join("game/eboot.elf");
+        std::fs::write(&image, import_fixture()).expect("image");
+        let mut engine = Engine::open(EngineConfig {
+            max_frames: 2,
+            width: 16,
+            height: 16,
+            ..EngineConfig::new(&image, folder.join("game"))
+        })
+        .expect("open");
+        let mut hle = Hle::new();
+        hle.register(
+            ImportName::new("GtuZGmN-tKw".parse().expect("NID"), "A", "B"),
+            Box::new(ReturnValue(42)),
+        );
+        let run = engine.run(&mut hle).expect("run");
+        assert_eq!(run.bound_imports, 1);
+        assert_eq!(run.result.state.rax(), 42);
+        assert_eq!(run.result.state.rip, 0x1010);
+        assert_eq!(engine.frames(), 2);
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn rejects_an_image_outside_the_game_root_and_a_wrong_hash() {
+        let (config, folder) = fixture();
+        let outside = EngineConfig::new("/etc/passwd", &config.game_root);
+        assert!(Engine::open(outside).is_err());
+        let wrong = EngineConfig {
+            image_sha256: Some("0".repeat(64)),
+            ..config
+        };
+        assert!(matches!(Engine::open(wrong), Err(EngineError::Hash(_))));
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn reports_missing_game_root() {
+        let missing =
+            std::env::temp_dir().join(format!("arcane-runtime-missing-{}", std::process::id()));
+        let config = EngineConfig::new(missing.join("image"), missing.join("root"));
+        assert!(Engine::open(config).is_err());
+    }
+}

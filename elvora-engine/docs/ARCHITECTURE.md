@@ -52,7 +52,7 @@ are later layers. The engine never assumes a fixed macOS address is free; it res
 
 ### Platform services
 
-`elvora-platform` owns the platform contracts:
+`arcane-platform` owns the platform contracts:
 
 - `fs::GameRoot`: read-only, canonical containment and symlink escape rejection.
 - `gpu::GpuBackend`: reference software clear/triangle and a readable RGBA frame; Metal/wgpu
@@ -87,30 +87,30 @@ sources; unknown behavior remains unknown.
 
 | Crate | Responsibility |
 | --- | --- |
-| `elvora-nid` | clean-room NID encoding and debug name index |
-| `elvora-abi` | addresses, import keys, host registry, alignment |
+| `arcane-nid` | clean-room NID encoding and debug name index |
+| `arcane-abi` | addresses, import keys, host registry, alignment |
 | `elvora-self` | SELF/fSELF unwrap and structural validation |
-| `elvora-elf` | bounded ELF64, PS5 imports, RELA/JMPREL |
-| `elvora-mem` | reserved guest arena and checked protections |
-| `elvora-loader` | PT_LOAD/BSS, entry/protection validation, import extraction/binding |
-| `elvora-cpu` | interpreter, stack/call/ret, host token dispatch |
-| `elvora-hle` | exact import registry and HLE installation |
-| `elvora-platform` | filesystem, software GPU, audio, input |
-| `elvora-runtime` | image/session orchestration and frame production |
-| `elvora-protocol` | versioned launcher messages |
-| `elvora-xbox` | read-only Xbox/GTA VI compatibility and memory-plan bridge |
-| `elvora-engine-driver` | `elvora-engine` executable |
-| `elvora-inspect`, `elvora-run` | development probes |
+| `arcane-elf` | bounded ELF64, PS5 imports, RELA/JMPREL |
+| `arcane-mem` | reserved guest arena and checked protections |
+| `arcane-loader` | PT_LOAD/BSS, entry/protection validation, import extraction/binding |
+| `arcane-cpu` | interpreter, stack/call/ret, host token dispatch |
+| `arcane-hle` | exact import registry and HLE installation |
+| `arcane-platform` | filesystem, software GPU, audio, input |
+| `arcane-runtime` | image/session orchestration and frame production |
+| `arcane-protocol` | versioned launcher messages |
+| `arcane-xbox` | read-only Xbox/GTA VI compatibility and memory-plan bridge |
+| `arcane` | `ARCANE` executable |
+| `arcane-inspect`, `arcane-run` | development probes |
 
 ## Milestones and exit criteria
 
 See [REPLACEMENT.md](REPLACEMENT.md#milestones). The next gate is M2: load a real `sce_module`
 graph. SELF handling moved into `elvora-self`; M1's relocation/HLE spine is present and tested.
 
-The Xbox path is intentionally separate from the PS5 loader. `elvora-engine xbox <dump>` runs
+The Xbox path is intentionally separate from the PS5 loader. `arcane xbox <dump>` runs
 `xbox-detect` read-only and reports the PE image's preferred base, entry, protections, TLS and
 relocations. It does not map a PE, execute x86-64, or provide GDK/D3D12.X services. See
-[`docs/elvora-xbox-memory.md`](../../docs/elvora-xbox-memory.md).
+[`docs/arcane-xbox-memory.md`](../../docs/arcane-xbox-memory.md).
 
 ## Risks
 
