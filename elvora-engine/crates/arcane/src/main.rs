@@ -177,6 +177,22 @@ fn xbox_map(path: &Path, options: &[String]) -> ExitCode {
     }
 }
 
+fn print_gdk_heap(dispatch: &arcane_xbox::dispatch::XboxDispatch) {
+    if let Ok(gdk) = dispatch.gdk().lock() {
+        let stats = gdk.heap_stats();
+        println!(
+            "gdk heap: used={} free={} largest_free={} fragments={} peak={} requests={} failures={}",
+            stats.used,
+            stats.free,
+            stats.largest_free,
+            stats.free_fragments,
+            stats.peak_used,
+            stats.allocation_requests,
+            stats.allocation_failures
+        );
+    }
+}
+
 /// Loads the title through the unified guest space: sections, relocations, imports and TLS.
 ///
 /// This is the loader path the runtime uses; `xbox-map` remains the mapping-only view.
@@ -303,19 +319,7 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                     }
                 );
             }
-            if let Ok(gdk) = dispatch.gdk().lock() {
-                let stats = gdk.heap_stats();
-                println!(
-                    "gdk heap: used={} free={} largest_free={} fragments={} peak={} requests={} failures={}",
-                    stats.used,
-                    stats.free,
-                    stats.largest_free,
-                    stats.free_fragments,
-                    stats.peak_used,
-                    stats.allocation_requests,
-                    stats.allocation_failures
-                );
-            }
+            print_gdk_heap(&dispatch);
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -334,19 +338,7 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                     }
                 );
             }
-            if let Ok(gdk) = dispatch.gdk().lock() {
-                let stats = gdk.heap_stats();
-                println!(
-                    "gdk heap: used={} free={} largest_free={} fragments={} peak={} requests={} failures={}",
-                    stats.used,
-                    stats.free,
-                    stats.largest_free,
-                    stats.free_fragments,
-                    stats.peak_used,
-                    stats.allocation_requests,
-                    stats.allocation_failures
-                );
-            }
+            print_gdk_heap(&dispatch);
             ExitCode::SUCCESS
         }
     }
