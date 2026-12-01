@@ -1,21 +1,168 @@
+<div align="center">
+
+<img src="elvora-launcher/Assets/ElvoraIcon.png" width="112" alt="Elvora icon" />
+
 # Elvora
 
-Work on running PS5 and Xbox titles on macOS. Made by Credo.
+**PS5 and Xbox compatibility work for Apple silicon.**
 
-- `elvora-launcher/`: the Elvora SwiftUI launcher (PS5-style home screen). `scripts/bundle.sh` builds `dist/Elvora.app`; `swift run Elvora` runs it in development. GPL-2.0, see its `LICENSE`.
-- `elvora-launcher/rust/unlocker/`: the Rust relink supervisor the launcher's unlock pipeline uses (`scripts/build-rust.sh`). It owns the relinker run, progress, failed-module retry, option fallback, pause/resume/cancel and background priority; Swift keeps the UI and bundle assembly.
-- `elvora-launcher/rust/core/`: the Rust conversion backend (`elvora-backend`). It unwraps SELF/fSELF containers into clean ELFs for the relinker (sharing `elvora-engine/crates/elvora-self`); Swift calls it and keeps the interface and app bundle.
-- `elvora-engine/`: **ARCANE** (Advanced Runtime for Compatibility And Native Execution), the clean-room native Rust engine replacement. It now owns the loader, RELA/NID import binding, HLE boundary, CPU spine, contained filesystem, software GPU, audio mixer, pad state, runtime and launcher protocol; it is still early in compatibility and is not yet a playable engine.
-- `docs/launcher-fixes.md`: three fixes for the launcher, with tests.
-- `docs/findings-macos-address-space.md`: why Ghost of Yotei cannot map its heaps on macOS, with the experiments run.
-- `xbox-reader/`: read-only identification, decoding and extraction of Xbox files on macOS (Rust). `xbox-compat` reports the macOS compatibility boundary for a GTA VI/Xbox Series dump, including PE memory plans. See its `README.md` and `docs/macos-compatibility.md`.
-- `docs/elvora-xbox-memory.md`: the Xbox-to-Apple-silicon memory comparison, implemented plan and remaining runtime boundary.
-- `docs/elvora-xbox-runtime.md`: the implemented host mapper, x86-64 interpreter subset, GDK HLE modules, D3D12.X command lowering, Metal shader emission and audio/input backends, with the exact remaining gaps.
-- `arcane xbox <dump>`: the engine's read-only GTA VI/Xbox preflight and memory-plan entry point.
-- `arcane xbox-map <dump> [--execute <n>]`: maps the title image for real (section bytes, BSS zero-fill, host-page protections) and can run guest instructions from its entry through the interpreter.
-- `arcane xbox-load <dump> [--execute <n>]`: loads through the unified guest space — sections, HIGHLOW/DIR64 relocations, IAT binding with a resolved/unresolved report, and the TLS template and index — then runs the entry with a guest stack. See `docs/elvora-xbox-runtime.md`.
-- `patches/`: game patch descriptors (data only; no game files or executables are stored here).
+A native macOS launcher, a clean-room Rust engine, and read-only analysis tools — built in the open.
 
-The launcher boots to its own home screen. Unlocking games currently needs an engine toolkit (relinker, libraries, Vulkan/MoltenVK), which is not built or bundled here; Settings → Engine now lists a single engine, ARCANE. The toolkit picker, GitHub engine downloads and the Your Own Build folder were removed, and the Rust engine is not yet wired into the unlock pipeline. The `elvora-engine/` workspace is the native Rust replacement under active construction: SELF/ELF loading, relocation/NID binding, the HLE execution spine, hash-verified session and platform contracts are implemented, while the module graph, commercial HLE coverage, AGC/PM4 shaders and the launcher switch remain future phases.
+[![Latest release](https://img.shields.io/github/v/release/Cr3D0o/Elvora?style=flat-square&label=release&color=6D28D9)](https://github.com/Cr3D0o/Elvora/releases/latest)
+[![License](https://img.shields.io/github/license/Cr3D0o/Elvora?style=flat-square&color=2563EB)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Apple%20silicon-111111?style=flat-square&logo=apple)](https://github.com/Cr3D0o/Elvora/releases/latest)
+[![macOS](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square)](https://github.com/Cr3D0o/Elvora/releases/latest)
+[![Rust](https://img.shields.io/badge/Rust-stable-B7410E?style=flat-square&logo=rust&logoColor=white)](elvora-engine)
 
-The `xbox-reader` boundary is available through `arcane xbox`, and the engine loads Xbox PE images through one guest address space: sections are mapped and protected at the 4 KiB guest / 16 KiB host page boundary (a page that would be writable and executable is never made so), IAT slots are bound to per-symbol stub tokens or reported unresolved with a reason, HIGHLOW and DIR64 relocations are applied with a non-zero-delta test, and the TLS template and index are installed. Guest threads are host threads over the shared space with join, TLS cleanup and mutex/event/semaphore waits. The x86-64 interpreter includes CMOVcc, SETcc, SHLD/SHRD and BSWAP on top of its earlier subset. Still missing: dispatching bound import tokens to the GDK host table, a D3D12.X device, RDNA decoding, TLS callback invocation, guest-side thread creation exports and a CoreAudio/GameController device path. No GTA VI startup is claimed without the actual files and a runtime trace.
+[Download](https://github.com/Cr3D0o/Elvora/releases/latest) · [Build from source](#build-from-source) · [ARCANE engine](#arcane) · [Documentation](#documentation)
+
+</div>
+
+---
+
+> [!IMPORTANT]
+> **Elvora does not run PS5 titles end to end yet.** The launcher is usable today; ARCANE, the native engine, is an execution spine under active construction. Nothing in this repository claims full compatibility, and no game files are included.
+
+## What is Elvora?
+
+Elvora is a macOS project in three parts:
+
+| | Component | What it does |
+| --- | --- | --- |
+| 🖥 | **[Elvora Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
+| ⚙️ | **[ARCANE](elvora-engine)** | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. |
+| 🔎 | **[xbox-reader](xbox-reader)** | Read-only identification, decoding and extraction of Xbox files, including a compatibility preflight for Xbox Series dumps. |
+
+Everything is native: no Electron, no Windows runtime, no downloaded C++ emulator.
+
+## Current status
+
+| Area | State |
+| --- | --- |
+| Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
+| ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, TLS, guest threads and a growing x86-64 interpreter run under tests. D3D12.X, RDNA decoding and the full GDK surface are not implemented. |
+| Xbox reader | **Working.** Read-only reports, archive carving, mesh decoding and PE memory plans. It never modifies a game file. |
+| Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
+
+The launcher's unlock pipeline uses a relinker/kernel toolkit that is not bundled in this repository. `Settings → Engine` lists **ARCANE** as the engine; the Rust engine is not yet wired into that unlock path.
+
+## Install
+
+1. Download **`Elvora-macOS.zip`** from the [latest release](https://github.com/Cr3D0o/Elvora/releases/latest).
+2. Unzip and move `Elvora.app` to `/Applications`.
+3. Requires **Apple silicon** and **macOS 14 (Sonoma)** or newer.
+
+Releases are code-signed and ship `SHA256SUMS` plus `SHA256SUMS.sig`.
+
+## Build from source
+
+### Requirements
+
+- macOS 14+ on Apple silicon
+- Xcode 15+ / Swift 5.9+
+- Stable Rust (`rustup`)
+- `cmake` and `ninja` only if you build an external toolkit
+
+### Launcher
+
+```sh
+cd elvora-launcher
+swift run Elvora              # run in development
+scripts/bundle.sh             # build dist/Elvora.app
+scripts/build-rust.sh         # build the Rust unlock supervisor only
+```
+
+### ARCANE engine
+
+```sh
+cd elvora-engine
+cargo test --workspace
+cargo run -q -p arcane -- hello
+cargo run -q -p arcane -- selftest
+```
+
+### Xbox reader
+
+```sh
+cd xbox-reader
+cargo test
+cargo build --release
+./target/release/xbox-compat /path/to/dump
+```
+
+## ARCANE
+
+ARCANE is the native replacement for an external relinker/C++ runtime. It owns its loader, guest execution, import boundary and platform services; it does not invoke a downloaded relinker or a Vulkan dylib.
+
+```sh
+cargo run -q -p arcane -- hello
+cargo run -q -p arcane -- inspect <elf>
+cargo run -q -p arcane -- xbox <dump-folder-or-image>
+cargo run -q -p arcane -- xbox-map <dump> [--execute <n>]
+cargo run -q -p arcane -- xbox-load <dump> [--execute <n>]
+cargo run -q -p arcane -- run <elf> [--root <game-root>] [--frames <n>]
+```
+
+Implemented and tested:
+
+- Guest memory: one reserved space, labelled regions, `map`/`unmap`/`protect`, guest↔host translation, per-host-page protection union with W^X conflicts recorded.
+- Loader: sections, BSS zero-fill, HIGHLOW and DIR64 relocations, IAT binding with resolved/unresolved reasons, TLS template and index.
+- Threads: host threads over the shared space with join, TLS cleanup and mutex/event/semaphore waits.
+- CPU: CMOVcc, SETcc, SHLD/SHRD, BSWAP and the earlier interpreter subset.
+
+Not implemented yet: GDK dispatch for bound import tokens, TLS callback invocation, guest-side thread creation, a D3D12.X device, RDNA decoding, SSE/AVX, and the Metal presenter. See [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) for the exact boundary.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    L["Elvora Launcher<br/>SwiftUI"] --> U["Unlock pipeline<br/>Rust supervisor"]
+    U --> B["Relinked game bundle"]
+    E["ARCANE<br/>Rust engine"] --> M["Guest memory · threads"]
+    E --> H["ELF / PE loader · HLE"]
+    R["xbox-reader<br/>read-only"] --> P["Reports · memory plans"]
+```
+
+## Repository layout
+
+```text
+elvora-launcher/        SwiftUI app, Rust unlock supervisor and SELF backend
+  Sources/              launcher UI and ElvoraCore
+  rust/unlocker/        relink supervisor
+  rust/core/            SELF → ELF conversion backend
+elvora-engine/          ARCANE workspace (arcane-* crates)
+  crates/arcane         CLI: hello, inspect, xbox, run, session, selftest
+  crates/arcane-*       abi, cpu, elf, hle, inspect, loader, mem, nid,
+                        platform, protocol, run, runtime, xbox
+xbox-reader/            read-only Xbox tooling (xbox-compat, xbox-stream, …)
+patches/                game patch descriptors (data only)
+docs/                   design notes, runtime boundaries and investigations
+```
+
+## Documentation
+
+| Document | Contents |
+| --- | --- |
+| [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) | Host mapper, interpreter subset, GDK modules, D3D12.X lowering, shaders and the remaining gaps |
+| [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
+| [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
+| [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
+| [elvora-engine/docs/ARCHITECTURE.md](elvora-engine/docs/ARCHITECTURE.md) | ARCANE crate map and runtime design |
+| [elvora-engine/docs/REPLACEMENT.md](elvora-engine/docs/REPLACEMENT.md) | What the native engine replaces, and what is still missing |
+| [xbox-reader/docs/macos-compatibility.md](xbox-reader/docs/macos-compatibility.md) | Read-only compatibility preflight for Xbox dumps |
+
+## Contributing
+
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first — it covers the build, the test commands and the rules for game data.
+
+Please report security problems privately, as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Elvora is free software under the **GNU General Public License v2.0 only** — see [LICENSE](LICENSE). Vendored dependencies keep their own licenses (WebRTC BSD-3-Clause, LiveKit Apache-2.0, LibAtrac9).
+
+---
+
+<div align="center">
+<sub>Made by <a href="https://github.com/Cr3D0o">Credo</a>. Not affiliated with Sony Interactive Entertainment or Microsoft. Elvora ships no game files; use it only with titles you own.</sub>
+</div>

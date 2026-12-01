@@ -1,4 +1,4 @@
-# Elvora Engine
+# ARCANE Engine
 
 The native Rust runtime for Elvora. This is the replacement program for the external
 AnyPS5/AnyPS5-ARM C++ runtime, not a wrapper around it. The `ARCANE` binary owns its

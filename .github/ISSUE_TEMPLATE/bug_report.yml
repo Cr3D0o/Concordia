@@ -1,0 +1,68 @@
+name: Bug report
+description: Something in the launcher, the ARCANE engine or the Xbox reader is wrong.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please do not attach game dumps, decrypted executables, keys, saves or profiles.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Elvora Launcher
+        - ARCANE engine
+        - Xbox reader
+        - Release / signing
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Elvora version
+      description: From the app's About screen or the release tag.
+      placeholder: "0.1.5"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac model
+      placeholder: "macOS 14.6, MacBook Pro M3"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Select ...
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Paste log lines here, with paths and personal data removed.
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Confirmation
+      options:
+        - label: I did not attach any game data, keys, saves or profiles.
+          required: true
+        - label: I checked the README and the documents under docs/ first.
+          required: false

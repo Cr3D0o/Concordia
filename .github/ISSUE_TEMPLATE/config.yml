@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/Cr3D0o/Elvora/security/advisories/new
+    about: Report a vulnerability privately. Do not open a public issue.
+  - name: Documentation
+    url: https://github.com/Cr3D0o/Elvora/blob/main/docs/README.md
+    about: Read the design notes and compatibility boundaries first.
+  - name: Latest release
+    url: https://github.com/Cr3D0o/Elvora/releases/latest
+    about: Download the newest signed build.

@@ -1,0 +1,63 @@
+# Contributing to Elvora
+
+Thanks for helping. Elvora is a macOS project: a SwiftUI launcher, the ARCANE Rust engine and read-only Xbox tooling. This guide covers how to build it, what to test, and the few rules that matter.
+
+## Before you start
+
+- Open an issue before a large change, so the approach can be agreed first.
+- Small fixes, documentation and test improvements can go straight to a pull request.
+- Never include game dumps, decrypted executables, keys, saves, profiles or `.Elvora` stores in an issue, a pull request or a test fixture. Describe the problem and attach a log instead.
+
+## Requirements
+
+- macOS 14+ on Apple silicon
+- Xcode 15+ (Swift 5.9+)
+- Stable Rust with `rustup`
+- `cmake` and `ninja` only when building an external toolkit
+
+## Build and test
+
+Launcher:
+
+```sh
+cd elvora-launcher
+swift build
+swift test --filter ElvoraTests
+scripts/bundle.sh
+```
+
+ARCANE engine:
+
+```sh
+cd elvora-engine
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+Xbox reader:
+
+```sh
+cd xbox-reader
+cargo test
+```
+
+If a check cannot run on your machine, say so in the pull request rather than skipping it silently.
+
+## Code style
+
+- Rust: `cargo fmt`, no new Clippy warnings. Prefer explicit errors over panics in loader, memory and file-facing code.
+- Swift: match the surrounding file; keep the separation between `Sources/Elvora` (UI) and `Sources/ElvoraCore` (no UI).
+- Comments explain why, not what. State limitations honestly instead of claiming compatibility that is not tested.
+- New behaviour needs a test that fails without it.
+
+## Commits and pull requests
+
+- Keep commits focused and write the message in the imperative mood: `Fix TLS block cleanup on thread join`.
+- A pull request should say what changed, why, and what you ran to verify it.
+- Update the README or the documents under `docs/` when behaviour or the compatibility boundary changes.
+- Do not force-push a branch that is under review.
+
+## Licensing
+
+Elvora is licensed under the GNU General Public License v2.0 only. By contributing, you agree that your work is released under the same license. Do not paste code from projects with an incompatible license.
