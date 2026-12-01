@@ -346,6 +346,6 @@ mod tests {
         let status = ImportStatus::Unresolved("no host implementation".to_owned());
         assert_eq!(status.label(), "unresolved");
         assert_eq!(status.reason(), Some("no host implementation"));
-        assert_eq!(ImportStatus::MissingModule.reason().is_some(), true);
+        assert!(ImportStatus::MissingModule.reason().is_some());
     }
 }

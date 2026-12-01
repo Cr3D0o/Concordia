@@ -349,6 +349,12 @@ impl GuestArena {
     }
 }
 
+// SAFETY: the arena uniquely owns its anonymous mapping. `mmap`, `mprotect` and `munmap` are
+// thread-agnostic, every access through the safe API borrows the arena, and `SharedSpace`
+// serialises concurrent access with a mutex. Moving the owner to another thread transfers a
+// mapping, not a borrowed pointer.
+unsafe impl Send for GuestArena {}
+
 impl Drop for GuestArena {
     fn drop(&mut self) {
         // SAFETY: this is the exact reservation created in `reserve`.

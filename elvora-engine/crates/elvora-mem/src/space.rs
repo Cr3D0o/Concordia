@@ -138,7 +138,7 @@ impl GuestSpace {
     /// pages. Nothing is committed until a region is mapped or allocated.
     pub fn reserve(base: u64, len: u64) -> io::Result<Self> {
         let host_page = host_page_size() as u64;
-        if base % host_page != 0 {
+        if !base.is_multiple_of(host_page) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("guest base 0x{base:x} is not {host_page:#x} aligned"),

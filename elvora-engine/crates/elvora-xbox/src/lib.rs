@@ -14,6 +14,7 @@ pub mod loader;
 pub mod mapper;
 pub(crate) mod pe_view;
 pub mod relocations;
+pub mod threads;
 pub mod tls;
 
 use std::io;

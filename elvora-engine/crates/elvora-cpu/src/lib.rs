@@ -719,10 +719,98 @@ impl Interpreter {
                         )?;
                         state.rip = cursor.address;
                     }
-                    _ => {
+                    // CMOVcc r32/64, r/m32/64. The source is read unconditionally, as the
+                    // architecture does; the destination is written only when the condition holds.
+                    0x40..=0x4f => {
+                        if operand_override {
+                            return Err(CpuError::Unsupported { rip: start, opcode: second });
+                        }
+                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        let value =
+                            read_operand(memory, decoded.operand, size, state, rex_present)?;
+                        if condition(second & 0x0f, state) {
+                            write_operand(
+                                memory,
+                                Operand::Register(decoded.reg),
+                                size,
+                                value,
+                                state,
+                                rex_present,
+                            )?;
+                        }
+                        state.rip = cursor.address;
+                    }
+                    // SETcc r/m8.
+                    0x90..=0x9f => {
+                        if operand_override {
+                            return Err(CpuError::Unsupported { rip: start, opcode: second });
+                        }
+                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        let value = u64::from(condition(second & 0x0f, state));
+                        write_operand(
+                            memory,
+                            decoded.operand,
+                            1,
+                            value,
+                            state,
+                            rex_present,
+                        )?;
+                        state.rip = cursor.address;
+                    }
+                    // SHLD/SHRD r/m32/64, r32/64, imm8 | CL.
+                    0xa4 | 0xa5 | 0xac | 0xad => {
+                        if operand_override {
+                            return Err(CpuError::Unsupported { rip: start, opcode: second });
+                        }
+                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        let count = if second & 1 == 0 {
+                            u64::from(cursor.u8(memory)?)
+                        } else {
+                            read_register(state, 1, 1, rex_present) & 0xff
+                        };
+                        let destination =
+                            read_operand(memory, decoded.operand, size, state, rex_present)?;
+                        let source = read_operand(
+                            memory,
+                            Operand::Register(decoded.reg),
+                            size,
+                            state,
+                            rex_present,
+                        )?;
+                        let result = shift_double(
+                            destination,
+                            source,
+                            count,
+                            size,
+                            matches!(second, 0xa4 | 0xa5),
+                            state,
+                        );
+                        write_operand(
+                            memory,
+                            decoded.operand,
+                            size,
+                            result,
+                            state,
+                            rex_present,
+                        )?;
+                        state.rip = cursor.address;
+                    }
+                    // BSWAP r32/64.
+                    0xc8..=0xcf => {
+                        let index = (second & 7) | rex_extension(rex, 0x01);
+                        let value = state.registers[usize::from(index & 15)];
+                        let swapped = if size == 8 {
+                            value.swap_bytes()
+                        } else {
+                            u64::from((value as u32).swap_bytes())
+                        };
+                        write_register(state, index, size, swapped, rex_present);
+                        state.rip = cursor.address;
+                    }
+                    other => {
                         return Err(CpuError::Unsupported {
                             rip: start,
-                            opcode: second,
+                            opcode: other,
                         })
                     }
                 }
@@ -1148,6 +1236,58 @@ fn shift(operation: u8, value: u64, count: u64, size: u8, state: &mut GuestState
     result & width
 }
 
+/// SHLD/SHRD: the result takes bits from both registers and keeps the last bit shifted out in
+/// CF. A count at or beyond the operand size yields the source register, and past that zero;
+/// the architecture leaves those cases undefined, so the choice is documented rather than
+/// guessed per title.
+fn shift_double(
+    destination: u64,
+    source: u64,
+    count: u64,
+    size: u8,
+    left: bool,
+    state: &mut GuestState,
+) -> u64 {
+    let width = mask(size);
+    let bits = u64::from(bit_count(size));
+    let destination = destination & width;
+    let source = source & width;
+    let count = count & 0x3f;
+    if count == 0 {
+        return destination;
+    }
+    let (result, carry) = if left {
+        let carry = (destination >> (bits - count.min(bits))) & 1 != 0;
+        let result = if count < bits {
+            ((destination << count) | (source >> (bits - count))) & width
+        } else if count == bits {
+            source
+        } else {
+            0
+        };
+        (result, carry)
+    } else {
+        let carry = (destination >> (count.min(bits) - 1)) & 1 != 0;
+        let result = if count < bits {
+            ((destination >> count) | (source << (bits - count))) & width
+        } else if count == bits {
+            source
+        } else {
+            0
+        };
+        (result, carry)
+    };
+    set_flags(state, result, width, bit_count(size), carry, false);
+    state.rflags &= !flags::OF;
+    if count == 1 {
+        let sign = 1_u64 << (bit_count(size) - 1);
+        if (destination & sign != 0) != (result & sign != 0) {
+            state.rflags |= flags::OF;
+        }
+    }
+    result
+}
+
 fn multiply(value: u64, size: u8, signed: bool, state: &mut GuestState) -> Result<(), CpuError> {
     let rip = state.rip;
     // One-operand MUL/IMUL is only modelled at 32 and 64 bits; the 8/16-bit accumulator forms
@@ -1313,6 +1453,51 @@ mod tests {
         assert_eq!(result.state.rax(), 42);
         assert_eq!(result.instructions, 3);
         assert_eq!(result.state.rip, 0x1006);
+    }
+
+    #[test]
+    fn sets_a_byte_from_a_condition_code() {
+        // mov eax, 5; cmp eax, 5; sete cl; movzx eax, cl; hlt
+        let code = [
+            0xb8, 5, 0, 0, 0, 0x83, 0xf8, 5, 0x0f, 0x94, 0xc1, 0x0f, 0xb6, 0xc1, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 1);
+    }
+
+    #[test]
+    fn conditionally_moves_a_register() {
+        // mov eax, 7; xor ecx, ecx; cmp ecx, ecx; cmove eax, ecx; hlt
+        let code = [
+            0xb8, 7, 0, 0, 0, 0x31, 0xc9, 0x39, 0xc9, 0x0f, 0x44, 0xc1, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 0);
+        // The opposite condition leaves the destination alone.
+        let code = [
+            0xb8, 7, 0, 0, 0, 0x31, 0xc9, 0x39, 0xc9, 0x0f, 0x45, 0xc1, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 7);
+    }
+
+    #[test]
+    fn shifts_across_two_registers() {
+        // mov eax, 0x12345678; mov ecx, 0x9abcdef0; shld eax, ecx, 4; hlt
+        let code = [
+            0xb8, 0x78, 0x56, 0x34, 0x12, 0xb9, 0xf0, 0xde, 0xbc, 0x9a, 0x0f, 0xa4, 0xc8, 0x04,
+            0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 0x2345_6789);
+
+        // The same registers with shrd eax, ecx, 4.
+        let mut code = code.to_vec();
+        code[11] = 0xac;
+        assert_eq!(run(&code, &[]).state.rax(), 0x0123_4567);
+    }
+
+    #[test]
+    fn byte_swaps_a_register() {
+        // mov eax, 0x11223344; bswap eax; hlt
+        let code = [0xb8, 0x44, 0x33, 0x22, 0x11, 0x0f, 0xc8, 0xf4];
+        assert_eq!(run(&code, &[]).state.rax(), 0x4433_2211);
     }
 
     #[test]

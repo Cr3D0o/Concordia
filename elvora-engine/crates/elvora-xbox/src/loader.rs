@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn loads_relocates_binds_and_installs_tls() {
-        let (path, bytes) = write_fixture();
+        let (path, _bytes) = write_fixture();
         let loaded = load_path(&path, LoadOptions::default()).expect("load");
         assert_eq!(loaded.image_base, BASE);
         assert_eq!(loaded.entry, BASE + 0x1000);
