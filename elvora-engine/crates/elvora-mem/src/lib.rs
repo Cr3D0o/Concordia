@@ -6,6 +6,10 @@
 
 #![cfg(unix)]
 
+mod space;
+
+pub use space::{GuestSpace, Region, RegionKind, SharedPage, SharedSpace, SpaceError, GUEST_PAGE};
+
 use elvora_abi::{align_up, GUEST_PAGE_SIZE};
 use std::io;
 use std::ptr::{self, NonNull};
@@ -205,6 +209,37 @@ impl GuestArena {
         Ok(())
     }
 
+    /// Removes commitment for a page-aligned range: the pages become `PROT_NONE` again.
+    ///
+    /// The range must be non-empty, page-aligned and inside the reservation. A read or write
+    /// that touches it afterwards fails with the same error as an uncommitted page.
+    pub fn decommit(&mut self, offset: usize, len: usize) -> io::Result<()> {
+        self.check_range(offset, len)?;
+        if len == 0
+            || !offset.is_multiple_of(host_page_size())
+            || !len.is_multiple_of(host_page_size())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "decommit range must be non-empty and page-aligned",
+            ));
+        }
+        // SAFETY: the range is inside the reservation and page-aligned.
+        let result = unsafe {
+            libc::mprotect(
+                self.base.as_ptr().add(offset).cast::<libc::c_void>(),
+                len,
+                libc::PROT_NONE,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let end = offset + len;
+        self.committed.retain(|range| range.end <= offset || range.start >= end);
+        Ok(())
+    }
+
     /// Reads a committed range. Fails instead of faulting when a page was never committed.
     pub fn read(&self, offset: usize, len: usize) -> io::Result<&[u8]> {
         self.check_range(offset, len)?;
@@ -305,7 +340,7 @@ impl GuestArena {
         self.committed = merged;
     }
 
-    /// The protection of a single committed host page, for diagnostics and tests.
+        /// The protection of a single committed host page, for diagnostics and tests.
     pub fn protection_of(&self, offset: usize) -> Option<Protection> {
         self.committed
             .iter()
@@ -414,3 +449,4 @@ mod tests {
         assert_eq!(arena.stats().committed_bytes, GUEST_PAGE_SIZE * 3);
     }
 }
+

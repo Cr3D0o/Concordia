@@ -1,0 +1,541 @@
+//! The loader: maps an Xbox PE32+ image into the unified guest space, relocates it, binds its
+//! imports and installs TLS — in the order the image format requires.
+//!
+//! The sequence is deliberate: every section is mapped writable, relocations rewrite addresses,
+//! IAT slots are patched, the TLS index is written, and only then are the image's real section
+//! protections applied. Applying protections first would make relocation and IAT writes fail on
+//! read-only and executable sections.
+
+use crate::imports::{self, ImportError, ImportReport};
+use crate::pe_view::PeView;
+use crate::relocations::{self, RelocationError, RelocationOptions, RelocationReport};
+use crate::tls::{self, TlsError, TlsLayout};
+use elvora_cpu::{CpuError, Memory};
+use elvora_mem::{GuestSpace, Protection, Region, RegionKind, SharedPage, SpaceError};
+use std::fmt;
+use std::path::Path;
+use xbox_detect::memory::{MemoryPlan, Protection as PlanProtection};
+use xbox_detect::pe;
+
+/// Bytes reserved beyond the image for TLS, thread stacks and the GDK heap.
+const EXTRA_SPACE: u64 = 0x2_0000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// Keep an image whose relocation table has a type the loader does not implement.
+    pub allow_unsupported_relocations: bool,
+}
+
+#[derive(Debug)]
+pub enum LoadError {
+    Io(String),
+    Space(SpaceError),
+    Relocation(RelocationError),
+    Import(ImportError),
+    Tls(TlsError),
+    Plan(String),
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(message) | Self::Plan(message) => f.write_str(message),
+            Self::Space(error) => write!(f, "memory: {error}"),
+            Self::Relocation(error) => write!(f, "relocations: {error}"),
+            Self::Import(error) => write!(f, "imports: {error}"),
+            Self::Tls(error) => write!(f, "tls: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+impl From<std::io::Error> for LoadError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+impl From<SpaceError> for LoadError {
+    fn from(error: SpaceError) -> Self {
+        Self::Space(error)
+    }
+}
+
+impl From<RelocationError> for LoadError {
+    fn from(error: RelocationError) -> Self {
+        Self::Relocation(error)
+    }
+}
+
+impl From<ImportError> for LoadError {
+    fn from(error: ImportError) -> Self {
+        Self::Import(error)
+    }
+}
+
+impl From<TlsError> for LoadError {
+    fn from(error: TlsError) -> Self {
+        Self::Tls(error)
+    }
+}
+
+/// A loaded Xbox image, with every subsystem's report.
+pub struct LoadedXbox {
+    pub space: GuestSpace,
+    pub entry: u64,
+    pub image_base: u64,
+    pub preferred_base: u64,
+    pub image_size: u64,
+    pub imports: ImportReport,
+    pub relocations: RelocationReport,
+    pub tls: Option<TlsLayout>,
+    /// False when the host refused executable code pages or a page had to stay writable.
+    pub execute_available: bool,
+    pub conflicts: Vec<SharedPage>,
+    pub sections: Vec<Region>,
+    pub mapped_bytes: u64,
+}
+
+impl fmt::Debug for LoadedXbox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedXbox")
+            .field("image_base", &format_args!("0x{:x}", self.image_base))
+            .field("entry", &format_args!("0x{:x}", self.entry))
+            .field("imports", &self.imports.symbols.len())
+            .field("execute_available", &self.execute_available)
+            .finish()
+    }
+}
+
+impl LoadedXbox {
+    /// Allocates a guest stack in the unified space and returns the value for `rsp`.
+    ///
+    /// The top is 16-byte aligned with one spare slot, as the System V/x64 call convention
+    /// expects at a function entry. There is no guard page yet; the region is exactly the pages
+    /// asked for.
+    pub fn allocate_stack(&mut self, pages: u64) -> Result<u64, LoadError> {
+        let len = pages.max(1) * elvora_mem::GUEST_PAGE;
+        let region = self.space.allocate(
+            len,
+            elvora_mem::GUEST_PAGE,
+            Protection::ReadWrite,
+            RegionKind::Stack,
+            "stack",
+        )?;
+        Ok(region.start + region.len - 16)
+    }
+
+    /// Every import resolved to a host implementation.
+    pub fn startable(&self) -> bool {
+        self.execute_available && self.imports.all_resolved()
+    }
+
+    pub fn render(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "loaded image: base 0x{:x} (preferred 0x{:x}), entry 0x{:x}, image 0x{:x}",
+            self.image_base, self.preferred_base, self.entry, self.image_size
+        );
+        let _ = writeln!(
+            out,
+            "mapped {} section byte(s) into a {} byte space",
+            self.mapped_bytes,
+            self.space.len()
+        );
+        for section in &self.sections {
+            let _ = writeln!(
+                out,
+                "  {} 0x{:x}-0x{:x} {}",
+                section.label,
+                section.start,
+                section.end(),
+                section.protection.label()
+            );
+        }
+        out.push_str(&self.relocations.render());
+        out.push_str(&self.imports.render());
+        if let Some(tls) = &self.tls {
+            let _ = writeln!(out, "{}", tls.render());
+        } else {
+            let _ = writeln!(out, "tls: none");
+        }
+        for conflict in &self.conflicts {
+            let _ = writeln!(
+                out,
+                "  host page conflict at 0x{:x}: {}",
+                conflict.host_page,
+                conflict.regions.join(", ")
+            );
+        }
+        let _ = writeln!(
+            out,
+            "host execution: {}",
+            if self.execute_available {
+                "granted"
+            } else {
+                "UNAVAILABLE (host refused PROT_EXEC or a page had to stay writable)"
+            }
+        );
+        let _ = writeln!(
+            out,
+            "startable: {}",
+            if self.startable() {
+                "yes"
+            } else {
+                "no (unresolved imports or no execution permission)"
+            }
+        );
+        out
+    }
+}
+
+impl Memory for LoadedXbox {
+    fn read(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
+        let length = out.len();
+        let bytes = self.space.read(address, length).map_err(|_| CpuError::Memory {
+            rip: address,
+            length,
+        })?;
+        out.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError> {
+        self.space
+            .write(address, bytes)
+            .map_err(|_| CpuError::Memory {
+                rip: address,
+                length: bytes.len(),
+            })
+    }
+}
+
+/// Reads a PE from `path`, plans it and loads it.
+pub fn load_path(path: &Path, options: LoadOptions) -> Result<LoadedXbox, LoadError> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| LoadError::Io(format!("cannot read {}: {error}", path.display())))?;
+    let image = xbox_detect::pe::read_path(path)
+        .map_err(|error| LoadError::Io(error.to_string()))?
+        .ok_or_else(|| {
+            LoadError::Plan(format!("{} is not a PE image", path.display()))
+        })?;
+    let plan = xbox_detect::memory::plan(&image)
+        .map_err(|error| LoadError::Plan(error.to_string()))?;
+    load(&bytes, &image, &plan, options)
+}
+
+/// Maps, relocates, binds and protects an image whose plan has already been validated.
+pub fn load(
+    bytes: &[u8],
+    image: &pe::Image,
+    plan: &MemoryPlan,
+    options: LoadOptions,
+) -> Result<LoadedXbox, LoadError> {
+    let view = PeView::new(bytes, image);
+    let reserved = plan
+        .reservation_size
+        .checked_add(EXTRA_SPACE)
+        .ok_or_else(|| LoadError::Plan("the reservation overflows".to_owned()))?;
+    let mut space = GuestSpace::reserve(plan.image_base, reserved)?;
+    let actual_base = space.base();
+
+    // Every section is writable while the loader installs bytes and patches addresses.
+    let mut mapped_sections = Vec::with_capacity(plan.regions.len());
+    let mut mapped_bytes = 0_u64;
+    for region in &plan.regions {
+        let len = region.end - region.start;
+        let content = match (region.file_offset, region.file_size) {
+            (Some(offset), size) if size > 0 => {
+                let start = usize::try_from(offset)
+                    .map_err(|_| LoadError::Plan("a file offset is too large".to_owned()))?;
+                let size = usize::try_from(size)
+                    .map_err(|_| LoadError::Plan("a region file size is too large".to_owned()))?;
+                Some(
+                    view.slice(start, size)
+                        .ok_or_else(|| {
+                            LoadError::Plan(format!(
+                                "region {} reads past the image file",
+                                region.name
+                            ))
+                        })?,
+                )
+            }
+            _ => None,
+        };
+        let guest = actual_base + (region.start - plan.image_base);
+        let mapped = space.map(
+            guest,
+            len,
+            Protection::ReadWrite,
+            RegionKind::Image,
+            &region.name,
+            None,
+        )?;
+        if let Some(content) = content {
+            space.write(guest, content)?;
+            mapped_bytes += content.len() as u64;
+        }
+        mapped_sections.push(mapped);
+    }
+
+    let relocations = relocations::apply(
+        &view,
+        actual_base,
+        plan.image_base,
+        &mut space,
+        RelocationOptions {
+            allow_unsupported: options.allow_unsupported_relocations,
+        },
+    )?;
+
+    // One read-only page holds every import's 16-byte stub token.
+    let stubs = space.allocate(0x1000, 0x1000, Protection::Read, RegionKind::Stub, "import stubs")?;
+    let imports = imports::bind(&view, actual_base, stubs.start, stubs.len, &mut space)?;
+
+    let tls = tls::install(&view, plan.image_base, actual_base, &mut space)?;
+
+    // The image's own protections are applied last, now that nothing else writes to it.
+    let mut execute_available = true;
+    for (region, planned) in mapped_sections.iter().zip(plan.regions.iter()) {
+        let protection = match planned.protection {
+            PlanProtection::ReadOnly => Protection::Read,
+            PlanProtection::ReadWrite => Protection::ReadWrite,
+            PlanProtection::ReadExecute => Protection::ReadExecute,
+        };
+        match space.protect(region.start, region.len, protection) {
+            Ok(()) => {}
+            // macOS can refuse PROT_EXEC on an anonymous mapping. The image stays loadable and
+            // the report says execution is unavailable; it never claims otherwise.
+            Err(SpaceError::Host(_)) if protection == Protection::ReadExecute => {
+                space.protect(region.start, region.len, Protection::Read)?;
+                execute_available = false;
+            }
+            Err(error) => return Err(LoadError::Space(error)),
+        }
+    }
+
+    let conflicts = space.conflicts().to_vec();
+    if !conflicts.is_empty() {
+        execute_available = false;
+    }
+    // The list now reports the protections actually applied, not the temporary RW mapping.
+    let sections: Vec<Region> = space
+        .regions()
+        .iter()
+        .filter(|region| region.kind == RegionKind::Image)
+        .cloned()
+        .collect();
+
+    Ok(LoadedXbox {
+        entry: actual_base + (plan.entry - plan.image_base),
+        image_base: actual_base,
+        preferred_base: plan.image_base,
+        image_size: plan.image_size,
+        imports,
+        relocations,
+        tls,
+        execute_available,
+        conflicts,
+        sections,
+        mapped_bytes,
+        space,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elvora_cpu::Interpreter;
+
+    const BASE: u64 = 0x1_4000_0000;
+
+    fn put16(bytes: &mut [u8], at: usize, value: u16) {
+        bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put32(bytes: &mut [u8], at: usize, value: u32) {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put64(bytes: &mut [u8], at: usize, value: u64) {
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
+        bytes[at..at + value.len()].copy_from_slice(value);
+    }
+
+    /// A complete PE32+ fixture: `.text`, `.data` with an IAT, imports, a DIR64 relocation and a
+    /// TLS directory, laid out the way a real image lays them out.
+    fn fixture() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 0x1600];
+        put(&mut bytes, 0, b"MZ");
+        put32(&mut bytes, 0x3C, 0x80);
+        put(&mut bytes, 0x80, b"PE\0\0");
+        put16(&mut bytes, 0x84, 0x8664);
+        put16(&mut bytes, 0x86, 3);
+        put16(&mut bytes, 0x94, 0xF0);
+        let optional = 0x98;
+        put16(&mut bytes, optional, 0x20B);
+        put32(&mut bytes, optional + 16, 0x1000);
+        put64(&mut bytes, optional + 24, BASE);
+        put32(&mut bytes, optional + 56, 0x4000);
+        put32(&mut bytes, optional + 60, 0x200);
+        put16(&mut bytes, optional + 68, 3);
+        put32(&mut bytes, optional + 108, 16);
+        // Directories: import (1), base relocations (5), TLS (9).
+        put32(&mut bytes, optional + 112 + 8, 0x2200);
+        put32(&mut bytes, optional + 112 + 12, 60);
+        put32(&mut bytes, optional + 112 + 40, 0x3000);
+        put32(&mut bytes, optional + 112 + 44, 12);
+        put32(&mut bytes, optional + 112 + 72, 0x2300);
+        put32(&mut bytes, optional + 112 + 76, 40);
+
+        let table = optional + 0xF0;
+        let section = |bytes: &mut [u8], at: usize, name: &[u8], size: u32, rva: u32, raw: u32, characteristics: u32| {
+            put(bytes, at, name);
+            put32(bytes, at + 8, size);
+            put32(bytes, at + 12, rva);
+            put32(bytes, at + 16, size);
+            put32(bytes, at + 20, raw);
+            put32(bytes, at + 36, characteristics);
+        };
+        section(&mut bytes, table, b".text", 0x100, 0x1000, 0x200, 0x6000_0020);
+        section(&mut bytes, table + 40, b".data", 0x1000, 0x2000, 0x400, 0xC000_0040);
+        section(&mut bytes, table + 80, b".reloc", 0x200, 0x3000, 0x1400, 0x4200_0040);
+
+        // .text: mov eax, 9; hlt
+        put(&mut bytes, 0x200, &[0xb8, 9, 0, 0, 0, 0xf4]);
+
+        // .data: IAT at RVA 0x2000 (three slots), relocation target at 0x2108, TLS index at 0x2100.
+        // Import descriptors at 0x2200, lookup tables at 0x2240, names at 0x2400.
+        let desc = 0x600; // raw offset of RVA 0x2200
+        for (index, (module, lookup, name, thunk)) in [
+            (0x2380_u32, 0x2240_u32, 0x2400_u32, 0x2000_u32),
+            (0x23A0, 0x2260, 0x2440, 0x2008),
+            (0x23C0, 0x2280, 0x2460, 0x2010),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let at = desc + index * 20;
+            put32(&mut bytes, at, *lookup);
+            put32(&mut bytes, at + 12, *module);
+            put32(&mut bytes, at + 16, *thunk);
+            put32(&mut bytes, 0x640 + index * 0x20, *name);
+        }
+        put(&mut bytes, 0x780, b"xgameruntime.dll\0");
+        put(&mut bytes, 0x7A0, b"xmem.dll\0");
+        put(&mut bytes, 0x7C0, b"kernel32.dll\0");
+        put(&mut bytes, 0x800, b"\0\0XGameRuntimeInitialize\0");
+        put(&mut bytes, 0x840, b"\0\0XMemVirtualAlloc\0");
+        put(&mut bytes, 0x860, b"\0\0Sleep\0");
+        // The DIR64 target, pointing at .text.
+        put64(&mut bytes, 0x508, BASE + 0x1000);
+        // TLS directory at RVA 0x2300 (raw 0x700): template at RVA 0x2500 (raw 0x900).
+        put64(&mut bytes, 0x700, BASE + 0x2500);
+        put64(&mut bytes, 0x708, BASE + 0x2508);
+        put64(&mut bytes, 0x710, BASE + 0x2100);
+        put64(&mut bytes, 0x718, 0);
+        put32(&mut bytes, 0x720, 4);
+        put(&mut bytes, 0x900, b"TLSDATA!");
+        // .reloc at RVA 0x3000 (raw 0x1400): one DIR64 at page offset 0x108, then padding.
+        put32(&mut bytes, 0x1400, 0x2000);
+        put32(&mut bytes, 0x1404, 12);
+        put16(&mut bytes, 0x1408, (10 << 12) | 0x108);
+        put16(&mut bytes, 0x140A, 0);
+        bytes
+    }
+
+    fn write_fixture() -> (std::path::PathBuf, Vec<u8>) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("elvora-loader-{stamp}"));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let path = folder.join("game_scarlett_master.exe");
+        let bytes = fixture();
+        std::fs::write(&path, &bytes).expect("write");
+        (path, bytes)
+    }
+
+    #[test]
+    fn loads_relocates_binds_and_installs_tls() {
+        let (path, bytes) = write_fixture();
+        let loaded = load_path(&path, LoadOptions::default()).expect("load");
+        assert_eq!(loaded.image_base, BASE);
+        assert_eq!(loaded.entry, BASE + 0x1000);
+        assert_eq!(loaded.relocations.dir64, 1);
+        assert_eq!(loaded.imports.bound, 2, "{}", loaded.imports.render());
+        assert_eq!(loaded.imports.unresolved, 1);
+        assert!(loaded.imports.render().contains("kernel32.dll!Sleep -> missing-module"));
+        let text = loaded
+            .sections
+            .iter()
+            .find(|section| section.label == ".text")
+            .expect("text section");
+        assert_eq!(text.protection, Protection::ReadExecute);
+        let tls = loaded.tls.as_ref().expect("tls");
+        assert_eq!(tls.template_len, 8);
+        assert_eq!(
+            loaded.space.read(tls.template.start, 8).expect("template"),
+            b"TLSDATA!"
+        );
+        assert_eq!(loaded.space.read_u32(BASE + 0x2100).expect("index"), 1);
+        // The relocated pointer still points at .text and the IAT slot is a token, not zero.
+        assert_eq!(
+            loaded.space.read_u64(BASE + 0x2108).expect("relocated"),
+            BASE + 0x1000
+        );
+        assert_ne!(loaded.space.read_u64(BASE + 0x2000).expect("iat"), 0);
+        assert_eq!(loaded.space.read_u64(BASE + 0x2010).expect("unbound iat"), 0);
+        assert!(!loaded.startable(), "unresolved imports make it unstartable");
+        assert!(loaded.render().contains("imports: 2 bound, 1 unresolved"));
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn the_loaded_entry_runs_in_the_unified_space() {
+        let (path, bytes) = write_fixture();
+        let image = xbox_detect::pe::read_path(&path).expect("pe").expect("image");
+        let plan = xbox_detect::memory::plan(&image).expect("plan");
+        let mut loaded = load(&bytes, &image, &plan, LoadOptions::default()).expect("load");
+        let entry = loaded.entry;
+        let run = Interpreter::new()
+            .execute(&mut loaded, entry)
+            .expect("run");
+        assert_eq!(run.state.rax(), 9);
+        assert_eq!(run.instructions, 2);
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn images_with_imports_only_still_load() {
+        let (path, bytes) = write_fixture();
+        let image = xbox_detect::pe::read_path(&path).expect("pe").expect("image");
+        let plan = xbox_detect::memory::plan(&image).expect("plan");
+        let loaded = load(
+            &bytes,
+            &image,
+            &plan,
+            LoadOptions {
+                allow_unsupported_relocations: true,
+            },
+        )
+        .expect("load");
+        // Token addresses are unique and inside the stub page.
+        let tokens: Vec<u64> = loaded
+            .imports
+            .symbols
+            .iter()
+            .filter_map(|symbol| symbol.token)
+            .collect();
+        assert_eq!(tokens.len(), 2);
+        assert_ne!(tokens[0], tokens[1]);
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+}

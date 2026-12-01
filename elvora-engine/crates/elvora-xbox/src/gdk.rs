@@ -384,6 +384,42 @@ impl Gdk {
     }
 }
 
+/// Whether `module` is one of the GDK modules this layer answers for.
+pub fn is_gdk_module(module: &str) -> bool {
+    let module = normalize_module(module);
+    GDK_MODULES
+        .iter()
+        .any(|known| normalize_module(known) == module)
+}
+
+/// Whether an export is implemented, so the loader can bind it or report why it cannot.
+///
+/// `d3d12_xs` exports bind because the layer answers every `D3D12X*` call with a structured
+/// `NotSupported` result — the call is recorded, not silently replaced.
+pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
+    let module = normalize_module(module);
+    let known = match module.as_str() {
+        "xgameruntime" => matches!(
+            function,
+            "XGameRuntimeInitialize"
+                | "XGameRuntimeUninitialize"
+                | "XGameRuntimeIsInitialized"
+                | "XGameGetXboxTitleId"
+                | "XGameIsCurrentGameActive"
+                | "XGameActivate"
+                | "XGameDeactivate"
+        ),
+        "xmem" => matches!(function, "XMemVirtualAlloc" | "XMemVirtualFree" | "XMemGetStats"),
+        "d3d12_xs" => function.starts_with("D3D12X"),
+        _ => false,
+    };
+    if known {
+        Ok(())
+    } else {
+        Err("export is not in the Elvora GDK table".to_owned())
+    }
+}
+
 /// `xmem.dll` and `D3D12_XS.DLL` name the same module; compare without case or extension.
 pub fn normalize_module(module: &str) -> String {
     let lower = module.to_ascii_lowercase();

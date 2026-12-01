@@ -1,0 +1,686 @@
+//! One guest address space for every subsystem that needs memory.
+//!
+//! [`GuestSpace`] owns a single host reservation and records which guest ranges are mapped, with
+//! what protection and for whom. The loader maps image sections into it, TLS is allocated from it,
+//! thread stacks come from it, the GDK heap lives in it and the CPU reads and writes it through
+//! guest addresses. No subsystem keeps a second address model.
+//!
+//! Guest pages are 4 KiB; host pages are whatever the machine uses (16 KiB on Apple silicon). A
+//! host page that contains one writable and one executable region cannot honour both: the page is
+//! kept writable and non-executable and the conflict is recorded in [`GuestSpace::conflicts`],
+//! never silently executed.
+
+use crate::{GuestArena, Protection};
+use std::io;
+use std::sync::Mutex;
+
+/// The guest page every region is aligned to.
+pub const GUEST_PAGE: u64 = 0x1000;
+
+/// What a region is for. Diagnostics only; the protection is what the CPU enforces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionKind {
+    /// Bytes of a loaded image: headers or a section.
+    Image,
+    /// Allocated by the guest through `xmem`.
+    Heap,
+    /// A guest thread's stack.
+    Stack,
+    /// A thread's TLS block, or the image's TLS template.
+    Tls,
+    /// The import stub page: guest `call`s land here and dispatch to a host token.
+    Stub,
+    /// Anything else a subsystem reserves.
+    Custom,
+}
+
+impl RegionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Heap => "heap",
+            Self::Stack => "stack",
+            Self::Tls => "tls",
+            Self::Stub => "stub",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// One mapped guest range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub label: String,
+    pub start: u64,
+    pub len: u64,
+    pub protection: Protection,
+    pub kind: RegionKind,
+}
+
+impl Region {
+    pub fn end(&self) -> u64 {
+        self.start + self.len
+    }
+
+    pub fn contains(&self, address: u64) -> bool {
+        address >= self.start && address < self.end()
+    }
+}
+
+/// Two regions that share a host page and disagree about execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedPage {
+    pub host_page: u64,
+    pub regions: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceError {
+    OutOfRange,
+    Overlap,
+    /// The range is mapped, but not with the permission the access needs.
+    NotReadable,
+    NotWritable,
+    NotExecutable,
+    NoRegion,
+    TooLarge,
+    /// The host refused a mapping operation; the kind is kept so a report can say which.
+    Host(io::ErrorKind),
+}
+
+impl std::fmt::Display for SpaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OutOfRange => "the guest range lies outside the address space",
+            Self::Overlap => "the guest range overlaps an existing region",
+            Self::NotReadable => "the guest range is not mapped readable",
+            Self::NotWritable => "the guest range is not mapped writable",
+            Self::NotExecutable => "the guest range is not mapped executable",
+            Self::NoRegion => "no region starts at that address",
+            Self::TooLarge => "the guest range is too large",
+            Self::Host(_) => "the host refused the memory operation",
+        })
+    }
+}
+
+impl std::error::Error for SpaceError {}
+
+impl From<io::Error> for SpaceError {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::InvalidInput => Self::OutOfRange,
+            kind => Self::Host(kind),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FreeRun {
+    start: u64,
+    len: u64,
+}
+
+/// A reserved guest address space with mapped regions and a first-fit allocator.
+#[derive(Debug)]
+pub struct GuestSpace {
+    arena: GuestArena,
+    base: u64,
+    len: u64,
+    regions: Vec<Region>,
+    free: Vec<FreeRun>,
+    conflicts: Vec<SharedPage>,
+}
+
+impl GuestSpace {
+    /// Reserves `len` bytes of guest address space at `base`.
+    ///
+    /// `base` must be host-page aligned so that a guest page is never split across two host
+    /// pages. Nothing is committed until a region is mapped or allocated.
+    pub fn reserve(base: u64, len: u64) -> io::Result<Self> {
+        let host_page = host_page_size() as u64;
+        if base % host_page != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("guest base 0x{base:x} is not {host_page:#x} aligned"),
+            ));
+        }
+        let len = len
+            .checked_add(host_page - 1)
+            .map(|len| len & !(host_page - 1))
+            .filter(|len| *len > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "space length overflows"))?;
+        let arena = GuestArena::reserve(usize::try_from(len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "space is larger than this host")
+        })?)?;
+        let len = arena.len() as u64;
+        Ok(Self {
+            arena,
+            base,
+            len,
+            regions: Vec::new(),
+            free: vec![FreeRun { start: base, len }],
+            conflicts: Vec::new(),
+        })
+    }
+
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn end(&self) -> u64 {
+        self.base + self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn host_page_size(&self) -> usize {
+        self.arena.page_size()
+    }
+
+    pub fn regions(&self) -> &[Region] {
+        &self.regions
+    }
+
+    pub fn conflicts(&self) -> &[SharedPage] {
+        &self.conflicts
+    }
+
+    pub fn region_at(&self, address: u64) -> Option<&Region> {
+        self.regions.iter().find(|region| region.contains(address))
+    }
+
+    pub fn region_named(&self, label: &str) -> Option<&Region> {
+        self.regions.iter().find(|region| region.label == label)
+    }
+
+    /// Maps an exact guest range, copying `bytes` into it when given.
+    ///
+    /// The range is rounded out to guest pages; `len` is the rounded length. A later mapping
+    /// must not overlap it, and the range must lie inside the reservation.
+    pub fn map(
+        &mut self,
+        start: u64,
+        len: u64,
+        protection: Protection,
+        kind: RegionKind,
+        label: &str,
+        bytes: Option<&[u8]>,
+    ) -> Result<Region, SpaceError> {
+        let len = align_up(len, GUEST_PAGE).ok_or(SpaceError::TooLarge)?;
+        if len == 0 {
+            return Err(SpaceError::TooLarge);
+        }
+        let end = start.checked_add(len).ok_or(SpaceError::TooLarge)?;
+        if start < self.base || end > self.end() {
+            return Err(SpaceError::OutOfRange);
+        }
+        if self
+            .regions
+            .iter()
+            .any(|region| start < region.end() && region.start < end)
+        {
+            return Err(SpaceError::Overlap);
+        }
+        if let Some(bytes) = bytes {
+            if bytes.len() as u64 > len {
+                return Err(SpaceError::TooLarge);
+            }
+        }
+        self.take_free(start, len)?;
+        self.regions.push(Region {
+            label: label.to_owned(),
+            start,
+            len,
+            protection,
+            kind,
+        });
+        self.regions.sort_by_key(|region| region.start);
+        // The bytes are installed while the range is writable; the region's own protection is
+        // applied afterwards, so a read-only or executable mapping still receives its contents.
+        self.apply_protections(start, end, Some(Protection::ReadWrite))?;
+        if let Some(bytes) = bytes {
+            self.arena
+                .write(offset_of(self.base, start)?, bytes.len())?
+                .copy_from_slice(bytes);
+        }
+        self.apply_protections(start, end, None)?;
+        Ok(Region {
+            label: label.to_owned(),
+            start,
+            len,
+            protection,
+            kind,
+        })
+    }
+
+    /// Allocates a fresh guest range, first fit, with `align` (default: guest page).
+    pub fn allocate(
+        &mut self,
+        len: u64,
+        align: u64,
+        protection: Protection,
+        kind: RegionKind,
+        label: &str,
+    ) -> Result<Region, SpaceError> {
+        let align = if align == 0 { GUEST_PAGE } else { align };
+        if !align.is_power_of_two() {
+            return Err(SpaceError::TooLarge);
+        }
+        let len = align_up(len, GUEST_PAGE).ok_or(SpaceError::TooLarge)?;
+        if len == 0 {
+            return Err(SpaceError::TooLarge);
+        }
+        let start = self
+            .free
+            .iter()
+            .find_map(|run| {
+                let start = align_up(run.start, align)?;
+                (start.checked_add(len)? <= run.start + run.len).then_some(start)
+            })
+            .ok_or(SpaceError::TooLarge)?;
+        self.map(start, len, protection, kind, label, None)
+    }
+
+    /// Unmaps the region that starts at `start` and returns its pages to the allocator.
+    pub fn unmap(&mut self, start: u64) -> Result<Region, SpaceError> {
+        let index = self
+            .regions
+            .iter()
+            .position(|region| region.start == start)
+            .ok_or(SpaceError::NoRegion)?;
+        let region = self.regions.remove(index);
+        self.free.push(FreeRun {
+            start: region.start,
+            len: region.len,
+        });
+        self.coalesce_free();
+        // Release only the host pages no other region still uses.
+        self.apply_protections(region.start, region.end(), None)?;
+        Ok(region)
+    }
+
+    /// Changes the protection of an already mapped range.
+    pub fn protect(
+        &mut self,
+        start: u64,
+        len: u64,
+        protection: Protection,
+    ) -> Result<(), SpaceError> {
+        let end = start.checked_add(len).ok_or(SpaceError::TooLarge)?;
+        let mut covered = 0_u64;
+        for region in &mut self.regions {
+            if region.start < end && start < region.end() {
+                let from = region.start.max(start);
+                let to = region.end().min(end);
+                covered += to - from;
+                if from == region.start && to == region.end() {
+                    region.protection = protection;
+                    continue;
+                }
+                return Err(SpaceError::Overlap);
+            }
+        }
+        if covered != end.saturating_sub(start) {
+            return Err(SpaceError::NoRegion);
+        }
+        self.apply_protections(start, end, None)
+    }
+
+    /// Reads guest memory, enforcing every region the range touches.
+    pub fn read(&self, address: u64, len: usize) -> Result<&[u8], SpaceError> {
+        self.check(address, len as u64, Protection::Read)?;
+        self.arena
+            .read(offset_of(self.base, address)?, len)
+            .map_err(Into::into)
+    }
+
+    /// Writes guest memory, enforcing every region the range touches.
+    pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), SpaceError> {
+        self.check(address, bytes.len() as u64, Protection::ReadWrite)?;
+        self.arena
+            .write(offset_of(self.base, address)?, bytes.len())?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn read_u32(&self, address: u64) -> Result<u32, SpaceError> {
+        let bytes = self.read(address, 4)?;
+        Ok(u32::from_le_bytes(bytes.try_into().expect("four bytes")))
+    }
+
+    pub fn read_u64(&self, address: u64) -> Result<u64, SpaceError> {
+        let bytes = self.read(address, 8)?;
+        Ok(u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+    }
+
+    pub fn write_u32(&mut self, address: u64, value: u32) -> Result<(), SpaceError> {
+        self.write(address, &value.to_le_bytes())
+    }
+
+    pub fn write_u64(&mut self, address: u64, value: u64) -> Result<(), SpaceError> {
+        self.write(address, &value.to_le_bytes())
+    }
+
+    /// The host-arena offset of a guest address inside the reservation.
+    pub fn translate(&self, address: u64) -> Option<usize> {
+        let offset = address.checked_sub(self.base)?;
+        if offset >= self.len {
+            return None;
+        }
+        usize::try_from(offset).ok()
+    }
+
+    pub fn stats(&self) -> crate::MemoryStats {
+        self.arena.stats()
+    }
+
+    /// Every event that needs a host page to be both writable and executable is recorded here.
+    /// Recomputes each host page's protection from the regions that cover it.
+    ///
+    /// `forced` commits the window with one protection first; mapping uses it to make a
+    /// read-only region writable long enough to install its bytes.
+    fn apply_protections(
+        &mut self,
+        start: u64,
+        end: u64,
+        forced: Option<Protection>,
+    ) -> Result<(), SpaceError> {
+        let host = self.arena.page_size() as u64;
+        let first = self.base + ((start - self.base) & !(host - 1));
+        let last = self.base
+            + align_up(end - self.base, host).ok_or(SpaceError::TooLarge)?;
+        let mut page = first;
+        while page < last {
+            let page_end = (page + host).min(self.end());
+            let overlapping: Vec<&Region> = self
+                .regions
+                .iter()
+                .filter(|region| region.start < page_end && region.end() > page)
+                .collect();
+            if overlapping.is_empty() {
+                // Nothing there any more: return the page to the reservation.
+                let offset = offset_of(self.base, page)?;
+                self.arena.decommit(offset, (page_end - page) as usize)?;
+                page = page_end;
+                continue;
+            }
+            // The conflict is a property of the regions, not of the protection the page ends
+            // up with: a page with code and data on it is reported even though it is kept
+            // writable.
+            let wants_execute = overlapping
+                .iter()
+                .any(|region| region.protection == Protection::ReadExecute);
+            let wants_write = overlapping
+                .iter()
+                .any(|region| region.protection == Protection::ReadWrite);
+            if wants_execute && wants_write {
+                let names = overlapping.iter().map(|region| region.label.clone()).collect();
+                if !self.conflicts.iter().any(|conflict| conflict.host_page == page) {
+                    self.conflicts.push(SharedPage {
+                        host_page: page,
+                        regions: names,
+                    });
+                }
+            }
+            let protection = forced.unwrap_or_else(|| union(&overlapping));
+            let offset = offset_of(self.base, page)?;
+            self.arena
+                .commit_protected(offset, (page_end - page) as usize, protection)
+                .map_err(SpaceError::from)?;
+            page = page_end;
+        }
+        Ok(())
+    }
+
+    fn check(&self, address: u64, len: u64, access: Protection) -> Result<(), SpaceError> {
+        let end = address.checked_add(len.max(1)).ok_or(SpaceError::TooLarge)?;
+        if address < self.base || end > self.end() {
+            return Err(SpaceError::OutOfRange);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let mut cursor = address;
+        while cursor < end {
+            let region = self
+                .regions
+                .iter()
+                .find(|region| region.contains(cursor))
+                .ok_or(SpaceError::NotReadable)?;
+            let accessible = match access {
+                Protection::Read => true,
+                Protection::ReadWrite => region.protection.is_writable(),
+                Protection::ReadExecute => region.protection == Protection::ReadExecute,
+            };
+            if !accessible {
+                return Err(match access {
+                    Protection::Read => SpaceError::NotReadable,
+                    Protection::ReadWrite => SpaceError::NotWritable,
+                    Protection::ReadExecute => SpaceError::NotExecutable,
+                });
+            }
+            cursor = region.end().min(end);
+        }
+        Ok(())
+    }
+
+    fn take_free(&mut self, start: u64, len: u64) -> Result<(), SpaceError> {
+        let end = start + len;
+        let mut next = Vec::with_capacity(self.free.len() + 1);
+        let mut covered = 0_u64;
+        for run in self.free.drain(..) {
+            let run_end = run.start + run.len;
+            if run_end <= start || run.start >= end {
+                next.push(run);
+                continue;
+            }
+            covered += run_end.min(end) - run.start.max(start);
+            if run.start < start {
+                next.push(FreeRun {
+                    start: run.start,
+                    len: start - run.start,
+                });
+            }
+            if run_end > end {
+                next.push(FreeRun {
+                    start: end,
+                    len: run_end - end,
+                });
+            }
+        }
+        self.free = next;
+        self.coalesce_free();
+        if covered != len {
+            return Err(SpaceError::Overlap);
+        }
+        Ok(())
+    }
+
+    fn coalesce_free(&mut self) {
+        self.free.sort_by_key(|run| run.start);
+        let mut merged: Vec<FreeRun> = Vec::with_capacity(self.free.len());
+        for run in self.free.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if last.start + last.len == run.start {
+                    last.len += run.len;
+                    continue;
+                }
+            }
+            merged.push(run);
+        }
+        self.free = merged;
+    }
+}
+
+/// The union of overlapping regions' protections. Writable wins over executable so the host page
+/// never becomes W^X; the conflict is reported by the caller.
+fn union(regions: &[&Region]) -> Protection {
+    if regions
+        .iter()
+        .any(|region| region.protection == Protection::ReadWrite)
+    {
+        Protection::ReadWrite
+    } else if regions
+        .iter()
+        .any(|region| region.protection == Protection::ReadExecute)
+    {
+        Protection::ReadExecute
+    } else {
+        Protection::Read
+    }
+}
+
+fn offset_of(base: u64, address: u64) -> Result<usize, SpaceError> {
+    usize::try_from(address.checked_sub(base).ok_or(SpaceError::OutOfRange)?)
+        .map_err(|_| SpaceError::TooLarge)
+}
+
+fn align_up(value: u64, align: u64) -> Option<u64> {
+    if align == 0 {
+        return None;
+    }
+    value.checked_add(align - 1).map(|sum| sum & !(align - 1))
+}
+
+fn host_page_size() -> usize {
+    // SAFETY: sysconf is safe to call; a failure returns -1.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if size > 0 {
+        size as usize
+    } else {
+        0x4000
+    }
+}
+
+/// A [`GuestSpace`] that can be shared by guest threads.
+///
+/// Every host thread that touches guest memory locks it for the duration of one access. The
+/// interpreter's `Memory` implementation for this type does exactly that, so two guest threads
+/// can never observe a half-written cell and no subsystem keeps a second mapping.
+#[derive(Debug)]
+pub struct SharedSpace(pub Mutex<GuestSpace>);
+
+impl SharedSpace {
+    pub fn new(space: GuestSpace) -> Self {
+        Self(Mutex::new(space))
+    }
+
+    /// Runs `body` with the space locked. A poisoned lock is a fatal engine bug, so it is
+    /// reported as an I/O error rather than silently ignored.
+    pub fn with<R>(&self, body: impl FnOnce(&mut GuestSpace) -> R) -> io::Result<R> {
+        let mut space = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("the guest address space lock is poisoned"))?;
+        Ok(body(&mut space))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u64 = 0x1_0000_0000;
+
+    fn space() -> GuestSpace {
+        GuestSpace::reserve(BASE, 0x4_0000).expect("reserve")
+    }
+
+    #[test]
+    fn maps_and_reads_bytes_at_guest_addresses() {
+        let mut space = space();
+        let region = space
+            .map(BASE, 0x3000, Protection::ReadWrite, RegionKind::Image, "image", Some(b"hello"))
+            .expect("map");
+        assert_eq!(region.len, 0x3000);
+        assert_eq!(space.read(BASE, 5).expect("read"), b"hello");
+        space.write(BASE + 0x1000, b"world").expect("write");
+        assert_eq!(space.read(BASE + 0x1000, 5).expect("read"), b"world");
+        assert_eq!(space.translate(BASE + 0x1000), Some(0x1000));
+        assert_eq!(space.translate(BASE + 0x4_0000), None);
+    }
+
+    #[test]
+    fn enforces_read_only_and_unmapped_ranges() {
+        let mut space = space();
+        space
+            .map(BASE, 0x1000, Protection::Read, RegionKind::Image, "ro", Some(b"x"))
+            .expect("map");
+        assert_eq!(space.read(BASE, 1).expect("read"), b"x");
+        assert!(matches!(
+            space.write(BASE, b"y"),
+            Err(SpaceError::NotWritable)
+        ));
+        assert!(space.read(BASE + 0x1000, 1).is_err(), "unmapped page");
+        assert!(space.read(BASE - 1, 1).is_err(), "outside the space");
+    }
+
+    #[test]
+    fn allocates_first_fit_and_reuses_freed_ranges() {
+        let mut space = space();
+        let first = space
+            .allocate(0x2000, 0x1000, Protection::ReadWrite, RegionKind::Heap, "heap 1")
+            .expect("alloc");
+        let second = space
+            .allocate(0x2000, 0x1000, Protection::ReadWrite, RegionKind::Heap, "heap 2")
+            .expect("alloc");
+        assert_eq!(first.start, BASE);
+        assert_eq!(second.start, BASE + 0x2000);
+        assert_eq!(space.regions().len(), 2);
+        space.unmap(first.start).expect("free");
+        let third = space
+            .allocate(0x1000, 0x1000, Protection::Read, RegionKind::Custom, "reused")
+            .expect("alloc");
+        assert_eq!(third.start, BASE, "a freed run is reused");
+        assert_eq!(third.protection, Protection::Read);
+        assert!(space.allocate(0x10_0000, 0, Protection::Read, RegionKind::Custom, "too big").is_err());
+    }
+
+    #[test]
+    fn a_shared_host_page_is_never_writable_and_executable() {
+        let mut space = space();
+        // Host pages are 16 KiB here; two 4 KiB regions in the same host page.
+        space
+            .map(BASE, 0x1000, Protection::ReadExecute, RegionKind::Image, "code", Some(&[0x90]))
+            .expect("code");
+        space
+            .map(BASE + 0x1000, 0x1000, Protection::ReadWrite, RegionKind::Image, "data", Some(&[0]))
+            .expect("data");
+        assert_eq!(space.conflicts().len(), 1);
+        assert_eq!(space.conflicts()[0].host_page, BASE);
+        // The page is writable and not executable; execution is reported, not granted.
+        assert_eq!(space.region_at(BASE).map(|r| r.protection), Some(Protection::ReadExecute));
+    }
+
+    #[test]
+    fn protects_a_whole_region_and_reads_it_back() {
+        let mut space = space();
+        space
+            .map(BASE, 0x3000, Protection::ReadWrite, RegionKind::Image, "rw", None)
+            .expect("map");
+        space.protect(BASE, 0x3000, Protection::Read).expect("protect");
+        assert!(matches!(
+            space.write(BASE, b"x"),
+            Err(SpaceError::NotWritable)
+        ));
+        assert_eq!(space.read(BASE, 1).expect("read").len(), 1);
+    }
+
+    #[test]
+    fn refuses_overlapping_mappings() {
+        let mut space = space();
+        space
+            .map(BASE, 0x2000, Protection::Read, RegionKind::Image, "a", None)
+            .expect("map");
+        assert!(matches!(
+            space.map(BASE + 0x1000, 0x2000, Protection::Read, RegionKind::Image, "b", None),
+            Err(SpaceError::Overlap)
+        ));
+    }
+}

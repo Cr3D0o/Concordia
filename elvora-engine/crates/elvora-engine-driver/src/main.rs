@@ -27,6 +27,7 @@ fn main() -> ExitCode {
         [command, path] if command == "inspect" => inspect(Path::new(path)),
         [command, path] if command == "xbox" => xbox(Path::new(path)),
         [command, path, rest @ ..] if command == "xbox-map" => xbox_map(Path::new(path), rest),
+        [command, path, rest @ ..] if command == "xbox-load" => xbox_load(Path::new(path), rest),
         [command, path, rest @ ..] if command == "run" => run(Path::new(path), rest),
         [command, rest @ ..] if command == "session" => session(rest),
         _ => usage(),
@@ -40,6 +41,7 @@ fn usage() -> ExitCode {
          elvora-engine inspect <elf>\n       \
          elvora-engine xbox <dump-folder-or-image>\n       \
          elvora-engine xbox-map <dump-folder-or-image> [--execute <n>] [--allow-shared-wx]\n       \
+         elvora-engine xbox-load <dump-folder-or-image> [--execute <n>] [--allow-unsupported-relocations]\n       \
          elvora-engine run <elf> [--root <game-root>] [--frames <n>]\n       \
          elvora-engine session   (reads Initialize from stdin; paths come from it)"
     );
@@ -158,6 +160,79 @@ fn xbox_map(path: &Path, options: &[String]) -> ExitCode {
     let entry = image.entry();
     let mut interpreter = Interpreter::new().with_instruction_limit(limit);
     match interpreter.execute(&mut image, entry) {
+        Ok(run) => {
+            println!(
+                "execute: entry=0x{:x} rip=0x{:x} rax=0x{:x} instructions={}",
+                entry, run.state.rip, run.state.rax(), run.instructions
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!("execute: stopped at entry=0x{entry:x}: {error}");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// Loads the title through the unified guest space: sections, relocations, imports and TLS.
+///
+/// This is the loader path the runtime uses; `xbox-map` remains the mapping-only view.
+fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
+    let mut limit = 0_u64;
+    let mut load_options = elvora_xbox::loader::LoadOptions::default();
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--execute" => {
+                index += 1;
+                let Some(value) = options.get(index).and_then(|value| value.parse().ok()) else {
+                    eprintln!("elvora-engine: --execute needs a positive instruction count");
+                    return ExitCode::from(2);
+                };
+                limit = value;
+            }
+            "--allow-unsupported-relocations" => {
+                load_options.allow_unsupported_relocations = true
+            }
+            other => {
+                eprintln!("elvora-engine: unknown option {other}");
+                return ExitCode::from(2);
+            }
+        }
+        index += 1;
+    }
+    let image_path = match locate_title_image(path) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("elvora-engine: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("image: {}", elvora_xbox::clean(&image_path.display().to_string()));
+    let mut loaded = match elvora_xbox::loader::load_path(&image_path, load_options) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            println!("load failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    print!("{}", loaded.render());
+    if limit == 0 {
+        println!("execute: not requested (pass --execute <n> to run the interpreter)");
+        return ExitCode::SUCCESS;
+    }
+    let entry = loaded.entry;
+    let stack = match loaded.allocate_stack(16) {
+        Ok(stack) => stack,
+        Err(error) => {
+            println!("execute: cannot allocate a guest stack: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut interpreter = Interpreter::new()
+        .with_instruction_limit(limit)
+        .with_stack_top(stack);
+    match interpreter.execute(&mut loaded, entry) {
         Ok(run) => {
             println!(
                 "execute: entry=0x{:x} rip=0x{:x} rax=0x{:x} instructions={}",

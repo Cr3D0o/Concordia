@@ -9,7 +9,12 @@
 
 pub mod gdk;
 pub mod graphics;
+pub mod imports;
+pub mod loader;
 pub mod mapper;
+pub(crate) mod pe_view;
+pub mod relocations;
+pub mod tls;
 
 use std::io;
 use std::path::Path;
