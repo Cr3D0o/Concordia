@@ -273,10 +273,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "elvora-audio-{}-{stamp}.wav",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("elvora-audio-{}-{stamp}.wav", std::process::id()));
         let mut sink = WavSink::create(&path, 48_000, 2).expect("create");
         sink.submit(&[0.0, 0.5, -0.5, 2.0]).expect("submit");
         assert_eq!(sink.data_bytes(), 8);
@@ -288,10 +286,7 @@ mod tests {
         assert_eq!(&bytes[..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
         assert_eq!(&bytes[36..40], b"data");
-        assert_eq!(
-            u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
-            8
-        );
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 8);
         // The last sample is clipped rather than wrapped.
         assert_eq!(i16::from_le_bytes([bytes[50], bytes[51]]), i16::MAX);
         std::fs::remove_file(path).expect("cleanup");

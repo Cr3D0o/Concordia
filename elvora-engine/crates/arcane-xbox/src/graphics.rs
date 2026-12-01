@@ -81,7 +81,10 @@ impl fmt::Display for ShaderError {
         match self {
             Self::Empty => f.write_str("the shader blob is empty"),
             Self::Unterminated => f.write_str("the shader blob has no s_endpgm terminator"),
-            Self::TooLong => write!(f, "the shader blob is longer than {MAX_PROGRAM_WORDS} words"),
+            Self::TooLong => write!(
+                f,
+                "the shader blob is longer than {MAX_PROGRAM_WORDS} words"
+            ),
         }
     }
 }
@@ -134,7 +137,10 @@ impl RdnaProgram {
 pub enum TranslateError {
     Shader(ShaderError),
     /// The first word this translator cannot lower.
-    Unsupported { index: usize, word: u32 },
+    Unsupported {
+        index: usize,
+        word: u32,
+    },
 }
 
 impl fmt::Display for TranslateError {
@@ -243,16 +249,14 @@ mod tests {
     #[test]
     fn lowers_a_clear_and_a_draw_to_pixels() {
         let mut gpu = SoftwareGpu::new(16, 16).expect("gpu");
-        let list = CommandList::new()
-            .clear(Rgba8::BLACK)
-            .draw(
-                [
-                    Vec2::new(1.0, 1.0),
-                    Vec2::new(14.0, 1.0),
-                    Vec2::new(1.0, 14.0),
-                ],
-                Rgba8::RED,
-            );
+        let list = CommandList::new().clear(Rgba8::BLACK).draw(
+            [
+                Vec2::new(1.0, 1.0),
+                Vec2::new(14.0, 1.0),
+                Vec2::new(1.0, 14.0),
+            ],
+            Rgba8::RED,
+        );
         assert_eq!(lower(&mut gpu, &list).expect("lower"), 2);
         assert_eq!(gpu.framebuffer().pixel(2, 2), Some(Rgba8::RED));
         assert_eq!(gpu.framebuffer().pixel(15, 15), Some(Rgba8::BLACK));
@@ -311,10 +315,7 @@ mod tests {
         assert!(msl.contains("v.x = v.x + 1.000000f;"));
         assert!(msl.contains("return v;"));
         // Braces balance, so the source is syntactically whole.
-        assert_eq!(
-            msl.matches('{').count(),
-            msl.matches('}').count()
-        );
+        assert_eq!(msl.matches('{').count(), msl.matches('}').count());
     }
 
     #[test]

@@ -74,7 +74,11 @@ impl TlsLayout {
             self.zero_fill,
             self.index,
             self.index_slot,
-            if self.index_allocated { " (allocated)" } else { "" },
+            if self.index_allocated {
+                " (allocated)"
+            } else {
+                ""
+            },
             self.callbacks.len()
         )
     }
@@ -93,7 +97,10 @@ impl fmt::Display for TlsError {
             Self::Space(error) => write!(f, "{error}"),
             Self::Malformed(message) => f.write_str(message),
             Self::TooLarge(size) => {
-                write!(f, "the TLS template is {size} bytes, larger than this loader allows")
+                write!(
+                    f,
+                    "the TLS template is {size} bytes, larger than this loader allows"
+                )
             }
         }
     }
@@ -123,21 +130,21 @@ pub fn install(
              shorter than the 40-byte PE32+ layout"
         )));
     }
-    let start_va = view.u64(directory_rva).ok_or_else(|| {
-        TlsError::Malformed("the TLS start address could not be read".to_owned())
-    })?;
-    let end_va = view.u64(directory_rva + 8).ok_or_else(|| {
-        TlsError::Malformed("the TLS end address could not be read".to_owned())
-    })?;
+    let start_va = view
+        .u64(directory_rva)
+        .ok_or_else(|| TlsError::Malformed("the TLS start address could not be read".to_owned()))?;
+    let end_va = view
+        .u64(directory_rva + 8)
+        .ok_or_else(|| TlsError::Malformed("the TLS end address could not be read".to_owned()))?;
     let index_va = view
         .u64(directory_rva + 16)
         .ok_or_else(|| TlsError::Malformed("the TLS index address could not be read".to_owned()))?;
     let callbacks_va = view.u64(directory_rva + 24).ok_or_else(|| {
         TlsError::Malformed("the TLS callback address could not be read".to_owned())
     })?;
-    let zero_fill = view
-        .u32(directory_rva + 32)
-        .ok_or_else(|| TlsError::Malformed("the TLS zero-fill size could not be read".to_owned()))?;
+    let zero_fill = view.u32(directory_rva + 32).ok_or_else(|| {
+        TlsError::Malformed("the TLS zero-fill size could not be read".to_owned())
+    })?;
 
     if end_va < start_va {
         return Err(TlsError::Malformed(format!(
@@ -174,7 +181,7 @@ pub fn install(
         Protection::ReadWrite,
         RegionKind::Tls,
         "tls template",
-        )?;
+    )?;
     space.write(template.start, template_bytes)?;
 
     // The index usually lives in the image's writable data. When the directory names none (or an
@@ -215,9 +222,9 @@ pub fn install(
             if callback == 0 {
                 break;
             }
-            let callback = callback.checked_sub(preferred_base).map_or(callback, |rva| {
-                actual_base + rva
-            });
+            let callback = callback
+                .checked_sub(preferred_base)
+                .map_or(callback, |rva| actual_base + rva);
             callbacks.push(callback);
         }
     }
@@ -287,7 +294,14 @@ mod tests {
     fn space() -> GuestSpace {
         let mut space = GuestSpace::reserve(BASE, 0x4_0000).expect("space");
         space
-            .map(BASE, 0x4000, Protection::ReadWrite, RegionKind::Image, "image", None)
+            .map(
+                BASE,
+                0x4000,
+                Protection::ReadWrite,
+                RegionKind::Image,
+                "image",
+                None,
+            )
             .expect("image");
         space
     }
@@ -309,7 +323,10 @@ mod tests {
         assert_eq!(tls.index_slot, BASE + 0x2100);
         assert!(!tls.index_allocated);
         assert_eq!(space.read_u32(BASE + 0x2100).expect("index"), 1);
-        assert_eq!(space.read(tls.template.start, 8).expect("template"), b"ABCDEFGH");
+        assert_eq!(
+            space.read(tls.template.start, 8).expect("template"),
+            b"ABCDEFGH"
+        );
         assert!(tls.render().contains("index 1"));
     }
 
@@ -324,8 +341,12 @@ mod tests {
             .expect("tls")
             .expect("directory");
         assert!(tls.index_allocated);
-        let first = tls.new_thread_block(&mut space, "tls thread 1").expect("block");
-        let second = tls.new_thread_block(&mut space, "tls thread 2").expect("block");
+        let first = tls
+            .new_thread_block(&mut space, "tls thread 1")
+            .expect("block");
+        let second = tls
+            .new_thread_block(&mut space, "tls thread 2")
+            .expect("block");
         assert_ne!(first.start, second.start);
         assert_eq!(space.read(first.start, 8).expect("read"), b"12345678");
         space.write(first.start, b"changed!").expect("write");

@@ -69,7 +69,10 @@ pub fn map_image(
     options: mapper::MapOptions,
 ) -> Result<mapper::MappedImage, StartupError> {
     let bytes = std::fs::read(path).map_err(|error| {
-        StartupError::Io(format!("cannot read {}: {error}", clean(&path.display().to_string())))
+        StartupError::Io(format!(
+            "cannot read {}: {error}",
+            clean(&path.display().to_string())
+        ))
     })?;
     let parsed = xbox_detect::pe::read_path(path)
         .map_err(|error| StartupError::Io(error.to_string()))?

@@ -150,7 +150,10 @@ impl GuestSpace {
             .filter(|len| *len > 0)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "space length overflows"))?;
         let arena = GuestArena::reserve(usize::try_from(len).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "space is larger than this host")
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "space is larger than this host",
+            )
         })?)?;
         let len = arena.len() as u64;
         Ok(Self {
@@ -393,8 +396,7 @@ impl GuestSpace {
     ) -> Result<(), SpaceError> {
         let host = self.arena.page_size() as u64;
         let first = self.base + ((start - self.base) & !(host - 1));
-        let last = self.base
-            + align_up(end - self.base, host).ok_or(SpaceError::TooLarge)?;
+        let last = self.base + align_up(end - self.base, host).ok_or(SpaceError::TooLarge)?;
         let mut page = first;
         while page < last {
             let page_end = (page + host).min(self.end());
@@ -420,8 +422,15 @@ impl GuestSpace {
                 .iter()
                 .any(|region| region.protection == Protection::ReadWrite);
             if wants_execute && wants_write {
-                let names = overlapping.iter().map(|region| region.label.clone()).collect();
-                if !self.conflicts.iter().any(|conflict| conflict.host_page == page) {
+                let names = overlapping
+                    .iter()
+                    .map(|region| region.label.clone())
+                    .collect();
+                if !self
+                    .conflicts
+                    .iter()
+                    .any(|conflict| conflict.host_page == page)
+                {
                     self.conflicts.push(SharedPage {
                         host_page: page,
                         regions: names,
@@ -439,7 +448,9 @@ impl GuestSpace {
     }
 
     fn check(&self, address: u64, len: u64, access: Protection) -> Result<(), SpaceError> {
-        let end = address.checked_add(len.max(1)).ok_or(SpaceError::TooLarge)?;
+        let end = address
+            .checked_add(len.max(1))
+            .ok_or(SpaceError::TooLarge)?;
         if address < self.base || end > self.end() {
             return Err(SpaceError::OutOfRange);
         }
@@ -596,7 +607,14 @@ mod tests {
     fn maps_and_reads_bytes_at_guest_addresses() {
         let mut space = space();
         let region = space
-            .map(BASE, 0x3000, Protection::ReadWrite, RegionKind::Image, "image", Some(b"hello"))
+            .map(
+                BASE,
+                0x3000,
+                Protection::ReadWrite,
+                RegionKind::Image,
+                "image",
+                Some(b"hello"),
+            )
             .expect("map");
         assert_eq!(region.len, 0x3000);
         assert_eq!(space.read(BASE, 5).expect("read"), b"hello");
@@ -607,10 +625,59 @@ mod tests {
     }
 
     #[test]
+    fn unmapping_a_neighbour_does_not_decommit_a_shared_host_page() {
+        let mut space = space();
+        space
+            .map(
+                BASE,
+                0x1000,
+                Protection::ReadExecute,
+                RegionKind::Image,
+                "code",
+                Some(b"\xc3"),
+            )
+            .expect("map code");
+        space
+            .map(
+                BASE + 0x1000,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Image,
+                "data",
+                Some(b"data"),
+            )
+            .expect("map data");
+        let stack = space
+            .allocate(
+                0x1_0000,
+                GUEST_PAGE,
+                Protection::ReadWrite,
+                RegionKind::Stack,
+                "stack",
+            )
+            .expect("stack");
+        assert_eq!(space.read(BASE + 0x1000, 4).expect("data"), b"data");
+        space.unmap(stack.start).expect("unmap");
+        assert_eq!(
+            space
+                .read(BASE + 0x1000, 4)
+                .expect("data survives its neighbour"),
+            b"data"
+        );
+    }
+
+    #[test]
     fn enforces_read_only_and_unmapped_ranges() {
         let mut space = space();
         space
-            .map(BASE, 0x1000, Protection::Read, RegionKind::Image, "ro", Some(b"x"))
+            .map(
+                BASE,
+                0x1000,
+                Protection::Read,
+                RegionKind::Image,
+                "ro",
+                Some(b"x"),
+            )
             .expect("map");
         assert_eq!(space.read(BASE, 1).expect("read"), b"x");
         assert!(matches!(
@@ -625,21 +692,47 @@ mod tests {
     fn allocates_first_fit_and_reuses_freed_ranges() {
         let mut space = space();
         let first = space
-            .allocate(0x2000, 0x1000, Protection::ReadWrite, RegionKind::Heap, "heap 1")
+            .allocate(
+                0x2000,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Heap,
+                "heap 1",
+            )
             .expect("alloc");
         let second = space
-            .allocate(0x2000, 0x1000, Protection::ReadWrite, RegionKind::Heap, "heap 2")
+            .allocate(
+                0x2000,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Heap,
+                "heap 2",
+            )
             .expect("alloc");
         assert_eq!(first.start, BASE);
         assert_eq!(second.start, BASE + 0x2000);
         assert_eq!(space.regions().len(), 2);
         space.unmap(first.start).expect("free");
         let third = space
-            .allocate(0x1000, 0x1000, Protection::Read, RegionKind::Custom, "reused")
+            .allocate(
+                0x1000,
+                0x1000,
+                Protection::Read,
+                RegionKind::Custom,
+                "reused",
+            )
             .expect("alloc");
         assert_eq!(third.start, BASE, "a freed run is reused");
         assert_eq!(third.protection, Protection::Read);
-        assert!(space.allocate(0x10_0000, 0, Protection::Read, RegionKind::Custom, "too big").is_err());
+        assert!(space
+            .allocate(
+                0x10_0000,
+                0,
+                Protection::Read,
+                RegionKind::Custom,
+                "too big"
+            )
+            .is_err());
     }
 
     #[test]
@@ -647,24 +740,50 @@ mod tests {
         let mut space = space();
         // Host pages are 16 KiB here; two 4 KiB regions in the same host page.
         space
-            .map(BASE, 0x1000, Protection::ReadExecute, RegionKind::Image, "code", Some(&[0x90]))
+            .map(
+                BASE,
+                0x1000,
+                Protection::ReadExecute,
+                RegionKind::Image,
+                "code",
+                Some(&[0x90]),
+            )
             .expect("code");
         space
-            .map(BASE + 0x1000, 0x1000, Protection::ReadWrite, RegionKind::Image, "data", Some(&[0]))
+            .map(
+                BASE + 0x1000,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Image,
+                "data",
+                Some(&[0]),
+            )
             .expect("data");
         assert_eq!(space.conflicts().len(), 1);
         assert_eq!(space.conflicts()[0].host_page, BASE);
         // The page is writable and not executable; execution is reported, not granted.
-        assert_eq!(space.region_at(BASE).map(|r| r.protection), Some(Protection::ReadExecute));
+        assert_eq!(
+            space.region_at(BASE).map(|r| r.protection),
+            Some(Protection::ReadExecute)
+        );
     }
 
     #[test]
     fn protects_a_whole_region_and_reads_it_back() {
         let mut space = space();
         space
-            .map(BASE, 0x3000, Protection::ReadWrite, RegionKind::Image, "rw", None)
+            .map(
+                BASE,
+                0x3000,
+                Protection::ReadWrite,
+                RegionKind::Image,
+                "rw",
+                None,
+            )
             .expect("map");
-        space.protect(BASE, 0x3000, Protection::Read).expect("protect");
+        space
+            .protect(BASE, 0x3000, Protection::Read)
+            .expect("protect");
         assert!(matches!(
             space.write(BASE, b"x"),
             Err(SpaceError::NotWritable)
@@ -679,7 +798,14 @@ mod tests {
             .map(BASE, 0x2000, Protection::Read, RegionKind::Image, "a", None)
             .expect("map");
         assert!(matches!(
-            space.map(BASE + 0x1000, 0x2000, Protection::Read, RegionKind::Image, "b", None),
+            space.map(
+                BASE + 0x1000,
+                0x2000,
+                Protection::Read,
+                RegionKind::Image,
+                "b",
+                None
+            ),
             Err(SpaceError::Overlap)
         ));
     }

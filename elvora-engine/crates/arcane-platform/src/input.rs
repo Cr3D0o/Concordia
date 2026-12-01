@@ -108,9 +108,8 @@ impl FilePadSource {
 
 impl PadSource for FilePadSource {
     fn poll(&mut self, _player: u8) -> Result<Option<PadState>, PadError> {
-        let text = std::fs::read_to_string(&self.path).map_err(|error| {
-            PadError(format!("cannot read {}: {error}", self.path.display()))
-        })?;
+        let text = std::fs::read_to_string(&self.path)
+            .map_err(|error| PadError(format!("cannot read {}: {error}", self.path.display())))?;
         Ok(parse_pad_state(&text))
     }
 }
@@ -372,10 +371,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "elvora-pad-{}-{stamp}.txt",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("elvora-pad-{}-{stamp}.txt", std::process::id()));
         std::fs::write(&path, "connected=1\nbuttons=triangle\nright=0.9,0\n").expect("write");
         let mut source = FilePadSource::new(&path);
         let state = source.poll(0).expect("poll").expect("pad");

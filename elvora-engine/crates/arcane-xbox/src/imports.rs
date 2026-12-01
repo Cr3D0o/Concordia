@@ -208,9 +208,9 @@ pub fn bind(
         if name_rva == 0 && lookup == 0 && first_thunk == 0 {
             break;
         }
-        let module = view
-            .name_at(name_rva, MAX_NAME)
-            .ok_or_else(|| ImportError::Malformed(format!("import descriptor {index} has no name")))?;
+        let module = view.name_at(name_rva, MAX_NAME).ok_or_else(|| {
+            ImportError::Malformed(format!("import descriptor {index} has no name"))
+        })?;
         descriptors.push(Descriptor {
             module,
             lookup,
@@ -254,10 +254,7 @@ pub fn bind(
                 let name_rva = u32::try_from(entry & 0x7fff_ffff).unwrap_or(u32::MAX);
                 match view.name_at(name_rva.wrapping_add(2), MAX_NAME) {
                     Some(name) => (Some(name), None),
-                    None => (
-                        None,
-                        Some("the import name could not be read".to_owned()),
-                    ),
+                    None => (None, Some("the import name could not be read".to_owned())),
                 }
             };
 
@@ -271,10 +268,7 @@ pub fn bind(
                     None,
                 )
             } else if !gdk::is_gdk_module(&descriptor.module) {
-                (
-                    ImportStatus::MissingModule,
-                    None,
-                )
+                (ImportStatus::MissingModule, None)
             } else {
                 let function = name.as_deref().unwrap_or_default();
                 match gdk::resolve_export(&descriptor.module, function) {

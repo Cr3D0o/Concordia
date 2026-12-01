@@ -67,29 +67,38 @@ The interpreter now runs a documented subset with a real flags register:
 | Control | `jmp`, `jcc` (rel8/rel32), `call`, `ret`, `push`, `pop`, `hlt` |
 | Multiply/divide | one- and two-operand `imul`, `mul`, `div`, `idiv` (32/64-bit) |
 | Shifts | `shl`, `sal`, `shr`, `sar` (imm8 and `cl`) |
+| SSE/SSE2 subset | `movups`, `movaps`, `movdqa`, `xorps`/`pxor`, `addps`, `ucomiss`/`comiss`; 16-byte XMM file |
+| Strings | `movs`, `stos`, `lods`, `cmps`, `scas` in 8/16/32/64-bit forms, `REP`/`REPE`/`REPNE`, `CLD`/`STD` |
+| Leaves | `cpuid` (virtual vendor, implemented feature bits, extended long-mode leaf), `rdtsc` (monotonic virtual nanoseconds) |
 | Addressing | ModR/M, SIB, RIP-relative, disp8/disp32, REX, high-byte registers |
 | Boundary | host dispatch through a patched GOT/IAT token |
 
-Anything else — SSE, `cpuid`, `rdtsc`, string ops, 16-bit operand size — is a `CpuError` naming
-the address and opcode. The interpreter never guesses. Memory access goes through a `Memory`
-trait, so the same core runs the PS5 ELF arena and the mapped Xbox image, and guest protections
-are enforced by the arena rather than assumed.
+Anything outside this subset — AVX/VEX, SSE3+, packed-double forms, x87, 16-bit operand size —
+is a `CpuError::Unsupported` naming the instruction address and rejected opcode. The prefix pairs
+that would name those forms (for example `F3 0F 10` for `movss`, `66 0F 28` for `movapd`) are
+rejected rather than executed as their packed-single lookalike. Misaligned `movaps`/`movdqa` is a
+`CpuError::Misaligned` with the guest address. String code with a segment or address-size override
+is rejected because this subset has no segment model. Memory access goes through a `Memory` trait,
+so the same core runs the PS5 ELF arena and the mapped Xbox image, and guest protections are
+enforced by the arena rather than assumed.
 
 ## 3. Xbox GDK HLE (`elvora-xbox::gdk`)
 
 | Module | Implemented | Deliberately not implemented |
 | --- | --- | --- |
 | `xgameruntime.dll` | initialize/uninitialize, initialized query, title id out-parameter, activate/deactivate, active query | Xbox Live, suspend/resume, user sign-in |
-| `xmem.dll` | bounded guest heap, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics | physical-page, GPU-memory and title-budget APIs |
+| `xmem.dll` | heap range reserved inside the loaded guest space, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics | physical-page, GPU-memory and title-budget APIs |
 | `d3d12_xs.dll` | call accounting and a structured refusal with a stable reason | device, queues, swap chains, root signatures |
 
 `Gdk::call` returns a `GdkStatus`; unsupported exports are recorded, never returned as success.
 An unknown module is an error instead of a silent success. Each call is logged with module,
 function and status, so a startup trace can point at the exact import that stopped it.
 
-Known limitation: the heap is a separate guest region (`0x7f00_0000_0000`), read and written
-through `Gdk::heap_read` / `heap_write`. A unified guest address space that would let x86-64 code
-dereference an `XMemVirtualAlloc` pointer directly is not implemented.
+The heap is not a second arena. `LoadedXbox` reserves a read-write heap region inside the one
+guest space at load time and hands that range to `Gdk`; every `XMemVirtualAlloc` result is therefore
+an ordinary guest address that x86-64 code can dereference. The heap's end is a mapped boundary,
+an allocation past it is `OutOfMemory`, and the region's protection is the one the guest space
+records. The detached `xbox-map` path still uses the conventional base `0x7f00_0000_0000`.
 
 ## 4. D3D12.X → Metal and RDNA shaders (`elvora-xbox::graphics`)
 
@@ -210,14 +219,31 @@ aligned stack with shadow space. A one-instruction `hlt` page stands in for the 
 a callback's `ret` ends it; a callback that faults stops the run with its address. Callbacks are
 run once per load, and the driver prints each one (`tls callback: 0x… rax=… instructions=…`).
 
-### Threads (`elvora-xbox::threads`)
+### Threads (`elvora-xbox::threads` and `dispatch::ThreadRuntime`)
 
-A guest thread is a host thread running its own interpreter over `SharedSpace`. It has its own
-stack, optional TLS block, instruction budget and exit result (`rax` at `hlt`). A failure is
+A guest thread is a real host thread running its own interpreter over `SharedSpace`. It has its
+own stack, optional TLS block, instruction budget and exit result (`rax` at `hlt`). A failure is
 recorded as `failed` with the interpreter's message. Mutexes, manual and auto-reset events and
 semaphores block the calling host thread on a condition variable with a deadline; priority is
 recorded but not applied, because the guest classes do not map one-to-one and no title has yet
 shown it depends on them.
+
+Guest code can now create threads through the kernel32 imports:
+
+* `CreateThread(attributes, stack_size, start, parameter, flags, thread_id)` allocates the
+  requested stack (default 1 MiB, bounded) and a one-byte `hlt` return page inside the guest
+  space. The start routine receives `parameter` in `RCX`; `ret` lands on the sentinel and ends the
+  thread normally, and its `RAX` becomes the exit value.
+* `WaitForSingleObject(handle, milliseconds)` joins the host thread and returns `WAIT_OBJECT_0`
+  (0) or `WAIT_TIMEOUT` (0x102); `INFINITE` waits without a deadline. The thread's stack and
+  sentinel are released before the wait can return.
+* `CloseHandle`, `GetCurrentThreadId` and `Sleep` are implemented. A closed running handle is
+  detached, and the thread still frees its own memory when it stops.
+* Every bound token is replayed into the new thread's interpreter, so an import called from a
+  guest thread reaches the same GDK state and can itself create further threads.
+
+Not modelled yet: the guest TEB, per-thread TLS attach callbacks (the TLS block exists but is not
+installed in a TEB), `ExitThread`, APC delivery and priority scheduling.
 
 ### Verified loader output
 
@@ -248,43 +274,44 @@ bound tokens, the zero unbound slot, the relocated pointer, the TLS index and bl
 
 ### Instruction coverage after this pass
 
-The interpreter now also decodes `CMOVcc`, `SETcc`, `SHLD`/`SHRD` (immediate and `CL`) and
-`BSWAP`, with tests for both condition outcomes and both shift directions. 16-bit forms of these
-instructions are explicit `Unsupported` errors, not mis-decoded as 32-bit. Still absent: SSE/AVX,
-string operations, `CPUID`, `RDTSC`, `SYSCALL`, x87 and 16-bit operand-size semantics generally.
+The interpreter now decodes a verified SSE/SSE2 subset with an XMM register file, the five x86
+string operations with `REP`/`REPE`/`REPNE` and the direction flag, `CLD`/`STD`, `CPUID` and
+`RDTSC`. Every encoding is exercised by an exact-byte test, including misaligned `movaps`, the
+REPE early-exit count and the rejected `movss`/`movapd`/VEX forms. `CPUID` advertises only
+features this CPU implements (TSC, CX8, CMOV, SSE, SSE2, long mode) and returns a virtual vendor
+string; it does not claim AVX or x87. `RDTSC` is a monotonic virtual nanosecond counter, not the
+host TSC. Still absent: AVX, SSE3+, packed double precision, x87, `SYSCALL`, exceptions and
+16-bit operand-size semantics generally.
 
 ### What this can and cannot do
 
-* A PE that imports only implemented GDK exports, has supported relocations and a TLS directory
-  loads completely and executes until it needs hardware or the GPU.
-* **Import tokens are not dispatched to the GDK yet**: the driver does not register host handlers
-  for them, so a title that calls an import reaches a token with no host and stops. The binding
-  itself (slot, token, report) is real; the host wiring is the next gate.
-* TLS callbacks are discovered, not invoked before entry.
-* Guest code has no `CreateThread`/`WaitForSingleObject` exports; the scheduler is the runtime side
-  of that boundary only.
+* A PE that imports only implemented GDK/kernel32 exports, has supported relocations and a TLS
+  directory loads completely, runs its TLS callbacks, dispatches its imports, allocates from its
+  own guest heap and can start guest threads — until it needs an unimplemented instruction, the
+  GPU, or an export outside the covered surface.
+* The guest heap, thread stacks and the stub page are all regions of the same guest space, so a
+  pointer from one subsystem is valid in another and protections apply uniformly.
 * D3D12.X and RDNA remain unimplemented (below).
+* AVX/SSE3+/x87 remain unsupported; the interpreter stops with the exact encoding.
+* No retail title image is present in this workspace, so end-to-end game behavior is unverified.
 
 ## What still blocks a GTA VI boot
 
-1. PE imports are parsed but the title's IAT is not patched yet, so no GDK call is reached from
-   guest code. The HLE layer is callable, not yet wired to a running title.
-2. The interpreter covers a small subset; a real title will stop within the first few thousand
-   instructions. Every stop is an explicit error with its address.
-3. No relocations are applied, no TLS callbacks run, and no thread or APC scheduling exists.
-4. `d3d12_xs` has no device, so no frame is ever produced by the title.
-5. RDNA decoding and resource binding do not exist, so no title shader can be translated.
-6. There is no unified guest address space for `xmem` allocations.
-7. No GTA VI files are present in this workspace; the retail path is untested.
+1. The interpreter still covers a small subset; a real title will stop at the first AVX, SSE3+,
+   x87 or system instruction it needs. Every stop is an explicit error with its address.
+2. No TEB, per-thread TLS attach callbacks, `ExitThread` or APC delivery exists yet.
+3. `d3d12_xs` has no device, so no frame is ever produced by the title.
+4. RDNA decoding and resource binding do not exist, so no title shader can be translated.
+5. No GTA VI files are present in this workspace; the retail path is untested.
 
 ## Next gates
 
-1. Patch the PE IAT with GDK tokens and dispatch `xmem`/`xgameruntime` from guest code, then run
-   the interpreter until the first unsupported instruction and record it.
-2. Add PE base relocations and TLS callbacks, then a thread and stack allocator.
-3. Extend the interpreter toward the instruction mix an actual startup trace shows, in the order
-   the trace demands.
-4. Replace the `d3d12_xs` refusal with a device object and a command-queue translation onto the
+1. Extend the interpreter toward the instruction mix an actual startup trace shows, in the order
+   the trace demands (next likely: AVX/SSE3+ and the remaining integer forms).
+2. Add a TEB with per-thread TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
+3. Replace the `d3d12_xs` refusal with a device object and a command-queue translation onto the
    existing `GpuBackend`, then add a real Metal backend behind that trait.
+4. Decode the RDNA instruction subset needed by the first translated shader with an authoritative
+   ISA reference, then bind resources and root signatures.
 5. Wire output audio to `WavSink` and a CoreAudio unit, and poll a GameController source in the
    engine loop.

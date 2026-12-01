@@ -2,9 +2,11 @@
 //!
 //! The interpreter executes a documented subset of 64-bit x86: general-purpose ALU operations,
 //! moves, LEA, comparisons, conditional branches, push/pop, call/return, shifts, multiply/divide,
-//! and the importing-call convention that reaches a native host function through a patched GOT or
-//! IAT slot. Anything outside that subset is a hard [`CpuError::Unsupported`] naming the exact
-//! instruction address and opcode; a guessed instruction is a debugging trap, not compatibility.
+//! a verified SSE/SSE2 subset (16-byte moves, xor/add, scalar compare), the x86 string operations
+//! with REP/REPE/REPNE and DF, CPUID and RDTSC, and the importing-call convention that reaches a
+//! native host function through a patched GOT or IAT slot. Anything outside that subset is a hard
+//! [`CpuError::Unsupported`] naming the exact instruction address and opcode; a guessed
+//! instruction is a debugging trap, not compatibility.
 //!
 //! Memory access goes through [`Memory`], so the same interpreter runs a mapped ELF image and a
 //! mapped Xbox PE image. Guest-visible protections are enforced by the arena behind that trait.
@@ -12,11 +14,14 @@
 use arcane_loader::LoadedImage;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
 
 /// The guest register file. x86-64 code uses 16 general-purpose registers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuestState {
     pub registers: [u64; 16],
+    /// The sixteen 128-bit SSE registers, low 128 bits. AVX's upper halves are not modelled.
+    pub xmm: [u128; 16],
     pub rip: u64,
     /// Arithmetic flags. See [`flags`].
     pub rflags: u64,
@@ -30,6 +35,8 @@ pub mod flags {
     pub const ZF: u64 = 1 << 6;
     pub const SF: u64 = 1 << 7;
     pub const OF: u64 = 1 << 11;
+    /// Direction flag for the string operations.
+    pub const DF: u64 = 1 << 10;
     /// Bit 1 is architecturally always one.
     pub const RESERVED: u64 = 1 << 1;
     /// The arithmetic flags this interpreter computes.
@@ -43,10 +50,13 @@ impl GuestState {
     pub const RDX: usize = 2;
     pub const R8: usize = 8;
     pub const R9: usize = 9;
+    pub const RSI: usize = 6;
+    pub const RDI: usize = 7;
 
     pub fn at(rip: u64) -> Self {
         Self {
             registers: [0; 16],
+            xmm: [0; 16],
             rip,
             rflags: flags::RESERVED,
         }
@@ -77,6 +87,13 @@ pub struct RunResult {
 pub trait Memory {
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError>;
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError>;
+
+    /// The shared guest space behind this memory, when there is one. A host call that creates a
+    /// guest thread uses it to allocate the thread's stack and to share the same mapping with the
+    /// new thread instead of opening a second address model.
+    fn shared_space(&self) -> Option<std::sync::Arc<arcane_mem::SharedSpace>> {
+        None
+    }
 }
 
 /// A CPU backend boundary.
@@ -151,6 +168,37 @@ pub struct Interpreter {
     max_instructions: Option<u64>,
     stack_top: Option<u64>,
     hosts: HashMap<u64, Box<dyn HostCall>>,
+    tsc: VirtualTsc,
+}
+
+/// A monotonic virtual timestamp counter shared by every interpreter in the process, so guest
+/// threads and nested interpreters observe one timeline. It starts on the first RDTSC and never
+/// steps backwards, even if the host clock is adjusted.
+#[derive(Default)]
+struct VirtualTsc;
+
+struct TscState {
+    epoch: std::time::Instant,
+    last: u64,
+}
+
+static VIRTUAL_TSC: OnceLock<Mutex<TscState>> = OnceLock::new();
+
+impl VirtualTsc {
+    fn next(&mut self) -> u64 {
+        let clock = VIRTUAL_TSC.get_or_init(|| {
+            Mutex::new(TscState {
+                epoch: std::time::Instant::now(),
+                last: 0,
+            })
+        });
+        let mut clock = clock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let elapsed = clock.epoch.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        clock.last = elapsed.max(clock.last.saturating_add(1));
+        clock.last
+    }
 }
 
 impl Interpreter {
@@ -159,6 +207,7 @@ impl Interpreter {
             max_instructions: Some(1_000_000),
             stack_top: None,
             hosts: HashMap::new(),
+            tsc: VirtualTsc,
         }
     }
 
@@ -182,11 +231,7 @@ impl Interpreter {
 
     /// Executes from `entry` until `hlt`, a dispatch to a bound host token that returns to an
     /// uncommitted address, or the instruction budget runs out.
-    pub fn execute(
-        &mut self,
-        memory: &mut dyn Memory,
-        entry: u64,
-    ) -> Result<RunResult, CpuError> {
+    pub fn execute(&mut self, memory: &mut dyn Memory, entry: u64) -> Result<RunResult, CpuError> {
         let mut state = GuestState::at(entry);
         if let Some(stack_top) = self.stack_top {
             state.registers[GuestState::RSP] = stack_top;
@@ -237,6 +282,11 @@ impl Interpreter {
         let mut rex = 0_u8;
         let mut rex_present = false;
         let mut operand_override = false;
+        let mut repeat = None;
+        let mut segment_override = false;
+        let mut address_override = false;
+        let mut override_prefix = None;
+        let mut lock_prefix = false;
         let opcode = loop {
             let byte = cursor.u8(memory)?;
             match byte {
@@ -245,25 +295,82 @@ impl Interpreter {
                     rex = byte;
                     rex_present = true;
                 }
-                // Segment, lock and repeat prefixes are decoded but not modelled.
-                0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x67 | 0xf0 | 0xf2 | 0xf3 => {}
+                // Repeat prefixes select the string operations; segment and address overrides
+                // are rejected by the string path instead of being silently ignored.
+                0xf2 | 0xf3 => repeat = Some(byte),
+                0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 => {
+                    segment_override = true;
+                    override_prefix.get_or_insert(byte);
+                }
+                0x67 => {
+                    address_override = true;
+                    override_prefix.get_or_insert(byte);
+                }
+                0xf0 => lock_prefix = true,
                 _ => break byte,
             }
             if cursor.address.wrapping_sub(start) > 12 {
-                return Err(CpuError::Unsupported { rip: start, opcode: byte });
+                return Err(CpuError::Unsupported {
+                    rip: start,
+                    opcode: byte,
+                });
             }
         };
 
-        // A 16-bit operand size changes register semantics the interpreter does not model. A
-        // multi-byte NOP prefix is the only accepted use.
-        if operand_override && opcode != 0x90 && opcode != 0x0f {
+        let string_opcode = matches!(opcode, 0xa4..=0xa7 | 0xaa..=0xaf);
+        // A 16-bit operand size changes register semantics the interpreter does not model, except
+        // for the string operations where it selects the element width. 0F instructions decide
+        // for themselves whether 66 names a real SSE2 form.
+        if operand_override && opcode != 0x90 && opcode != 0x0f && !string_opcode {
             return Err(CpuError::Unsupported { rip: start, opcode });
+        }
+        if repeat.is_some() && !string_opcode && opcode != 0x0f {
+            return Err(CpuError::Unsupported { rip: start, opcode });
+        }
+        // There is no segment model or locked read-modify-write, and the string path rejects
+        // segment/address overrides itself. Ignoring any of these would silently change which
+        // memory is accessed or imply an atomic update that did not happen.
+        if lock_prefix {
+            return Err(CpuError::Unsupported {
+                rip: start,
+                opcode: 0xf0,
+            });
+        }
+        if !string_opcode {
+            if let Some(prefix) = override_prefix {
+                return Err(CpuError::Unsupported {
+                    rip: start,
+                    opcode: prefix,
+                });
+            }
         }
 
         let size = if rex & 0x08 != 0 { 8 } else { 4 };
 
         match opcode {
             0x90 => state.rip = cursor.address,
+            0xfc => {
+                state.rflags &= !flags::DF;
+                state.rip = cursor.address;
+            }
+            0xfd => {
+                state.rflags |= flags::DF;
+                state.rip = cursor.address;
+            }
+            0xa4..=0xa7 | 0xaa..=0xaf => {
+                execute_string(
+                    memory,
+                    &mut cursor,
+                    state,
+                    opcode,
+                    rex,
+                    operand_override,
+                    repeat,
+                    segment_override,
+                    address_override,
+                    start,
+                )?;
+            }
             0xf4 => return Ok(Step::Halt),
             0xc3 => state.rip = pop_u64(memory, state)?,
             0x50..=0x57 => {
@@ -342,7 +449,8 @@ impl Interpreter {
             0x98 => {
                 // cbw/cwde/cdqe
                 if size == 8 {
-                    state.registers[GuestState::RAX] = (state.registers[GuestState::RAX] as u32 as i32) as i64 as u64;
+                    state.registers[GuestState::RAX] =
+                        (state.registers[GuestState::RAX] as u32 as i32) as i64 as u64;
                 } else {
                     let low = state.registers[GuestState::RAX] as u16;
                     state.registers[GuestState::RAX] = u64::from(low as i16 as i32 as u32);
@@ -356,7 +464,8 @@ impl Interpreter {
                     state.registers[GuestState::RDX] = if value < 0 { u64::MAX } else { 0 };
                 } else {
                     let value = state.registers[GuestState::RAX] as u32 as i32;
-                    state.registers[GuestState::RDX] = u64::from(if value < 0 { u32::MAX } else { 0 });
+                    state.registers[GuestState::RDX] =
+                        u64::from(if value < 0 { u32::MAX } else { 0 });
                 }
                 state.rip = cursor.address;
             }
@@ -469,13 +578,7 @@ impl Interpreter {
             }
             0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d => {
                 let operation = opcode >> 3;
-                let left = read_operand(
-                    memory,
-                    Operand::Register(0),
-                    size,
-                    state,
-                    rex_present,
-                )?;
+                let left = read_operand(memory, Operand::Register(0), size, state, rex_present)?;
                 let raw = cursor.u32(memory)?;
                 let right = if size == 8 {
                     raw as i32 as i64 as u64
@@ -544,25 +647,11 @@ impl Interpreter {
                     }
                     2 => {
                         let result = !value & mask(width);
-                        write_operand(
-                            memory,
-                            decoded.operand,
-                            width,
-                            result,
-                            state,
-                            rex_present,
-                        )?;
+                        write_operand(memory, decoded.operand, width, result, state, rex_present)?;
                     }
                     3 => {
                         let result = alu(5, 0, value, width, state);
-                        write_operand(
-                            memory,
-                            decoded.operand,
-                            width,
-                            result,
-                            state,
-                            rex_present,
-                        )?;
+                        write_operand(memory, decoded.operand, width, result, state, rex_present)?;
                     }
                     4 => multiply(value, width, false, state)?,
                     5 => multiply(value, width, true, state)?,
@@ -633,44 +722,22 @@ impl Interpreter {
                             state.rflags = (state.rflags & !flags::CF) | carry;
                             result
                         };
-                        write_operand(
-                            memory,
-                            decoded.operand,
-                            size,
-                            result,
-                            state,
-                            rex_present,
-                        )?;
+                        write_operand(memory, decoded.operand, size, result, state, rex_present)?;
                         state.rip = cursor.address;
                     }
                     2 => {
-                        let target = read_operand(
-                            memory,
-                            decoded.operand,
-                            branch_size,
-                            state,
-                            rex_present,
-                        )?;
+                        let target =
+                            read_operand(memory, decoded.operand, branch_size, state, rex_present)?;
                         push_u64(memory, state, cursor.address)?;
                         state.rip = target;
                     }
                     4 => {
-                        state.rip = read_operand(
-                            memory,
-                            decoded.operand,
-                            branch_size,
-                            state,
-                            rex_present,
-                        )?;
+                        state.rip =
+                            read_operand(memory, decoded.operand, branch_size, state, rex_present)?;
                     }
                     6 => {
-                        let value = read_operand(
-                            memory,
-                            decoded.operand,
-                            branch_size,
-                            state,
-                            rex_present,
-                        )?;
+                        let value =
+                            read_operand(memory, decoded.operand, branch_size, state, rex_present)?;
                         push_u64(memory, state, value)?;
                         state.rip = cursor.address;
                     }
@@ -680,6 +747,46 @@ impl Interpreter {
             0x0f => {
                 let second = cursor.u8(memory)?;
                 match second {
+                    // SSE/SSE2 forms verified against the Intel encoding tables. The prefix
+                    // combinations that would name a packed-double or scalar-single form this
+                    // subset does not implement are rejected, not executed as their packed
+                    // single-precision lookalike.
+                    0x10 | 0x11 | 0x28 | 0x29 | 0x57 | 0x58 | 0x2e | 0x2f | 0x6f | 0x7f | 0xef => {
+                        execute_sse(
+                            memory,
+                            &mut cursor,
+                            rex,
+                            state,
+                            second,
+                            operand_override,
+                            repeat,
+                            start,
+                        )?;
+                    }
+                    // CPUID leaf in EAX, subleaf in ECX.
+                    0xa2 => {
+                        if repeat.is_some() {
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: second,
+                            });
+                        }
+                        execute_cpuid(state);
+                        state.rip = cursor.address;
+                    }
+                    // RDTSC: EDX:EAX from the virtual, monotonic timestamp counter.
+                    0x31 => {
+                        if repeat.is_some() {
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: second,
+                            });
+                        }
+                        let value = self.tsc.next();
+                        state.registers[GuestState::RAX] = value & 0xffff_ffff;
+                        state.registers[GuestState::RDX] = value >> 32;
+                        state.rip = cursor.address;
+                    }
                     // Long NOPs: decode the operand and continue.
                     0x1f => {
                         let _ = decode_modrm(memory, &mut cursor, rex, state)?;
@@ -749,7 +856,10 @@ impl Interpreter {
                     // architecture does; the destination is written only when the condition holds.
                     0x40..=0x4f => {
                         if operand_override {
-                            return Err(CpuError::Unsupported { rip: start, opcode: second });
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: second,
+                            });
                         }
                         let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
                         let value =
@@ -769,24 +879,23 @@ impl Interpreter {
                     // SETcc r/m8.
                     0x90..=0x9f => {
                         if operand_override {
-                            return Err(CpuError::Unsupported { rip: start, opcode: second });
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: second,
+                            });
                         }
                         let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
                         let value = u64::from(condition(second & 0x0f, state));
-                        write_operand(
-                            memory,
-                            decoded.operand,
-                            1,
-                            value,
-                            state,
-                            rex_present,
-                        )?;
+                        write_operand(memory, decoded.operand, 1, value, state, rex_present)?;
                         state.rip = cursor.address;
                     }
                     // SHLD/SHRD r/m32/64, r32/64, imm8 | CL.
                     0xa4 | 0xa5 | 0xac | 0xad => {
                         if operand_override {
-                            return Err(CpuError::Unsupported { rip: start, opcode: second });
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: second,
+                            });
                         }
                         let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
                         let count = if second & 1 == 0 {
@@ -811,14 +920,7 @@ impl Interpreter {
                             matches!(second, 0xa4 | 0xa5),
                             state,
                         );
-                        write_operand(
-                            memory,
-                            decoded.operand,
-                            size,
-                            result,
-                            state,
-                            rex_present,
-                        )?;
+                        write_operand(memory, decoded.operand, size, result, state, rex_present)?;
                         state.rip = cursor.address;
                     }
                     // BSWAP r32/64.
@@ -884,6 +986,7 @@ pub enum CpuError {
     InstructionLimit(u64),
     DivisionByZero { rip: u64 },
     DivisionOverflow { rip: u64 },
+    Misaligned { rip: u64, address: u64, needed: u64 },
     Host(String),
 }
 
@@ -902,6 +1005,14 @@ impl fmt::Display for CpuError {
             Self::InstructionLimit(limit) => write!(f, "instruction limit of {limit} reached"),
             Self::DivisionByZero { rip } => write!(f, "division by zero at 0x{rip:x}"),
             Self::DivisionOverflow { rip } => write!(f, "division overflow at 0x{rip:x}"),
+            Self::Misaligned {
+                rip,
+                address,
+                needed,
+            } => write!(
+                f,
+                "aligned SSE access needs {needed} bytes at 0x{address:x} (instruction 0x{rip:x})"
+            ),
             Self::Host(message) => write!(f, "host call failed: {message}"),
         }
     }
@@ -1101,6 +1212,288 @@ fn write_operand(
         }
         Operand::Memory(address) => write_value(memory, address, size, value),
     }
+}
+
+/// The aligned SSE moves require the memory operand to be 16-byte aligned. A misaligned access
+/// reports the exact guest address instead of silently degrading to the unaligned form.
+fn aligned_address(address: u64, needed: u64, start: u64) -> Result<(), CpuError> {
+    if address.is_multiple_of(needed) {
+        Ok(())
+    } else {
+        Err(CpuError::Misaligned {
+            rip: start,
+            address,
+            needed,
+        })
+    }
+}
+
+fn read_xmm_operand(
+    memory: &dyn Memory,
+    operand: Operand,
+    state: &GuestState,
+    aligned: bool,
+    start: u64,
+) -> Result<u128, CpuError> {
+    match operand {
+        Operand::Register(index) => Ok(state.xmm[usize::from(index & 15)]),
+        Operand::Memory(address) => {
+            if aligned {
+                aligned_address(address, 16, start)?;
+            }
+            let mut bytes = [0_u8; 16];
+            memory.read(address, &mut bytes)?;
+            Ok(u128::from_le_bytes(bytes))
+        }
+    }
+}
+
+fn write_xmm_operand(
+    memory: &mut dyn Memory,
+    operand: Operand,
+    state: &mut GuestState,
+    aligned: bool,
+    start: u64,
+    value: u128,
+) -> Result<(), CpuError> {
+    match operand {
+        Operand::Register(index) => {
+            state.xmm[usize::from(index & 15)] = value;
+            Ok(())
+        }
+        Operand::Memory(address) => {
+            if aligned {
+                aligned_address(address, 16, start)?;
+            }
+            memory.write(address, &value.to_le_bytes())
+        }
+    }
+}
+
+/// Executes one verified SSE/SSE2 instruction and advances RIP. `66` selects movdqa/pxor;
+/// without it the same opcodes are movups/movaps/xorps/allps. Forms such as movupd, addpd,
+/// movss and ucomisd are not implemented and are reported rather than mistranslated.
+#[allow(clippy::too_many_arguments)]
+fn execute_sse(
+    memory: &mut dyn Memory,
+    cursor: &mut Cursor,
+    rex: u8,
+    state: &mut GuestState,
+    second: u8,
+    operand_override: bool,
+    repeat: Option<u8>,
+    start: u64,
+) -> Result<(), CpuError> {
+    let packed_integer = matches!(second, 0x6f | 0x7f | 0xef);
+    if repeat.is_some() || packed_integer != operand_override {
+        return Err(CpuError::Unsupported {
+            rip: start,
+            opcode: second,
+        });
+    }
+    let decoded = decode_modrm(memory, cursor, rex, state)?;
+    let register = Operand::Register(decoded.reg);
+    match second {
+        0x10 | 0x28 => {
+            let aligned = second == 0x28;
+            let value = read_xmm_operand(memory, decoded.operand, state, aligned, start)?;
+            write_xmm_operand(memory, register, state, false, start, value)?;
+        }
+        0x11 | 0x29 => {
+            let aligned = second == 0x29;
+            let value = state.xmm[usize::from(decoded.reg & 15)];
+            write_xmm_operand(memory, decoded.operand, state, aligned, start, value)?;
+        }
+        0x6f => {
+            let value = read_xmm_operand(memory, decoded.operand, state, true, start)?;
+            write_xmm_operand(memory, register, state, false, start, value)?;
+        }
+        0x7f => {
+            let value = state.xmm[usize::from(decoded.reg & 15)];
+            write_xmm_operand(memory, decoded.operand, state, true, start, value)?;
+        }
+        0x57 | 0xef => {
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            state.xmm[usize::from(decoded.reg & 15)] ^= source;
+        }
+        0x58 => {
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let destination = state.xmm[usize::from(decoded.reg & 15)];
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let left = f32::from_le_bytes(
+                    destination.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let right = f32::from_le_bytes(
+                    source.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 4].copy_from_slice(&(left + right).to_le_bytes());
+            }
+            state.xmm[usize::from(decoded.reg & 15)] = u128::from_le_bytes(lanes);
+        }
+        0x2e | 0x2f => {
+            let left = f32::from_bits(state.xmm[usize::from(decoded.reg & 15)] as u32);
+            let right = match decoded.operand {
+                Operand::Register(index) => {
+                    f32::from_bits(state.xmm[usize::from(index & 15)] as u32)
+                }
+                Operand::Memory(address) => {
+                    let mut bytes = [0_u8; 4];
+                    memory.read(address, &mut bytes)?;
+                    f32::from_bits(u32::from_le_bytes(bytes))
+                }
+            };
+            state.rflags &=
+                !(flags::CF | flags::PF | flags::ZF | flags::OF | flags::SF | flags::AF);
+            if left.is_nan() || right.is_nan() {
+                state.rflags |= flags::CF | flags::PF | flags::ZF;
+            } else if left < right {
+                state.rflags |= flags::CF;
+            } else if left == right {
+                state.rflags |= flags::ZF;
+            }
+        }
+        _ => {
+            return Err(CpuError::Unsupported {
+                rip: start,
+                opcode: second,
+            })
+        }
+    }
+    state.rip = cursor.address;
+    Ok(())
+}
+
+/// CPUID leaves implemented by the virtual x86-64 CPU. Only features the interpreter actually
+/// executes are advertised; AVX, SSE3+, x87 and the other unimplemented extensions are absent.
+fn execute_cpuid(state: &mut GuestState) {
+    let leaf = state.registers[GuestState::RAX] as u32;
+    let subleaf = state.registers[GuestState::RCX] as u32;
+    let (eax, ebx, ecx, edx) = match leaf {
+        0 => {
+            let vendor = *b"ElvoraVCPU\0\0";
+            (
+                1,
+                u32::from_le_bytes(vendor[0..4].try_into().expect("vendor")),
+                u32::from_le_bytes(vendor[8..12].try_into().expect("vendor")),
+                u32::from_le_bytes(vendor[4..8].try_into().expect("vendor")),
+            )
+        }
+        1 => {
+            let features: u32 = (1 << 4) | (1 << 8) | (1 << 15) | (1 << 25) | (1 << 26);
+            (0x0000_06f1_u32, 0, 0, features)
+        }
+        0x8000_0000 => (0x8000_0001, 0, 0, 0),
+        0x8000_0001 => (0, 0, 0, 1_u32 << 29),
+        _ => (0, 0, 0, 0),
+    };
+    let _ = subleaf;
+    state.registers[GuestState::RAX] = u64::from(eax);
+    state.registers[3] = u64::from(ebx);
+    state.registers[GuestState::RCX] = u64::from(ecx);
+    state.registers[GuestState::RDX] = u64::from(edx);
+}
+
+/// The largest REP count the interpreter expands in one step, so a bad RCX cannot hang the host.
+const MAX_REPETITIONS: u64 = 1_000_000;
+
+/// Executes MOVS/STOS/LODS/CMPS/SCAS with an optional REP/REPE/REPNE prefix and the direction
+/// flag. Segment and address-size overrides are rejected because this subset has no segment
+/// model and 32-bit addressing would silently change which memory the guest named.
+#[allow(clippy::too_many_arguments)]
+fn execute_string(
+    memory: &mut dyn Memory,
+    cursor: &mut Cursor,
+    state: &mut GuestState,
+    opcode: u8,
+    rex: u8,
+    operand_override: bool,
+    repeat: Option<u8>,
+    segment_override: bool,
+    address_override: bool,
+    start: u64,
+) -> Result<(), CpuError> {
+    if segment_override || address_override {
+        return Err(CpuError::Unsupported { rip: start, opcode });
+    }
+    let byte = matches!(opcode, 0xa4 | 0xa6 | 0xaa | 0xac | 0xae);
+    let width: u8 = if byte {
+        1
+    } else if rex & 0x08 != 0 {
+        8
+    } else if operand_override {
+        2
+    } else {
+        4
+    };
+    let repeats = repeat.is_some();
+    if repeats && state.registers[GuestState::RCX] > MAX_REPETITIONS {
+        return Err(CpuError::InstructionLimit(MAX_REPETITIONS));
+    }
+    let delta = if state.flag(flags::DF) {
+        -(i64::from(width))
+    } else {
+        i64::from(width)
+    };
+    loop {
+        if repeats && state.registers[GuestState::RCX] == 0 {
+            break;
+        }
+        let rsi = state.registers[GuestState::RSI];
+        let rdi = state.registers[GuestState::RDI];
+        match opcode {
+            0xa4 | 0xa5 => {
+                let value = read_value(memory, rsi, width)?;
+                write_value(memory, rdi, width, value)?;
+                state.registers[GuestState::RSI] = rsi.wrapping_add(delta as u64);
+                state.registers[GuestState::RDI] = rdi.wrapping_add(delta as u64);
+            }
+            0xaa | 0xab => {
+                let value = read_register(state, GuestState::RAX as u8, width, true);
+                write_value(memory, rdi, width, value)?;
+                state.registers[GuestState::RDI] = rdi.wrapping_add(delta as u64);
+            }
+            0xac | 0xad => {
+                let value = read_value(memory, rsi, width)?;
+                write_register(state, GuestState::RAX as u8, width, value, true);
+                state.registers[GuestState::RSI] = rsi.wrapping_add(delta as u64);
+            }
+            0xa6 | 0xa7 => {
+                let left = read_value(memory, rsi, width)?;
+                let right = read_value(memory, rdi, width)?;
+                let _ = alu(5, left, right, width, state);
+                state.registers[GuestState::RSI] = rsi.wrapping_add(delta as u64);
+                state.registers[GuestState::RDI] = rdi.wrapping_add(delta as u64);
+            }
+            0xae | 0xaf => {
+                let left = read_register(state, GuestState::RAX as u8, width, true);
+                let right = read_value(memory, rdi, width)?;
+                let _ = alu(5, left, right, width, state);
+                state.registers[GuestState::RDI] = rdi.wrapping_add(delta as u64);
+            }
+            _ => return Err(CpuError::Unsupported { rip: start, opcode }),
+        }
+        if repeats {
+            state.registers[GuestState::RCX] = state.registers[GuestState::RCX].wrapping_sub(1);
+            let repeat_while_equal = repeat == Some(0xf3);
+            let repeat_while_not_equal = repeat == Some(0xf2);
+            if matches!(opcode, 0xa6 | 0xa7 | 0xae | 0xaf)
+                && ((repeat_while_equal && !state.flag(flags::ZF))
+                    || (repeat_while_not_equal && state.flag(flags::ZF)))
+            {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    state.rip = cursor.address;
+    Ok(())
 }
 
 /// Applies an ALU operation and records the arithmetic flags. `operation` is the x86 group
@@ -1319,10 +1712,7 @@ fn multiply(value: u64, size: u8, signed: bool, state: &mut GuestState) -> Resul
     // One-operand MUL/IMUL is only modelled at 32 and 64 bits; the 8/16-bit accumulator forms
     // write AX and are rejected rather than guessed.
     if size < 4 {
-        return Err(CpuError::Unsupported {
-            rip,
-            opcode: 0xf7,
-        });
+        return Err(CpuError::Unsupported { rip, opcode: 0xf7 });
     }
     let width = mask(size);
     let left = state.registers[GuestState::RAX] & width;
@@ -1356,10 +1746,7 @@ fn multiply(value: u64, size: u8, signed: bool, state: &mut GuestState) -> Resul
 fn divide(value: u64, size: u8, signed: bool, state: &mut GuestState) -> Result<(), CpuError> {
     let rip = state.rip;
     if size < 4 {
-        return Err(CpuError::Unsupported {
-            rip,
-            opcode: 0xf7,
-        });
+        return Err(CpuError::Unsupported { rip, opcode: 0xf7 });
     }
     let width = mask(size);
     let divisor = value & width;
@@ -1449,8 +1836,17 @@ mod tests {
         put(&mut bytes, header + 32, &0x200_u64.to_le_bytes());
         put(&mut bytes, header + 40, &0x200_u64.to_le_bytes());
         put(&mut bytes, 0x100, code);
+        // Data addresses are guest virtual addresses in the one segment, whose file offset is
+        // 0x100 and whose virtual address is 0x1000.
         for (address, value) in data {
-            put(&mut bytes, *address, &value.to_le_bytes());
+            // Data above 0x1000 is addressed in the mapped segment; low addresses are raw file
+            // offsets used by the import-dispatch fixtures.
+            let offset = if *address >= 0x1000 {
+                0x100 + (*address - 0x1000)
+            } else {
+                *address
+            };
+            put(&mut bytes, offset, &value.to_le_bytes());
         }
         bytes
     }
@@ -1471,6 +1867,27 @@ mod tests {
     fn try_run(code: &[u8], data: &[(usize, u64)]) -> Result<RunResult, CpuError> {
         let mut image = arcane_loader::load(&synthetic(code, data)).expect("load");
         Interpreter::new().run(&mut image)
+    }
+
+    fn try_run_image(
+        code: &[u8],
+        data: &[(usize, u64)],
+    ) -> Result<(RunResult, arcane_loader::LoadedImage), CpuError> {
+        let mut image = arcane_loader::load(&synthetic(code, data)).expect("load");
+        let result = Interpreter::new().run(&mut image)?;
+        Ok((result, image))
+    }
+
+    fn run_image(code: &[u8], data: &[(usize, u64)]) -> (RunResult, arcane_loader::LoadedImage) {
+        try_run_image(code, data).expect("run")
+    }
+
+    fn float_bits(value: f32) -> u64 {
+        u64::from(value.to_bits())
+    }
+
+    fn pair(low: f32, high: f32) -> u64 {
+        (float_bits(high) << 32) | float_bits(low)
     }
 
     #[test]
@@ -1552,9 +1969,7 @@ mod tests {
     #[test]
     fn computes_arithmetic_and_flags() {
         // mov eax, 5; add eax, 7; cmp eax, 12; hlt
-        let code = [
-            0xb8, 5, 0, 0, 0, 0x83, 0xc0, 7, 0x83, 0xf8, 12, 0xf4,
-        ];
+        let code = [0xb8, 5, 0, 0, 0, 0x83, 0xc0, 7, 0x83, 0xf8, 12, 0xf4];
         let result = run(&code, &[]);
         assert_eq!(result.state.rax(), 12);
         assert!(result.state.flag(flags::ZF), "cmp equal must set ZF");
@@ -1565,11 +1980,15 @@ mod tests {
     fn branches_on_comparison() {
         // mov eax, 3; cmp eax, 3; jne +5; mov eax, 1; hlt
         // The values are equal, so `jne` falls through into `mov eax, 1`.
-        let code = [0xb8, 3, 0, 0, 0, 0x83, 0xf8, 3, 0x75, 0x05, 0xb8, 1, 0, 0, 0, 0xf4];
+        let code = [
+            0xb8, 3, 0, 0, 0, 0x83, 0xf8, 3, 0x75, 0x05, 0xb8, 1, 0, 0, 0, 0xf4,
+        ];
         assert_eq!(run(&code, &[]).state.rax(), 1);
 
         // The same shape with `je` skips the overwrite and halts with the compared value.
-        let code = [0xb8, 3, 0, 0, 0, 0x83, 0xf8, 3, 0x74, 0x05, 0xb8, 1, 0, 0, 0, 0xf4];
+        let code = [
+            0xb8, 3, 0, 0, 0, 0x83, 0xf8, 3, 0x74, 0x05, 0xb8, 1, 0, 0, 0, 0xf4,
+        ];
         assert_eq!(run(&code, &[]).state.rax(), 3);
     }
 
@@ -1579,7 +1998,8 @@ mod tests {
         // cmp ecx, 3; jne loop; mov eax, [0x1200]; hlt
         let code = [
             0x31, 0xc9, // xor ecx, ecx
-            0xc7, 0x04, 0x25, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov dword [0x1200], 0
+            0xc7, 0x04, 0x25, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, // mov dword [0x1200], 0
             0x83, 0x04, 0x25, 0x00, 0x12, 0x00, 0x00, 0x02, // add dword [0x1200], 2
             0xff, 0xc1, // inc ecx
             0x83, 0xf9, 0x03, // cmp ecx, 3
@@ -1651,5 +2071,234 @@ mod tests {
         code.extend_from_slice(&u64::MAX.to_le_bytes());
         code.extend_from_slice(&[0xb8, 7, 0, 0, 0, 0xf4]);
         assert_eq!(run(&code, &[]).state.rax(), 7);
+    }
+
+    #[test]
+    fn sse_loads_adds_and_stores_sixteen_byte_vectors() {
+        // movaps xmm0, [rip+0xf9]; addps xmm0, [rip+0x102];
+        // movaps [rip+0x10b], xmm0; mov rax, [rip+0x104]; hlt
+        let code = [
+            0x0f, 0x28, 0x05, 0xf9, 0x00, 0x00, 0x00, 0x0f, 0x58, 0x05, 0x02, 0x01, 0x00, 0x00,
+            0x0f, 0x29, 0x05, 0x0b, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x05, 0x04, 0x01, 0x00, 0x00,
+            0xf4,
+        ];
+        let data = [
+            (0x1100, pair(1.5, 2.5)),
+            (0x1108, pair(3.5, 4.5)),
+            (0x1110, pair(10.0, 20.0)),
+            (0x1118, pair(30.0, 40.0)),
+        ];
+        let (run, _image) = run_image(&code, &data);
+        let low = f32::from_bits(run.state.rax() as u32);
+        let high = f32::from_bits((run.state.rax() >> 32) as u32);
+        assert_eq!((low, high), (11.5, 22.5));
+    }
+
+    #[test]
+    fn pxor_zeroes_a_vector_and_movdqa_round_trips_it() {
+        // movdqa xmm0, [rip+0xf9]; pxor xmm0, xmm0; movdqa [rip+0x10c], xmm0;
+        // mov rax, [rip+0x105]; hlt
+        let code = [
+            0x66, 0x0f, 0x6f, 0x05, 0xf8, 0x00, 0x00, 0x00, 0x66, 0x0f, 0xef, 0xc0, 0x66, 0x0f,
+            0x7f, 0x05, 0x0c, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x05, 0x05, 0x01, 0x00, 0x00, 0xf4,
+        ];
+        let data = [(0x1100, u64::MAX), (0x1108, u64::MAX)];
+        let result = run(&code, &data);
+        assert_eq!(result.state.rax(), 0);
+    }
+
+    #[test]
+    fn a_misaligned_movaps_is_an_explicit_fault() {
+        // movaps xmm0, [rip+0xfd] -- 0x1104 is not 16-byte aligned.
+        let code = [0x0f, 0x28, 0x05, 0xfd, 0x00, 0x00, 0x00, 0xf4];
+        let error = try_run(&code, &[]).unwrap_err();
+        assert_eq!(
+            error,
+            CpuError::Misaligned {
+                rip: 0x1000,
+                address: 0x1104,
+                needed: 16,
+            }
+        );
+        assert!(error.to_string().contains("0x1104"), "{error}");
+    }
+
+    #[test]
+    fn ucomiss_sets_the_unordered_comparison_flags() {
+        // movaps xmm0, [rip+0xf9]; movaps xmm1, [rip+0x102];
+        // ucomiss xmm0, xmm1; setb al; movzx eax, al; hlt
+        let code = [
+            0x0f, 0x28, 0x05, 0xf9, 0x00, 0x00, 0x00, 0x0f, 0x28, 0x0d, 0x02, 0x01, 0x00, 0x00,
+            0x0f, 0x2e, 0xc1, 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xf4,
+        ];
+        let data = [(0x1100, float_bits(1.0)), (0x1110, float_bits(2.0))];
+        assert_eq!(run(&code, &data).state.rax(), 1);
+        // Equal operands set ZF and clear CF: sete al -> 1, setb al -> 0.
+        let data = [(0x1100, float_bits(2.0)), (0x1110, float_bits(2.0))];
+        let code = [
+            0x0f, 0x28, 0x05, 0xf9, 0x00, 0x00, 0x00, 0x0f, 0x28, 0x0d, 0x02, 0x01, 0x00, 0x00,
+            0x0f, 0x2e, 0xc1, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xf4,
+        ];
+        assert_eq!(run(&code, &data).state.rax(), 1);
+    }
+
+    #[test]
+    fn cpuid_reports_the_virtual_vendor_and_only_implemented_features() {
+        // mov eax, 0; cpuid; hlt
+        let result = run(&[0xb8, 0, 0, 0, 0, 0x0f, 0xa2, 0xf4], &[]);
+        assert_eq!(result.state.rax(), 1, "maximum basic leaf");
+        assert_eq!(
+            result.state.registers[3] as u32,
+            u32::from_le_bytes(*b"Elvo")
+        );
+        assert_eq!(
+            result.state.registers[GuestState::RDX] as u32,
+            u32::from_le_bytes(*b"raVC")
+        );
+        assert_eq!(
+            result.state.registers[GuestState::RCX] as u32,
+            u32::from_le_bytes(*b"PU\0\0")
+        );
+
+        // mov eax, 1; cpuid; hlt
+        let result = run(&[0xb8, 1, 0, 0, 0, 0x0f, 0xa2, 0xf4], &[]);
+        let features = result.state.registers[GuestState::RDX] as u32;
+        assert_ne!(features & (1 << 4), 0, "TSC");
+        assert_ne!(features & (1 << 25), 0, "SSE");
+        assert_ne!(features & (1 << 26), 0, "SSE2");
+        assert_eq!(features & (1 << 28), 0, "AVX is not implemented");
+        assert_eq!(features & (1 << 0), 0, "x87 is not implemented");
+
+        // mov eax, 0x80000000; cpuid; hlt
+        let result = run(&[0xb8, 0, 0, 0, 0x80, 0x0f, 0xa2, 0xf4], &[]);
+        assert_eq!(result.state.rax(), 0x8000_0001);
+    }
+
+    #[test]
+    fn rdtsc_is_monotonic_and_returns_edx_eax() {
+        // rdtsc; mov rcx, rax; rdtsc; hlt
+        let code = [0x0f, 0x31, 0x48, 0x89, 0xc1, 0x0f, 0x31, 0xf4];
+        let result = run(&code, &[]);
+        assert!(
+            result.state.rax() > result.state.registers[GuestState::RCX],
+            "the second sample is later"
+        );
+        assert_eq!(
+            result.state.registers[GuestState::RDX],
+            0,
+            "the counter is small"
+        );
+    }
+
+    #[test]
+    fn rep_movsb_copies_rcx_bytes_and_advances_both_indices() {
+        // mov rsi, 0x1100; mov rdi, 0x1140; mov ecx, 4; rep movsb; hlt
+        let mut code = vec![0x48, 0xbe];
+        code.extend_from_slice(&0x1100_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xbf]);
+        code.extend_from_slice(&0x1140_u64.to_le_bytes());
+        code.extend_from_slice(&[0xb9, 4, 0, 0, 0, 0xf3, 0xa4, 0xf4]);
+        let (result, image) = run_image(&code, &[(0x1100, 0x4443_4241)]);
+        assert_eq!(image.arena.read(0x1140, 4).expect("copy"), b"ABCD");
+        assert_eq!(result.state.registers[GuestState::RSI], 0x1104);
+        assert_eq!(result.state.registers[GuestState::RDI], 0x1144);
+        assert_eq!(result.state.registers[GuestState::RCX], 0);
+    }
+
+    #[test]
+    fn std_makes_stosb_walk_backwards_and_cld_restores_it() {
+        // mov rdi, 0x1143; mov al, 0x5a; mov ecx, 3; std; rep stosb; cld; hlt
+        let mut code = vec![0x48, 0xbf];
+        code.extend_from_slice(&0x1143_u64.to_le_bytes());
+        code.extend_from_slice(&[0xb0, 0x5a, 0xb9, 3, 0, 0, 0, 0xfd, 0xf3, 0xaa, 0xfc, 0xf4]);
+        let (result, image) = run_image(&code, &[]);
+        assert_eq!(image.arena.read(0x1141, 3).expect("stos"), &[0x5a; 3]);
+        assert_eq!(result.state.registers[GuestState::RDI], 0x1140);
+        assert!(
+            !result.state.flag(flags::DF),
+            "cld cleared the direction flag"
+        );
+    }
+
+    #[test]
+    fn repe_cmpsb_stops_at_the_first_mismatch() {
+        // mov rsi, 0x1100; mov rdi, 0x1140; mov ecx, 6; repe cmpsb; hlt
+        let mut code = vec![0x48, 0xbe];
+        code.extend_from_slice(&0x1100_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xbf]);
+        code.extend_from_slice(&0x1140_u64.to_le_bytes());
+        code.extend_from_slice(&[0xb9, 6, 0, 0, 0, 0xf3, 0xa6, 0xf4]);
+        // Source: AAAAAAAA. Destination: AAABAAAA -> fourth byte differs.
+        let data = [
+            (0x1100, 0x4141_4141_4141_4141),
+            (0x1140, 0x4141_4141_4241_4141),
+        ];
+        let result = run(&code, &data);
+        assert_eq!(result.state.registers[GuestState::RCX], 2);
+        assert!(!result.state.flag(flags::ZF));
+    }
+
+    #[test]
+    fn segment_address_and_lock_prefixes_are_rejected_not_ignored() {
+        // fs mov rax, [0x2000] -- the interpreter has no segment model.
+        let error = try_run(
+            &[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0xf4],
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            CpuError::Unsupported {
+                rip: 0x1000,
+                opcode: 0x64
+            }
+        );
+        // mov eax, [eax] with a 32-bit address-size override.
+        let error = try_run(&[0x67, 0x8b, 0x00, 0xf4], &[]).unwrap_err();
+        assert!(matches!(error, CpuError::Unsupported { opcode: 0x67, .. }));
+        // lock add qword ptr [0x2000], 0 -- accepted without atomicity would be a false claim.
+        let error = try_run(
+            &[
+                0xf0, 0x48, 0x83, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0x00, 0xf4,
+            ],
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(error, CpuError::Unsupported { opcode: 0xf0, .. }));
+    }
+
+    #[test]
+    fn unsupported_sse_and_vector_forms_name_the_rejected_encoding() {
+        // UD2: 0f 0b
+        let error = try_run(&[0x0f, 0x0b], &[]).unwrap_err();
+        assert_eq!(
+            error,
+            CpuError::Unsupported {
+                rip: 0x1000,
+                opcode: 0x0b
+            }
+        );
+        assert!(error.to_string().contains("0x0b"), "{error}");
+        // movss xmm0, xmm1 is F3 0F 10 C1; this subset implements only movups.
+        let error = try_run(&[0xf3, 0x0f, 0x10, 0xc1], &[]).unwrap_err();
+        assert_eq!(
+            error,
+            CpuError::Unsupported {
+                rip: 0x1000,
+                opcode: 0x10
+            }
+        );
+        // movapd xmm0, xmm1 is 66 0F 28 C1; only packed-single is implemented.
+        let error = try_run(&[0x66, 0x0f, 0x28, 0xc1], &[]).unwrap_err();
+        assert_eq!(
+            error,
+            CpuError::Unsupported {
+                rip: 0x1000,
+                opcode: 0x28
+            }
+        );
+        // VEX-encoded instructions (AVX) start with C5; they must not be decoded as legacy.
+        let error = try_run(&[0xc5, 0xf8, 0x57, 0xc0], &[]).unwrap_err();
+        assert!(matches!(error, CpuError::Unsupported { opcode: 0xc5, .. }));
     }
 }

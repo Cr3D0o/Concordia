@@ -15,7 +15,8 @@ applies the Microsoft x64 calling convention.
 3. Guest code calls through the IAT slot. The interpreter sees `rip` equal to a registered token,
    pops the return address and calls `HostCall::call_with_memory`.
 4. The handler reads arguments (`RCX`, `RDX`, `R8`, `R9`; later ones behind the 32-byte shadow
-   space), calls the GDK layer with the guest `Memory`, writes the result to `RAX`, and returns.
+   space). GDK exports go to [`Gdk::call`]; kernel32 thread exports go to the dispatch-level
+   `ThreadRuntime`, which can allocate guest stacks, start host threads and wait on their handles.
 5. A bound export with a structured refusal (`D3D12X*`) fails with a `CpuError::Host` naming the
    module, function and reason. It never reports a silent success.
 
@@ -30,9 +31,14 @@ applies the Microsoft x64 calling convention.
 | `xgameruntime` | `XGameIsCurrentGameActive` | 0 | `GdkImport` | implemented | no | through `Gdk` tests |
 | `xgameruntime` | `XGameActivate` | 0 | `GdkImport` | implemented | no | through `Gdk` tests |
 | `xgameruntime` | `XGameDeactivate` | 0 | `GdkImport` | implemented | no | through `Gdk` tests |
-| `xmem` | `XMemVirtualAlloc` | 4 | `GdkImport` | implemented over a bounded heap | yes | unit |
+| `xmem` | `XMemVirtualAlloc` | 4 | `GdkImport` | implemented in the loaded guest space, 64 KiB granularity | yes | unit + guest store to returned pointer |
 | `xmem` | `XMemVirtualFree` | 3 | `GdkImport` | implemented | yes | unit |
 | `xmem` | `XMemGetStats` | 1 | `GdkImport` | implemented; writes guest memory | no | unit |
+| `kernel32` | `CreateThread` | 6 | `ThreadRuntime` | real host thread, guest stack and `hlt` return sentinel; parameter in `RCX` | yes for multithreaded titles | dispatch + thread body writes guest memory |
+| `kernel32` | `WaitForSingleObject` | 2 | `ThreadRuntime` | joins the host thread; `INFINITE` and finite timeouts; `WAIT_OBJECT_0` / `WAIT_TIMEOUT` | yes | dispatch test |
+| `kernel32` | `CloseHandle` | 1 | `ThreadRuntime` | releases the handle; a running thread is detached and frees its own memory | yes | dispatch test |
+| `kernel32` | `GetCurrentThreadId` | 0 | `ThreadRuntime` | per-host-thread guest id, main thread 1 | sometimes | through `ThreadRuntime` |
+| `kernel32` | `Sleep` | 1 | `ThreadRuntime` | real host sleep | sometimes | through `kernel32` binding |
 | `d3d12_xs` | `D3D12X*` | 3 | `GdkImport` | bound, then explicit `NotSupported` | yes for graphics | refusal test |
 
 Everything else in `xgameruntime` or `xmem` is `Unresolved` at load time rather than bound to a
@@ -47,8 +53,14 @@ never silently zero-filled with a different function.
 - Guest pointers are read and written through `Memory`, so image protections and bounds apply.
   An invalid pointer is a `CpuError::Host` naming the address, not a host write.
 - Unsupported exports stop execution with their reason instead of returning zero.
-- The GDK heap remains a separate arena; a guest pointer returned by `XMemVirtualAlloc` is not yet
-  dereferenceable by guest x86-64 code. That remains a known boundary.
+- The GDK heap is a mapped region inside the loaded image's one guest space, not a second arena.
+  `XMemVirtualAlloc` results are ordinary guest addresses; the CPU and every guest thread read and
+  write them through the same protections. The heap range is fixed at load and exhausted with
+  `OutOfMemory` rather than growing outside it.
+- A guest thread owns a stack and a one-byte `hlt` sentinel in that same space. Both are released
+  after the thread stops; `WaitForSingleObject` cannot return before that cleanup.
+- `CreateThread` arguments include the fifth and sixth stack arguments; the handler reads only the
+  six the export defines.
 
 ## Tests
 
@@ -61,10 +73,17 @@ never silently zero-filled with a different function.
 - `arguments_come_from_the_first_four_registers`
 - `a_guest_call_through_a_bound_token_reaches_the_host_handler` (full PE fixture: call → IAT →
   token → handler → `RAX` → `hlt`)
+- `xmem_allocations_are_dereferenceable_inside_the_guest_space` (guest allocates, stores through
+  the returned pointer, and the heap region is read-write and bounded)
+- `kernel32_create_thread_runs_guest_code_and_wait_joins_it` (CreateThread → real host thread →
+  guest store through the parameter → WaitForSingleObject → CloseHandle)
+
+`arcane-mem` also has a regression test for the decommit bug this work exposed: unmapping a thread
+stack must not decommit a neighbour that shares its 16 KiB host page.
 
 ## Remaining work
 
-- Dispatch beyond the GDK table: `kernel32` and other system modules the runtime may import.
-- A unified pointer space so `XMemVirtualAlloc` results are guest-dereferenceable.
 - D3D12.X device objects behind the currently explicit refusal.
-- Guest-facing thread creation and wait exports.
+- More kernel32 exports (`ExitThread`, `GetExitCodeThread`, events/mutexes as guest handles) and
+  TEB/TLS attach callbacks for guest threads.
+- The rest of the interpreter (AVX, SSE3+, x87, exceptions) and the RDNA decoder.

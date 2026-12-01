@@ -12,21 +12,27 @@
 //! [`GdkStatus::NotSupported`] or [`GdkStatus::NotImplemented`] with a stable reason, and the
 //! call is recorded so the driver can print exactly where the title stopped.
 //!
-//! The heap is a separate guest region at [`HEAP_GUEST_BASE`]. A caller must read and write it
-//! through [`Gdk::heap_read`] / [`Gdk::heap_write`]; a unified guest address space that would let
-//! x86-64 code dereference an `XMemVirtualAlloc` pointer directly is not implemented yet.
+//! The GDK heap is not a second arena: the loader reserves it inside the unified guest space and
+//! hands its range to this layer. Every pointer `XMemVirtualAlloc` returns is therefore a normal
+//! guest address that the interpreter, a TLS callback and a guest thread can dereference under the
+//! space's protections.
 
 use arcane_cpu::Memory;
-use arcane_mem::GuestArena;
 use std::fmt;
 
-/// Where the GDK heap's guest addresses begin. Chosen to stay clear of the title image.
+/// Conventional base for a detached GDK heap (the driver's `xbox-map` path). Loaded games use
+/// the heap the loader reserved inside their own guest space.
 pub const HEAP_GUEST_BASE: u64 = 0x7f00_0000_0000;
 /// GDK allocations are naturally 64 KiB aligned.
 pub const ALLOCATION_GRANULARITY: u64 = 0x1_0000;
 
 /// The modules this layer answers for, in import-table spelling.
-pub const GDK_MODULES: [&str; 3] = ["xgameruntime.dll", "xmem.dll", "d3d12_xs.dll"];
+pub const GDK_MODULES: [&str; 4] = [
+    "xgameruntime.dll",
+    "xmem.dll",
+    "d3d12_xs.dll",
+    "kernel32.dll",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GdkStatus {
@@ -118,7 +124,7 @@ impl std::error::Error for GdkError {}
 
 /// The GDK host layer: runtime state, a bounded heap and a call log.
 pub struct Gdk {
-    heap: GuestArena,
+    heap_base: u64,
     heap_size: u64,
     bump: u64,
     allocations: Vec<Allocation>,
@@ -129,30 +135,28 @@ pub struct Gdk {
 }
 
 impl Gdk {
-    /// Reserves a heap of at least `heap_bytes`, rounded up to 64 KiB.
-    pub fn new(title_id: u32, heap_bytes: usize) -> std::io::Result<Self> {
-        let heap_bytes = usize::try_from(
-            u64::try_from(heap_bytes)
-                .unwrap_or(0)
-                .div_ceil(ALLOCATION_GRANULARITY)
-                .max(1)
-                * ALLOCATION_GRANULARITY,
-        )
-        .unwrap_or(usize::MAX);
-        let mut heap = GuestArena::reserve(heap_bytes)?;
-        // The reservation is PROT_NONE; the GDK heap is always CPU-writable.
-        heap.commit(0, heap.len(), true)?;
-        Ok(Self {
-            heap_size: u64::try_from(heap.len())
-                .map_err(|_| std::io::Error::other("heap is too large"))?,
-            heap,
+    /// Binds the GDK allocator to a heap range that is already mapped in the guest space.
+    ///
+    /// `heap_bytes` is truncated to the allocation granularity; the loader reserves at least one
+    /// granularity. No memory is allocated here, so `XMemVirtualAlloc` results are addresses the
+    /// guest can dereference through the same [`Memory`] the interpreter uses.
+    pub fn new(title_id: u32, heap_base: u64, heap_bytes: usize) -> Self {
+        let heap_size = (u64::try_from(heap_bytes).unwrap_or(0) / ALLOCATION_GRANULARITY).max(1)
+            * ALLOCATION_GRANULARITY;
+        Self {
+            heap_base,
+            heap_size,
             bump: 0,
             allocations: Vec::new(),
             calls: Vec::new(),
             title_id,
             initialized: false,
             active: false,
-        })
+        }
+    }
+
+    pub fn heap_range(&self) -> (u64, u64) {
+        (self.heap_base, self.heap_size)
     }
 
     pub fn title_id(&self) -> u32 {
@@ -198,31 +202,10 @@ impl Gdk {
         }
     }
 
-    pub fn heap_read(&self, guest: u64, length: usize) -> Option<&[u8]> {
-        let offset = usize::try_from(guest.checked_sub(HEAP_GUEST_BASE)?).ok()?;
-        self.heap.read(offset, length).ok()
-    }
-
-    pub fn heap_write(&mut self, guest: u64, bytes: &[u8]) -> bool {
-        let Some(offset) = guest
-            .checked_sub(HEAP_GUEST_BASE)
-            .and_then(|offset| usize::try_from(offset).ok())
-        else {
-            return false;
-        };
-        match self.heap.write(offset, bytes.len()) {
-            Ok(slot) => {
-                slot.copy_from_slice(bytes);
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
     /// Dispatches one guest import call.
     ///
-    /// `memory` is the mapped title image, used for out-parameters the title passes by pointer
-    /// (for example the title-id destination). The heap is separate and is not part of `memory`.
+    /// `memory` is the unified guest space, used for out-parameters the title passes by pointer
+    /// and for every heap address an allocation returns.
     pub fn call(
         &mut self,
         memory: &mut dyn Memory,
@@ -231,7 +214,10 @@ impl Gdk {
         arguments: &[u64],
     ) -> Result<GdkCall, GdkError> {
         let module = normalize_module(module);
-        if !GDK_MODULES.iter().any(|known| normalize_module(known) == module) {
+        if !GDK_MODULES
+            .iter()
+            .any(|known| normalize_module(known) == module)
+        {
             return Err(GdkError::UnknownModule(module));
         }
         let (value, status) = match (module.as_str(), function) {
@@ -299,6 +285,16 @@ impl Gdk {
         Ok((0, GdkStatus::Success))
     }
 
+    /// Appends a call made outside this layer (kernel32 thread APIs), so diagnostics keep the
+    /// guest's call order.
+    pub fn record(&mut self, module: &str, function: &str, status: GdkStatus) {
+        self.calls.push(CallRecord {
+            module: normalize_module(module),
+            function: function.to_owned(),
+            status,
+        });
+    }
+
     fn virtual_alloc(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
         let hint = arguments.first().copied().unwrap_or(0);
         let size = arguments.get(1).copied().unwrap_or(0);
@@ -313,9 +309,19 @@ impl Gdk {
         };
         // A fixed-address request is only honoured when it names an address inside this heap.
         let offset = if hint != 0 {
-            match hint.checked_sub(HEAP_GUEST_BASE) {
-                Some(offset) if offset % ALLOCATION_GRANULARITY == 0 && offset + aligned <= self.heap_size => offset,
-                _ => return (0, GdkStatus::NotSupported("a fixed address outside the GDK heap")),
+            match hint.checked_sub(self.heap_base) {
+                Some(offset)
+                    if offset % ALLOCATION_GRANULARITY == 0
+                        && offset + aligned <= self.heap_size =>
+                {
+                    offset
+                }
+                _ => {
+                    return (
+                        0,
+                        GdkStatus::NotSupported("a fixed address outside the GDK heap"),
+                    )
+                }
             }
         } else {
             self.bump
@@ -323,15 +329,15 @@ impl Gdk {
         if offset + aligned > self.heap_size {
             return (0, GdkStatus::OutOfMemory);
         }
-        if self
-            .allocations
-            .iter()
-            .any(|allocation| !allocation.freed && allocation.offset < offset + aligned && allocation.offset + allocation.size > offset)
-        {
+        if self.allocations.iter().any(|allocation| {
+            !allocation.freed
+                && allocation.offset < offset + aligned
+                && allocation.offset + allocation.size > offset
+        }) {
             return (0, GdkStatus::InvalidParameter);
         }
         self.allocations.push(Allocation {
-            guest: HEAP_GUEST_BASE + offset,
+            guest: self.heap_base + offset,
             offset,
             size: aligned,
             freed: false,
@@ -339,12 +345,12 @@ impl Gdk {
         if hint == 0 {
             self.bump = offset + aligned;
         }
-        (HEAP_GUEST_BASE + offset, GdkStatus::Success)
+        (self.heap_base + offset, GdkStatus::Success)
     }
 
     fn virtual_free(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
         let address = arguments.first().copied().unwrap_or(0);
-        let Some(offset) = address.checked_sub(HEAP_GUEST_BASE) else {
+        let Some(offset) = address.checked_sub(self.heap_base) else {
             return (0, GdkStatus::InvalidParameter);
         };
         let Some(allocation) = self
@@ -369,12 +375,11 @@ impl Gdk {
         }
         let stats = self.heap_stats();
         let mut bytes = [0_u8; 32];
-        for (slot, value) in bytes.chunks_mut(8).zip([
-            stats.total,
-            stats.used,
-            stats.free,
-            stats.largest_free,
-        ]) {
+        for (slot, value) in
+            bytes
+                .chunks_mut(8)
+                .zip([stats.total, stats.used, stats.free, stats.largest_free])
+        {
             slot.copy_from_slice(&value.to_le_bytes());
         }
         memory
@@ -409,8 +414,12 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
                 | "XGameActivate"
                 | "XGameDeactivate"
         ),
-        "xmem" => matches!(function, "XMemVirtualAlloc" | "XMemVirtualFree" | "XMemGetStats"),
+        "xmem" => matches!(
+            function,
+            "XMemVirtualAlloc" | "XMemVirtualFree" | "XMemGetStats"
+        ),
         "d3d12_xs" => function.starts_with("D3D12X"),
+        "kernel32" => crate::dispatch::is_thread_export("kernel32", function),
         _ => false,
     };
     if known {
@@ -431,15 +440,33 @@ mod tests {
     use super::*;
     use arcane_cpu::CpuError;
 
-    /// A fake title image: guest addresses are indices into a byte vector.
+    /// A fake title image plus a fake heap range at [`HEAP_GUEST_BASE`]. Image addresses are
+    /// indices below 4 KiB; heap addresses route into the same buffer past that split.
     struct Image(Vec<u8>);
+
+    impl Image {
+        const HEAP_OFFSET: usize = 0x1000;
+
+        fn new(image_len: usize, heap_len: usize) -> Self {
+            Self(vec![0_u8; image_len.max(Self::HEAP_OFFSET) + heap_len])
+        }
+
+        fn heap(&self, guest: u64, length: usize) -> &[u8] {
+            let offset = usize::try_from(guest - HEAP_GUEST_BASE).expect("heap address");
+            &self.0[Self::HEAP_OFFSET + offset..Self::HEAP_OFFSET + offset + length]
+        }
+
+        fn slot(&self, address: u64, _length: usize) -> usize {
+            match address.checked_sub(HEAP_GUEST_BASE) {
+                Some(offset) => Self::HEAP_OFFSET + usize::try_from(offset).expect("heap offset"),
+                None => usize::try_from(address).expect("image offset"),
+            }
+        }
+    }
 
     impl Memory for Image {
         fn read(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
-            let start = usize::try_from(address).map_err(|_| CpuError::Memory {
-                rip: address,
-                length: out.len(),
-            })?;
+            let start = self.slot(address, out.len());
             let end = start + out.len();
             if end > self.0.len() {
                 return Err(CpuError::Memory {
@@ -452,10 +479,7 @@ mod tests {
         }
 
         fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError> {
-            let start = usize::try_from(address).map_err(|_| CpuError::Memory {
-                rip: address,
-                length: bytes.len(),
-            })?;
+            let start = self.slot(address, bytes.len());
             let end = start + bytes.len();
             if end > self.0.len() {
                 return Err(CpuError::Memory {
@@ -469,16 +493,21 @@ mod tests {
     }
 
     fn gdk() -> Gdk {
-        Gdk::new(0x1234_5678, 0x4_0000).expect("heap")
+        Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x4_0000)
     }
 
     #[test]
     fn initializes_and_reports_the_title_id() {
         let mut gdk = gdk();
-        let mut image = Image(vec![0_u8; 0x100]);
+        let mut image = Image::new(0x100, 0x4_0000);
         assert!(!gdk.initialized());
         let call = gdk
-            .call(&mut image, "xgameruntime.dll", "XGameRuntimeInitialize", &[])
+            .call(
+                &mut image,
+                "xgameruntime.dll",
+                "XGameRuntimeInitialize",
+                &[],
+            )
             .expect("call");
         assert!(call.status.is_success());
         assert!(gdk.initialized());
@@ -504,12 +533,22 @@ mod tests {
     #[test]
     fn allocates_aligned_guest_heap_and_reports_stats() {
         let mut gdk = gdk();
-        let mut image = Image(vec![0_u8; 0x100]);
+        let mut image = Image::new(0x100, 0x4_0000);
         let first = gdk
-            .call(&mut image, "xmem.dll", "XMemVirtualAlloc", &[0, 0x100, 0, 0])
+            .call(
+                &mut image,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[0, 0x100, 0, 0],
+            )
             .expect("alloc");
         let second = gdk
-            .call(&mut image, "xmem.dll", "XMemVirtualAlloc", &[0, 0x2100, 0, 0])
+            .call(
+                &mut image,
+                "xmem.dll",
+                "XMemVirtualAlloc",
+                &[0, 0x2100, 0, 0],
+            )
             .expect("alloc");
         assert_eq!(first.value, HEAP_GUEST_BASE);
         assert_eq!(second.value, HEAP_GUEST_BASE + ALLOCATION_GRANULARITY);
@@ -517,8 +556,10 @@ mod tests {
         assert_eq!(gdk.allocations().len(), 2);
         // Each allocation is rounded up to the 64 KiB granularity.
         assert_eq!(gdk.allocations()[1].size, ALLOCATION_GRANULARITY);
-        assert!(gdk.heap_write(HEAP_GUEST_BASE, b"hello"));
-        assert_eq!(gdk.heap_read(HEAP_GUEST_BASE, 5), Some(&b"hello"[..]));
+        image
+            .write(HEAP_GUEST_BASE, b"hello")
+            .expect("the allocated heap is guest-writable");
+        assert_eq!(image.heap(HEAP_GUEST_BASE, 5), b"hello");
 
         let call = gdk
             .call(&mut image, "xmem", "XMemGetStats", &[0x20])
@@ -539,8 +580,8 @@ mod tests {
 
     #[test]
     fn an_exhausted_heap_is_out_of_memory_not_a_wild_pointer() {
-        let mut gdk = Gdk::new(1, 0x1_0000).expect("heap");
-        let mut image = Image(vec![0_u8; 0x10]);
+        let mut gdk = Gdk::new(1, HEAP_GUEST_BASE, 0x1_0000);
+        let mut image = Image::new(0x10, 0x4_0000);
         let call = gdk
             .call(&mut image, "xmem", "XMemVirtualAlloc", &[0, 0x2_0000, 0, 0])
             .expect("alloc");
@@ -551,7 +592,7 @@ mod tests {
     #[test]
     fn d3d12_refuses_a_device_and_records_why() {
         let mut gdk = gdk();
-        let mut image = Image(vec![0_u8; 0x10]);
+        let mut image = Image::new(0x10, 0x4_0000);
         let call = gdk
             .call(&mut image, "d3d12_xs.dll", "D3D12XCreateDevice", &[0, 0, 0])
             .expect("call");
@@ -566,9 +607,9 @@ mod tests {
     #[test]
     fn an_unknown_module_is_an_error_not_a_silent_success() {
         let mut gdk = gdk();
-        let mut image = Image(vec![0_u8; 0x10]);
+        let mut image = Image::new(0x10, 0x4_0000);
         let error = gdk
-            .call(&mut image, "kernel32.dll", "Sleep", &[0])
+            .call(&mut image, "user32.dll", "MessageBoxW", &[0])
             .unwrap_err();
         assert!(matches!(error, GdkError::UnknownModule(_)));
         assert!(gdk.calls().is_empty());
@@ -577,7 +618,7 @@ mod tests {
     #[test]
     fn an_unknown_export_is_recorded_as_not_implemented() {
         let mut gdk = gdk();
-        let mut image = Image(vec![0_u8; 0x10]);
+        let mut image = Image::new(0x10, 0x4_0000);
         let call = gdk
             .call(&mut image, "xmem", "XMemUnknownThing", &[])
             .expect("call");

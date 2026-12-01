@@ -19,7 +19,8 @@ impl<'a> PeView<'a> {
     pub fn offset(&self, rva: u32) -> Option<usize> {
         self.image.sections.iter().find_map(|section| {
             if rva >= section.virtual_address && rva - section.virtual_address < section.raw_size {
-                let offset = section.raw_pointer as usize + (rva - section.virtual_address) as usize;
+                let offset =
+                    section.raw_pointer as usize + (rva - section.virtual_address) as usize;
                 (offset < self.bytes.len()).then_some(offset)
             } else {
                 None

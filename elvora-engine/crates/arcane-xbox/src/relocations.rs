@@ -91,10 +91,7 @@ pub struct RelocationOptions {
 pub enum RelocationError {
     Space(arcane_mem::SpaceError),
     Malformed(String),
-    Unsupported {
-        kinds: Vec<u16>,
-        count: usize,
-    },
+    Unsupported { kinds: Vec<u16>, count: usize },
 }
 
 impl fmt::Display for RelocationError {
@@ -176,9 +173,9 @@ pub fn apply(
                 report.truncated = true;
                 break;
             }
-            let at = block
-                .checked_add(8 + index * 2)
-                .ok_or_else(|| RelocationError::Malformed("a relocation entry overflows".to_owned()))?;
+            let at = block.checked_add(8 + index * 2).ok_or_else(|| {
+                RelocationError::Malformed("a relocation entry overflows".to_owned())
+            })?;
             let Some(entry) = view.u16(at) else {
                 return Err(RelocationError::Malformed(
                     "a relocation entry could not be read".to_owned(),
@@ -215,10 +212,9 @@ pub fn apply(
                     space.write_u64(guest, fixed)?;
                     report.dir64 += 1;
                 }
-                other => report.unsupported.push(UnsupportedRelocation {
-                    kind: other,
-                    guest,
-                }),
+                other => report
+                    .unsupported
+                    .push(UnsupportedRelocation { kind: other, guest }),
             }
         }
         cursor += block_size;
@@ -318,8 +314,14 @@ mod tests {
         let image = image();
         let raw = bytes(&[(10 << 12) | 0x10, (3 << 12) | 0x20]);
         let view = PeView::new(&raw, &image);
-        let report = apply(&view, actual, BASE, &mut space, RelocationOptions::default())
-            .expect("relocate");
+        let report = apply(
+            &view,
+            actual,
+            BASE,
+            &mut space,
+            RelocationOptions::default(),
+        )
+        .expect("relocate");
         assert_eq!(report.dir64, 1);
         assert_eq!(report.highlow, 1);
         assert_eq!(report.delta, 0x1_0000);
@@ -373,8 +375,8 @@ mod tests {
         let raw = bytes(&[]);
         let view = PeView::new(&raw, &image);
         let mut space = space();
-        let report = apply(&view, BASE, BASE, &mut space, RelocationOptions::default())
-            .expect("none");
+        let report =
+            apply(&view, BASE, BASE, &mut space, RelocationOptions::default()).expect("none");
         assert_eq!(report.entries, 0);
         assert!(report.all_supported());
     }

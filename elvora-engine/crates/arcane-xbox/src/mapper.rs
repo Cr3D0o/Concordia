@@ -21,7 +21,6 @@ use arcane_mem::{GuestArena, Protection};
 use std::fmt;
 use xbox_detect::memory::{MemoryPlan, Region, GUEST_PAGE_SIZE};
 
-
 /// How a conflict between guest protections on one host page is handled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MapOptions {
@@ -69,9 +68,18 @@ pub struct PageConflict {
 #[derive(Debug)]
 pub enum MapError {
     Memory(String),
-    OutOfRange { region: String },
-    ShortFile { region: String, need: u64, have: usize },
-    HostPageConflict { guest_page: u64, regions: Vec<String> },
+    OutOfRange {
+        region: String,
+    },
+    ShortFile {
+        region: String,
+        need: u64,
+        have: usize,
+    },
+    HostPageConflict {
+        guest_page: u64,
+        regions: Vec<String>,
+    },
     Verification(String),
 }
 
@@ -82,15 +90,14 @@ impl fmt::Display for MapError {
             Self::OutOfRange { region } => {
                 write!(f, "region {region} lies outside the reserved image")
             }
-            Self::ShortFile {
-                region,
-                need,
-                have,
-            } => write!(
+            Self::ShortFile { region, need, have } => write!(
                 f,
                 "region {region} needs {need} file bytes but the image has {have}"
             ),
-            Self::HostPageConflict { guest_page, regions } => write!(
+            Self::HostPageConflict {
+                guest_page,
+                regions,
+            } => write!(
                 f,
                 "host page containing guest address 0x{guest_page:x} mixes writable and executable \
                  regions ({}); a 16 KiB host page cannot honour both",
@@ -432,9 +439,9 @@ impl MappedImage {
     }
 
     pub fn read(&self, guest: u64, length: usize) -> Result<&[u8], MapError> {
-        let offset = self
-            .translate(guest)
-            .ok_or(MapError::OutOfRange { region: format!("0x{guest:x}") })?;
+        let offset = self.translate(guest).ok_or(MapError::OutOfRange {
+            region: format!("0x{guest:x}"),
+        })?;
         self.arena
             .read(offset, length)
             .map_err(|error| MapError::Memory(error.to_string()))
@@ -453,7 +460,9 @@ impl MappedImage {
                 .arena
                 .read(offset, size)
                 .map_err(|error| MapError::Verification(error.to_string()))?;
-            let backed = usize::try_from(region.file_size).unwrap_or(usize::MAX).min(size);
+            let backed = usize::try_from(region.file_size)
+                .unwrap_or(usize::MAX)
+                .min(size);
             if backed > 0 {
                 let file_start = usize::try_from(region.file_offset.unwrap_or(0))
                     .map_err(|_| MapError::Verification("a file offset is too large".to_owned()))?;
@@ -542,10 +551,13 @@ impl Memory for MappedImage {
             rip: address,
             length,
         })?;
-        let bytes = self.arena.read(offset, length).map_err(|_| CpuError::Memory {
-            rip: address,
-            length,
-        })?;
+        let bytes = self
+            .arena
+            .read(offset, length)
+            .map_err(|_| CpuError::Memory {
+                rip: address,
+                length,
+            })?;
         out.copy_from_slice(bytes);
         Ok(())
     }
@@ -676,10 +688,7 @@ mod tests {
         assert_eq!(image.translate(BASE - 1), None);
 
         // File bytes are where the plan says they are.
-        assert_eq!(
-            image.read(BASE, 4).expect("headers"),
-            &bytes[..4]
-        );
+        assert_eq!(image.read(BASE, 4).expect("headers"), &bytes[..4]);
         assert_eq!(
             image.read(BASE + ENTRY_RVA, 4).expect("text"),
             &bytes[0x200..0x204]
@@ -765,7 +774,10 @@ mod tests {
         )
         .expect("relaxed map");
         assert_eq!(relaxed.conflicts().len(), 1);
-        assert!(!relaxed.execute_available(), "relaxed W^X must not claim execution");
+        assert!(
+            !relaxed.execute_available(),
+            "relaxed W^X must not claim execution"
+        );
         let page = &relaxed.pages()[0];
         assert_eq!(page.protection, Protection::ReadWrite);
         assert!(!page.executable);
@@ -836,16 +848,16 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let folder = std::env::temp_dir().join(format!(
-            "arcane-mapper-{}-{stamp}",
-            std::process::id()
-        ));
+        let folder =
+            std::env::temp_dir().join(format!("arcane-mapper-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("fixture");
         let path = folder.join("game_scarlett_master.exe");
         let bytes = synthetic_pe();
         std::fs::write(&path, &bytes).expect("write");
 
-        let parsed = xbox_detect::pe::read_path(&path).expect("read").expect("pe");
+        let parsed = xbox_detect::pe::read_path(&path)
+            .expect("read")
+            .expect("pe");
         let plan = xbox_detect::memory::plan(&parsed).expect("plan");
         let mut image = map(&bytes, &plan, MapOptions::default()).expect("map");
         assert_eq!(image.entry(), BASE + 0x1000);

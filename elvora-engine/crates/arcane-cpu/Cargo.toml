@@ -8,3 +8,4 @@ description = "CPU backend boundary and first interpreter for the Elvora engine"
 
 [dependencies]
 arcane-loader = { path = "../arcane-loader" }
+arcane-mem = { path = "../arcane-mem" }

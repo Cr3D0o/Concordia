@@ -133,24 +133,20 @@ fn xbox_map(path: &Path, options: &[String]) -> ExitCode {
     };
     print!("{}", image.report());
 
-    match arcane_xbox::gdk::Gdk::new(0, 8 * 1024 * 1024) {
-        Ok(mut gdk) => {
-            let call = gdk.call(
-                &mut image,
-                "xgameruntime.dll",
-                "XGameRuntimeInitialize",
-                &[],
-            );
-            match call {
-                Ok(call) => println!(
-                    "gdk: XGameRuntimeInitialize -> {} ({} unimplemented call(s))",
-                    call.status.label(),
-                    gdk.unsupported()
-                ),
-                Err(error) => println!("gdk: {error}"),
-            }
-        }
-        Err(error) => println!("gdk: cannot reserve the guest heap: {error}"),
+    let mut gdk = arcane_xbox::gdk::Gdk::new(0, arcane_xbox::gdk::HEAP_GUEST_BASE, 8 * 1024 * 1024);
+    let call = gdk.call(
+        &mut image,
+        "xgameruntime.dll",
+        "XGameRuntimeInitialize",
+        &[],
+    );
+    match call {
+        Ok(call) => println!(
+            "gdk: XGameRuntimeInitialize -> {} ({} unimplemented call(s))",
+            call.status.label(),
+            gdk.unsupported()
+        ),
+        Err(error) => println!("gdk: {error}"),
     }
 
     if limit == 0 {
@@ -163,7 +159,10 @@ fn xbox_map(path: &Path, options: &[String]) -> ExitCode {
         Ok(run) => {
             println!(
                 "execute: entry=0x{:x} rip=0x{:x} rax=0x{:x} instructions={}",
-                entry, run.state.rip, run.state.rax(), run.instructions
+                entry,
+                run.state.rip,
+                run.state.rax(),
+                run.instructions
             );
             ExitCode::SUCCESS
         }
@@ -191,9 +190,7 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                 };
                 limit = value;
             }
-            "--allow-unsupported-relocations" => {
-                load_options.allow_unsupported_relocations = true
-            }
+            "--allow-unsupported-relocations" => load_options.allow_unsupported_relocations = true,
             other => {
                 eprintln!("ARCANE: unknown option {other}");
                 return ExitCode::from(2);
@@ -208,7 +205,10 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    println!("image: {}", arcane_xbox::clean(&image_path.display().to_string()));
+    println!(
+        "image: {}",
+        arcane_xbox::clean(&image_path.display().to_string())
+    );
     let mut loaded = match arcane_xbox::loader::load_path(&image_path, load_options) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -229,13 +229,12 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let gdk = match arcane_xbox::gdk::Gdk::new(0, 8 * 1024 * 1024) {
-        Ok(gdk) => gdk,
-        Err(error) => {
-            println!("execute: cannot reserve the GDK heap: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    // The heap is the one the loader reserved inside this image's guest space, not a second arena.
+    let gdk = arcane_xbox::gdk::Gdk::new(
+        0,
+        loaded.heap.start,
+        usize::try_from(loaded.heap.len).unwrap_or(usize::MAX),
+    );
     let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
     let mut interpreter = Interpreter::new()
         .with_instruction_limit(limit)
@@ -260,7 +259,10 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
         Ok(run) => {
             println!(
                 "execute: entry=0x{:x} rip=0x{:x} rax=0x{:x} instructions={}",
-                entry, run.state.rip, run.state.rax(), run.instructions
+                entry,
+                run.state.rip,
+                run.state.rax(),
+                run.instructions
             );
             for call in dispatch.calls() {
                 let reason = call.status.reason().unwrap_or("");
@@ -269,7 +271,11 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                     call.module,
                     call.function,
                     call.status.label(),
-                    if reason.is_empty() { String::new() } else { format!(" ({reason})") }
+                    if reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({reason})")
+                    }
                 );
             }
             ExitCode::SUCCESS
@@ -283,7 +289,11 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                     call.module,
                     call.function,
                     call.status.label(),
-                    if reason.is_empty() { String::new() } else { format!(" ({reason})") }
+                    if reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({reason})")
+                    }
                 );
             }
             ExitCode::SUCCESS
@@ -581,10 +591,8 @@ fn selftest() -> ExitCode {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    let folder = std::env::temp_dir().join(format!(
-        "ARCANE-selftest-{}-{stamp}",
-        std::process::id()
-    ));
+    let folder =
+        std::env::temp_dir().join(format!("ARCANE-selftest-{}-{stamp}", std::process::id()));
     if let Err(error) = std::fs::create_dir_all(folder.join("game")) {
         eprintln!("ARCANE: cannot create selftest folder: {error}");
         return ExitCode::FAILURE;

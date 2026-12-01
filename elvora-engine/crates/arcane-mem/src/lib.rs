@@ -236,7 +236,31 @@ impl GuestArena {
             return Err(io::Error::last_os_error());
         }
         let end = offset + len;
-        self.committed.retain(|range| range.end <= offset || range.start >= end);
+        // A committed range can span several pages because adjacent same-protection commits are
+        // merged. Decommitting part of it must split the range, not discard the pages outside the
+        // request: dropping the whole range would make a live neighbour look uncommitted.
+        let mut kept = Vec::with_capacity(self.committed.len() + 2);
+        for range in self.committed.drain(..) {
+            if range.end <= offset || range.start >= end {
+                kept.push(range);
+                continue;
+            }
+            if range.start < offset {
+                kept.push(CommittedRange {
+                    start: range.start,
+                    end: offset,
+                    protection: range.protection,
+                });
+            }
+            if range.end > end {
+                kept.push(CommittedRange {
+                    start: end,
+                    end: range.end,
+                    protection: range.protection,
+                });
+            }
+        }
+        self.committed = kept;
         Ok(())
     }
 
@@ -340,7 +364,7 @@ impl GuestArena {
         self.committed = merged;
     }
 
-        /// The protection of a single committed host page, for diagnostics and tests.
+    /// The protection of a single committed host page, for diagnostics and tests.
     pub fn protection_of(&self, offset: usize) -> Option<Protection> {
         self.committed
             .iter()
@@ -455,4 +479,3 @@ mod tests {
         assert_eq!(arena.stats().committed_bytes, GUEST_PAGE_SIZE * 3);
     }
 }
-

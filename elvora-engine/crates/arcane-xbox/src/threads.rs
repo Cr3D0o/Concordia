@@ -13,8 +13,9 @@
 //! * Priority is recorded but not applied: macOS gives no portable per-thread priority for this
 //!   use, and the guest's priority classes do not map one-to-one. It is metadata until the
 //!   runtime has evidence a title depends on it.
-//! * The guest has no way to call [`Scheduler::spawn`] yet: GDK thread creation exports
-//!   (`CreateThread`) are not in the HLE table. The API is the runtime side of that boundary.
+//! * Guest code creates and waits on threads through the kernel32 dispatch
+//!   (`dispatch::ThreadRuntime`); [`Scheduler`] is the runtime-side primitive it uses, not an API
+//!   the guest calls directly.
 //!
 //! A guest thread that executes `hlt` finishes normally and its `rax` becomes the exit result. An
 //! interpreter error finishes it as failed with the error's text.
@@ -104,7 +105,9 @@ pub enum ThreadError {
 impl std::fmt::Display for ThreadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooManyThreads(limit) => write!(f, "the scheduler already owns {limit} thread(s)"),
+            Self::TooManyThreads(limit) => {
+                write!(f, "the scheduler already owns {limit} thread(s)")
+            }
             Self::NoThread(id) => write!(f, "no guest thread {id}"),
             Self::Space(error) => write!(f, "{error}"),
             Self::Io(error) => write!(f, "{error}"),
@@ -147,17 +150,9 @@ pub enum WaitResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SyncObject {
-    Mutex {
-        owner: Option<u32>,
-    },
-    Event {
-        manual: bool,
-        signaled: bool,
-    },
-    Semaphore {
-        count: u32,
-        max: u32,
-    },
+    Mutex { owner: Option<u32> },
+    Event { manual: bool, signaled: bool },
+    Semaphore { count: u32, max: u32 },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -167,7 +162,7 @@ struct SyncState {
 }
 
 /// The shared memory adapter a guest thread's interpreter runs on.
-struct ThreadMemory(Arc<SharedSpace>);
+pub(crate) struct ThreadMemory(pub(crate) Arc<SharedSpace>);
 
 impl Memory for ThreadMemory {
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
@@ -192,17 +187,19 @@ impl Memory for ThreadMemory {
         let length = bytes.len();
         self.0
             .with(|space| {
-                space
-                    .write(address, bytes)
-                    .map_err(|_| CpuError::Memory {
-                        rip: address,
-                        length,
-                    })
+                space.write(address, bytes).map_err(|_| CpuError::Memory {
+                    rip: address,
+                    length,
+                })
             })
             .map_err(|_| CpuError::Memory {
                 rip: address,
                 length,
             })?
+    }
+
+    fn shared_space(&self) -> Option<Arc<SharedSpace>> {
+        Some(Arc::clone(&self.0))
     }
 }
 
@@ -255,22 +252,22 @@ impl Scheduler {
                 return Err(ThreadError::TooManyThreads(MAX_THREADS));
             }
         }
-        let (stack, tls_block) = self
-            .space
-            .with(|space| -> Result<(Region, Option<Region>), ThreadError> {
-                let stack = space.allocate(
-                    spec.stack_pages.max(1) * arcane_mem::GUEST_PAGE,
-                    arcane_mem::GUEST_PAGE,
-                    Protection::ReadWrite,
-                    RegionKind::Stack,
-                    &format!("stack {id}"),
-                )?;
-                let tls_block = match tls {
-                    Some(layout) => Some(layout.new_thread_block(space, &format!("tls {id}"))?),
-                    None => None,
-                };
-                Ok((stack, tls_block))
-            })??;
+        let (stack, tls_block) =
+            self.space
+                .with(|space| -> Result<(Region, Option<Region>), ThreadError> {
+                    let stack = space.allocate(
+                        spec.stack_pages.max(1) * arcane_mem::GUEST_PAGE,
+                        arcane_mem::GUEST_PAGE,
+                        Protection::ReadWrite,
+                        RegionKind::Stack,
+                        &format!("stack {id}"),
+                    )?;
+                    let tls_block = match tls {
+                        Some(layout) => Some(layout.new_thread_block(space, &format!("tls {id}"))?),
+                        None => None,
+                    };
+                    Ok((stack, tls_block))
+                })??;
         let stack_top = stack.start + stack.len - 16;
         let entry = spec.entry;
 
@@ -419,14 +416,18 @@ impl Scheduler {
     }
 
     pub fn create_event(&self, manual: bool, signaled: bool) -> Result<u32, ThreadError> {
-        self.with_objects(|state| Self::allocate_handle(state, SyncObject::Event { manual, signaled }))
+        self.with_objects(|state| {
+            Self::allocate_handle(state, SyncObject::Event { manual, signaled })
+        })
     }
 
     pub fn create_semaphore(&self, count: u32, max: u32) -> Result<u32, ThreadError> {
         if max == 0 || count > max {
             return Err(ThreadError::SemaphoreFull);
         }
-        self.with_objects(|state| Self::allocate_handle(state, SyncObject::Semaphore { count, max }))
+        self.with_objects(|state| {
+            Self::allocate_handle(state, SyncObject::Semaphore { count, max })
+        })
     }
 
     /// Acquires a mutex or decrements a semaphore, waiting up to `timeout`.
@@ -595,7 +596,14 @@ mod tests {
         code.extend_from_slice(&value.to_le_bytes());
         code.push(0xf4);
         space
-            .map(at, 0x1000, Protection::ReadExecute, RegionKind::Image, "code", Some(&code))
+            .map(
+                at,
+                0x1000,
+                Protection::ReadExecute,
+                RegionKind::Image,
+                "code",
+                Some(&code),
+            )
             .expect("code");
     }
 
@@ -623,7 +631,9 @@ mod tests {
         assert_eq!(second.exit_code, Some(0x2b));
         assert_ne!(first.stack_top, second.stack_top);
         // The stacks are returned to the space after joining.
-        assert!(shared.with(|space| space.region_named("stack 1").is_none()).unwrap());
+        assert!(shared
+            .with(|space| space.region_named("stack 1").is_none())
+            .unwrap());
         assert!(scheduler.statuses().unwrap().len() == 2);
     }
 
@@ -632,16 +642,22 @@ mod tests {
         let scheduler = Scheduler::new(space());
         let mutex = scheduler.create_mutex().expect("mutex");
         assert_eq!(
-            scheduler.acquire(mutex, 1, Duration::from_millis(10)).unwrap(),
+            scheduler
+                .acquire(mutex, 1, Duration::from_millis(10))
+                .unwrap(),
             WaitResult::Acquired
         );
         assert_eq!(
-            scheduler.acquire(mutex, 2, Duration::from_millis(20)).unwrap(),
+            scheduler
+                .acquire(mutex, 2, Duration::from_millis(20))
+                .unwrap(),
             WaitResult::TimedOut
         );
         scheduler.release(mutex, 1).expect("release");
         assert_eq!(
-            scheduler.acquire(mutex, 2, Duration::from_millis(20)).unwrap(),
+            scheduler
+                .acquire(mutex, 2, Duration::from_millis(20))
+                .unwrap(),
             WaitResult::Acquired
         );
         // A thread that does not own it cannot release it.
@@ -665,7 +681,9 @@ mod tests {
         };
         std::thread::sleep(Duration::from_millis(30));
         scheduler.set_event(event).expect("set");
-        let (result, elapsed) = receiver.recv_timeout(Duration::from_secs(2)).expect("woken");
+        let (result, elapsed) = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("woken");
         assert_eq!(result, WaitResult::Acquired);
         assert!(elapsed < Duration::from_secs(2));
         waiter.join().expect("waiter");
@@ -683,11 +701,15 @@ mod tests {
         let scheduler = Scheduler::new(space());
         let semaphore = scheduler.create_semaphore(1, 1).expect("semaphore");
         assert_eq!(
-            scheduler.acquire(semaphore, 1, Duration::from_millis(5)).unwrap(),
+            scheduler
+                .acquire(semaphore, 1, Duration::from_millis(5))
+                .unwrap(),
             WaitResult::Acquired
         );
         assert_eq!(
-            scheduler.acquire(semaphore, 2, Duration::from_millis(5)).unwrap(),
+            scheduler
+                .acquire(semaphore, 2, Duration::from_millis(5))
+                .unwrap(),
             WaitResult::TimedOut
         );
         scheduler.release(semaphore, 1).expect("release");
@@ -702,7 +724,14 @@ mod tests {
         shared
             .with(|space| {
                 space
-                    .map(BASE + 0x4000, 0x1000, Protection::ReadExecute, RegionKind::Image, "bad", None)
+                    .map(
+                        BASE + 0x4000,
+                        0x1000,
+                        Protection::ReadExecute,
+                        RegionKind::Image,
+                        "bad",
+                        None,
+                    )
                     .expect("bad page");
             })
             .unwrap();
@@ -714,5 +743,4 @@ mod tests {
         assert_eq!(status.state, ThreadState::Failed);
         assert!(status.failure.is_some());
     }
-
 }

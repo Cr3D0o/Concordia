@@ -11,14 +11,19 @@ use crate::pe_view::PeView;
 use crate::relocations::{self, RelocationError, RelocationOptions, RelocationReport};
 use crate::tls::{self, TlsError, TlsLayout};
 use arcane_cpu::{CpuError, GuestState, Interpreter, Memory};
-use arcane_mem::{GuestSpace, Protection, Region, RegionKind, SharedPage, SpaceError};
+use arcane_mem::{GuestSpace, Protection, Region, RegionKind, SharedPage, SharedSpace, SpaceError};
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 use xbox_detect::memory::{MemoryPlan, Protection as PlanProtection};
 use xbox_detect::pe;
 
 /// Bytes reserved beyond the image for TLS, thread stacks and the GDK heap.
 const EXTRA_SPACE: u64 = 0x2_0000;
+
+/// The GDK heap reserved inside the guest space when an image is loaded. Allocations the guest
+/// receives from `XMemVirtualAlloc` live here, so the guest can dereference them directly.
+pub const DEFAULT_GDK_HEAP: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoadOptions {
@@ -40,7 +45,9 @@ pub enum LoadError {
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(message) |             Self::Plan(message) | Self::Execution(message) => f.write_str(message),
+            Self::Io(message) | Self::Plan(message) | Self::Execution(message) => {
+                f.write_str(message)
+            }
             Self::Space(error) => write!(f, "memory: {error}"),
             Self::Relocation(error) => write!(f, "relocations: {error}"),
             Self::Import(error) => write!(f, "imports: {error}"),
@@ -95,7 +102,10 @@ pub struct TlsCallbackRun {
 
 /// A loaded Xbox image, with every subsystem's report.
 pub struct LoadedXbox {
-    pub space: GuestSpace,
+    /// The one guest space, shared with every guest thread.
+    pub space: Arc<SharedSpace>,
+    /// The GDK heap region, reserved read-write at load time.
+    pub heap: Region,
     pub entry: u64,
     pub image_base: u64,
     pub preferred_base: u64,
@@ -129,14 +139,46 @@ impl LoadedXbox {
     /// asked for.
     pub fn allocate_stack(&mut self, pages: u64) -> Result<u64, LoadError> {
         let len = pages.max(1) * arcane_mem::GUEST_PAGE;
-        let region = self.space.allocate(
-            len,
-            arcane_mem::GUEST_PAGE,
-            Protection::ReadWrite,
-            RegionKind::Stack,
-            "stack",
-        )?;
+        let region = self.with_space(|space| {
+            space.allocate(
+                len,
+                arcane_mem::GUEST_PAGE,
+                Protection::ReadWrite,
+                RegionKind::Stack,
+                "stack",
+            )
+        })?;
         Ok(region.start + region.len - 16)
+    }
+
+    /// Runs `body` with the shared space locked, mapping a poisoned lock and a space error.
+    fn with_space<T>(
+        &self,
+        body: impl FnOnce(&mut GuestSpace) -> Result<T, SpaceError>,
+    ) -> Result<T, LoadError> {
+        self.space
+            .with(body)
+            .map_err(|error| LoadError::Execution(error.to_string()))?
+            .map_err(LoadError::Space)
+    }
+
+    /// Copies guest bytes out of the unified space. Used by tests and callers that must not keep
+    /// a borrow across the space lock.
+    pub fn read_guest(&self, address: u64, length: usize) -> Option<Vec<u8>> {
+        self.space
+            .with(|space| space.read(address, length).ok().map(<[u8]>::to_vec))
+            .ok()
+            .flatten()
+    }
+
+    pub fn read_guest_u32(&self, address: u64) -> Option<u32> {
+        let bytes = self.read_guest(address, 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    pub fn read_guest_u64(&self, address: u64) -> Option<u64> {
+        let bytes = self.read_guest(address, 8)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
     }
 
     /// Runs the image's TLS callbacks with `DLL_PROCESS_ATTACH`, before the title's entry point.
@@ -160,19 +202,22 @@ impl LoadedXbox {
         if callbacks.is_empty() {
             return Ok(Vec::new());
         }
-        let sentinel = self.space.allocate(
-            arcane_mem::GUEST_PAGE,
-            arcane_mem::GUEST_PAGE,
-            Protection::ReadWrite,
-            RegionKind::Stub,
-            "tls callback return",
-        )?;
-        self.space.write(sentinel.start, &[0xf4])?;
-        if let Err(error) = self
+        let sentinel = self.with_space(|space| {
+            space.allocate(
+                arcane_mem::GUEST_PAGE,
+                arcane_mem::GUEST_PAGE,
+                Protection::ReadWrite,
+                RegionKind::Stub,
+                "tls callback return",
+            )
+        })?;
+        self.with_space(|space| space.write(sentinel.start, &[0xf4]))?;
+        let protected = self
             .space
-            .protect(sentinel.start, sentinel.len, Protection::ReadExecute)
-        {
-            let _ = self.space.unmap(sentinel.start);
+            .with(|space| space.protect(sentinel.start, sentinel.len, Protection::ReadExecute))
+            .map_err(|error| LoadError::Execution(error.to_string()))?;
+        if let Err(error) = protected {
+            self.unmap_quietly(sentinel.start);
             return Err(LoadError::Execution(format!(
                 "the host refused an executable page for TLS callbacks: {error}"
             )));
@@ -185,15 +230,17 @@ impl LoadedXbox {
             {
                 Some(rsp) => rsp,
                 None => {
-                    let _ = self.space.unmap(sentinel.start);
+                    self.unmap_quietly(sentinel.start);
                     return Err(LoadError::Execution(
                         "the TLS callback stack overflows".to_owned(),
                     ));
                 }
             };
-            if let Err(error) = self.space.write(entry_rsp, &sentinel.start.to_le_bytes()) {
-                let _ = self.space.unmap(sentinel.start);
-                return Err(LoadError::Space(error));
+            if let Err(error) =
+                self.with_space(|space| space.write(entry_rsp, &sentinel.start.to_le_bytes()))
+            {
+                self.unmap_quietly(sentinel.start);
+                return Err(error);
             }
             let mut state = GuestState::at(address);
             state.registers[GuestState::RCX] = self.image_base;
@@ -207,15 +254,19 @@ impl LoadedXbox {
                     rax: run.state.rax(),
                 }),
                 Err(error) => {
-                    let _ = self.space.unmap(sentinel.start);
+                    self.unmap_quietly(sentinel.start);
                     return Err(LoadError::Execution(format!(
                         "TLS callback 0x{address:x} stopped: {error}"
                     )));
                 }
             }
         }
-        let _ = self.space.unmap(sentinel.start);
+        self.unmap_quietly(sentinel.start);
         Ok(runs)
+    }
+
+    fn unmap_quietly(&self, address: u64) {
+        let _ = self.space.with(|space| space.unmap(address));
     }
 
     /// Every import resolved to a host implementation.
@@ -235,7 +286,7 @@ impl LoadedXbox {
             out,
             "mapped {} section byte(s) into a {} byte space",
             self.mapped_bytes,
-            self.space.len()
+            self.space.with(|space| space.len()).unwrap_or(0)
         );
         for section in &self.sections {
             let _ = writeln!(
@@ -287,21 +338,35 @@ impl LoadedXbox {
 impl Memory for LoadedXbox {
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
         let length = out.len();
-        let bytes = self.space.read(address, length).map_err(|_| CpuError::Memory {
-            rip: address,
-            length,
-        })?;
-        out.copy_from_slice(bytes);
-        Ok(())
+        let bytes = self
+            .space
+            .with(|space| space.read(address, length).map(<[u8]>::to_vec));
+        match bytes {
+            Ok(Ok(bytes)) => {
+                out.copy_from_slice(&bytes);
+                Ok(())
+            }
+            _ => Err(CpuError::Memory {
+                rip: address,
+                length,
+            }),
+        }
     }
 
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError> {
-        self.space
-            .write(address, bytes)
-            .map_err(|_| CpuError::Memory {
+        let length = bytes.len();
+        let written = self.space.with(|space| space.write(address, bytes));
+        match written {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(CpuError::Memory {
                 rip: address,
-                length: bytes.len(),
-            })
+                length,
+            }),
+        }
+    }
+
+    fn shared_space(&self) -> Option<Arc<SharedSpace>> {
+        Some(Arc::clone(&self.space))
     }
 }
 
@@ -311,11 +376,9 @@ pub fn load_path(path: &Path, options: LoadOptions) -> Result<LoadedXbox, LoadEr
         .map_err(|error| LoadError::Io(format!("cannot read {}: {error}", path.display())))?;
     let image = xbox_detect::pe::read_path(path)
         .map_err(|error| LoadError::Io(error.to_string()))?
-        .ok_or_else(|| {
-            LoadError::Plan(format!("{} is not a PE image", path.display()))
-        })?;
-    let plan = xbox_detect::memory::plan(&image)
-        .map_err(|error| LoadError::Plan(error.to_string()))?;
+        .ok_or_else(|| LoadError::Plan(format!("{} is not a PE image", path.display())))?;
+    let plan =
+        xbox_detect::memory::plan(&image).map_err(|error| LoadError::Plan(error.to_string()))?;
     load(&bytes, &image, &plan, options)
 }
 
@@ -330,6 +393,7 @@ pub fn load(
     let reserved = plan
         .reservation_size
         .checked_add(EXTRA_SPACE)
+        .and_then(|size| size.checked_add(DEFAULT_GDK_HEAP))
         .ok_or_else(|| LoadError::Plan("the reservation overflows".to_owned()))?;
     let mut space = GuestSpace::reserve(plan.image_base, reserved)?;
     let actual_base = space.base();
@@ -345,15 +409,9 @@ pub fn load(
                     .map_err(|_| LoadError::Plan("a file offset is too large".to_owned()))?;
                 let size = usize::try_from(size)
                     .map_err(|_| LoadError::Plan("a region file size is too large".to_owned()))?;
-                Some(
-                    view.slice(start, size)
-                        .ok_or_else(|| {
-                            LoadError::Plan(format!(
-                                "region {} reads past the image file",
-                                region.name
-                            ))
-                        })?,
-                )
+                Some(view.slice(start, size).ok_or_else(|| {
+                    LoadError::Plan(format!("region {} reads past the image file", region.name))
+                })?)
             }
             _ => None,
         };
@@ -384,10 +442,26 @@ pub fn load(
     )?;
 
     // One read-only page holds every import's 16-byte stub token.
-    let stubs = space.allocate(0x1000, 0x1000, Protection::Read, RegionKind::Stub, "import stubs")?;
+    let stubs = space.allocate(
+        0x1000,
+        0x1000,
+        Protection::Read,
+        RegionKind::Stub,
+        "import stubs",
+    )?;
     let imports = imports::bind(&view, actual_base, stubs.start, stubs.len, &mut space)?;
 
     let tls = tls::install(&view, plan.image_base, actual_base, &mut space)?;
+
+    // The GDK heap is part of this space from the start: a pointer XMemVirtualAlloc returns is
+    // an address the CPU and every guest thread can read and write like any other guest page.
+    let heap = space.allocate(
+        DEFAULT_GDK_HEAP,
+        arcane_mem::GUEST_PAGE,
+        Protection::ReadWrite,
+        RegionKind::Heap,
+        "gdk heap",
+    )?;
 
     // The image's own protections are applied last, now that nothing else writes to it.
     let mut execute_available = true;
@@ -433,7 +507,8 @@ pub fn load(
         conflicts,
         sections,
         mapped_bytes,
-        space,
+        space: Arc::new(SharedSpace::new(space)),
+        heap,
     })
 }
 
@@ -498,7 +573,13 @@ pub(crate) mod tests {
         put32(&mut bytes, optional + 112 + 76, 40);
 
         let table = optional + 0xF0;
-        let section = |bytes: &mut [u8], at: usize, name: &[u8], size: u32, rva: u32, raw: u32, characteristics: u32| {
+        let section = |bytes: &mut [u8],
+                       at: usize,
+                       name: &[u8],
+                       size: u32,
+                       rva: u32,
+                       raw: u32,
+                       characteristics: u32| {
             put(bytes, at, name);
             put32(bytes, at + 8, size);
             put32(bytes, at + 12, rva);
@@ -506,9 +587,33 @@ pub(crate) mod tests {
             put32(bytes, at + 20, raw);
             put32(bytes, at + 36, characteristics);
         };
-        section(&mut bytes, table, b".text", 0x100, 0x1000, 0x200, 0x6000_0020);
-        section(&mut bytes, table + 40, b".data", 0x1000, 0x2000, 0x400, 0xC000_0040);
-        section(&mut bytes, table + 80, b".reloc", 0x200, 0x3000, 0x1400, 0x4200_0040);
+        section(
+            &mut bytes,
+            table,
+            b".text",
+            0x100,
+            0x1000,
+            0x200,
+            0x6000_0020,
+        );
+        section(
+            &mut bytes,
+            table + 40,
+            b".data",
+            0x1000,
+            0x2000,
+            0x400,
+            0xC000_0040,
+        );
+        section(
+            &mut bytes,
+            table + 80,
+            b".reloc",
+            0x200,
+            0x3000,
+            0x1400,
+            0x4200_0040,
+        );
 
         // .text: mov eax, 9; hlt
         put(&mut bytes, 0x200, &[0xb8, 9, 0, 0, 0, 0xf4]);
@@ -574,9 +679,12 @@ pub(crate) mod tests {
         assert_eq!(loaded.image_base, BASE);
         assert_eq!(loaded.entry, BASE + 0x1000);
         assert_eq!(loaded.relocations.dir64, 1);
-        assert_eq!(loaded.imports.bound, 2, "{}", loaded.imports.render());
-        assert_eq!(loaded.imports.unresolved, 1);
-        assert!(loaded.imports.render().contains("kernel32.dll!Sleep -> missing-module"));
+        assert_eq!(loaded.imports.bound, 3, "{}", loaded.imports.render());
+        assert_eq!(loaded.imports.unresolved, 0);
+        assert!(loaded
+            .imports
+            .render()
+            .contains("kernel32.dll!Sleep -> slot 0x"));
         let text = loaded
             .sections
             .iter()
@@ -586,19 +694,29 @@ pub(crate) mod tests {
         let tls = loaded.tls.as_ref().expect("tls");
         assert_eq!(tls.template_len, 8);
         assert_eq!(
-            loaded.space.read(tls.template.start, 8).expect("template"),
+            loaded
+                .read_guest(tls.template.start, 8)
+                .expect("template")
+                .as_slice(),
             b"TLSDATA!"
         );
-        assert_eq!(loaded.space.read_u32(BASE + 0x2100).expect("index"), 1);
+        assert_eq!(loaded.read_guest_u32(BASE + 0x2100).expect("index"), 1);
         // The relocated pointer still points at .text and the IAT slot is a token, not zero.
         assert_eq!(
-            loaded.space.read_u64(BASE + 0x2108).expect("relocated"),
+            loaded.read_guest_u64(BASE + 0x2108).expect("relocated"),
             BASE + 0x1000
         );
-        assert_ne!(loaded.space.read_u64(BASE + 0x2000).expect("iat"), 0);
-        assert_eq!(loaded.space.read_u64(BASE + 0x2010).expect("unbound iat"), 0);
-        assert!(!loaded.startable(), "unresolved imports make it unstartable");
-        assert!(loaded.render().contains("imports: 2 bound, 1 unresolved"));
+        assert_ne!(loaded.read_guest_u64(BASE + 0x2000).expect("iat"), 0);
+        // kernel32!Sleep is a supported thread export, so its slot is now a token too.
+        assert_ne!(
+            loaded.read_guest_u64(BASE + 0x2010).expect("kernel32 iat"),
+            0
+        );
+        assert!(loaded.imports.all_resolved(), "every import is bound");
+        // On a host whose pages are larger than guest pages, .text and .data can share a page and
+        // execution is reported unavailable; startable is exactly execute availability here.
+        assert_eq!(loaded.startable(), loaded.execute_available);
+        assert!(loaded.render().contains("imports: 3 bound, 0 unresolved"));
         std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
     }
 
@@ -606,13 +724,13 @@ pub(crate) mod tests {
     fn the_loaded_entry_runs_in_the_unified_space() {
         let _guard = space_guard();
         let (path, bytes) = write_fixture();
-        let image = xbox_detect::pe::read_path(&path).expect("pe").expect("image");
+        let image = xbox_detect::pe::read_path(&path)
+            .expect("pe")
+            .expect("image");
         let plan = xbox_detect::memory::plan(&image).expect("plan");
         let mut loaded = load(&bytes, &image, &plan, LoadOptions::default()).expect("load");
         let entry = loaded.entry;
-        let run = Interpreter::new()
-            .execute(&mut loaded, entry)
-            .expect("run");
+        let run = Interpreter::new().execute(&mut loaded, entry).expect("run");
         assert_eq!(run.state.rax(), 9);
         assert_eq!(run.instructions, 2);
         std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
@@ -622,7 +740,9 @@ pub(crate) mod tests {
     fn images_with_imports_only_still_load() {
         let _guard = space_guard();
         let (path, bytes) = write_fixture();
-        let image = xbox_detect::pe::read_path(&path).expect("pe").expect("image");
+        let image = xbox_detect::pe::read_path(&path)
+            .expect("pe")
+            .expect("image");
         let plan = xbox_detect::memory::plan(&image).expect("plan");
         let loaded = load(
             &bytes,
@@ -640,8 +760,9 @@ pub(crate) mod tests {
             .iter()
             .filter_map(|symbol| symbol.token)
             .collect();
-        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens.len(), 3);
         assert_ne!(tokens[0], tokens[1]);
+        assert_ne!(tokens[1], tokens[2]);
         std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
     }
 
@@ -651,7 +772,11 @@ pub(crate) mod tests {
         let mut bytes = fixture();
         // One callback: at RVA 0x1010, `mov rax, rcx; add rax, rdx; hlt`, so the result proves
         // both the image base argument and DLL_PROCESS_ATTACH.
-        put(&mut bytes, 0x210, &[0x48, 0x89, 0xc8, 0x48, 0x01, 0xd0, 0xf4]);
+        put(
+            &mut bytes,
+            0x210,
+            &[0x48, 0x89, 0xc8, 0x48, 0x01, 0xd0, 0xf4],
+        );
         // The callback table at RVA 0x2520 (raw 0x920) holds that callback, then its terminator.
         put64(&mut bytes, 0x718, BASE + 0x2520);
         put64(&mut bytes, 0x920, BASE + 0x1010);
