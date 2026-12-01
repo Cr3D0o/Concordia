@@ -12,6 +12,9 @@ public enum ArcaneEngine {
         if let path = ProcessInfo.processInfo.environment["ELVORA_ENGINE"], !path.isEmpty {
             candidates.append(URL(fileURLWithPath: path))
         }
+        if let app = ProcessInfo.processInfo.environment["ELVORA_APP"], !app.isEmpty {
+            candidates.append(URL(fileURLWithPath: app).appendingPathComponent("Contents/Resources/\(executableName)"))
+        }
         if let resources = Bundle.main.resourceURL {
             candidates.append(resources.appendingPathComponent(executableName))
         }

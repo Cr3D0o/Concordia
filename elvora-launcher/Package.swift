@@ -4,6 +4,14 @@ import PackageDescription
 let package = Package(
     name: "ElvoraLauncher",
     platforms: [.macOS(.v14)],
+    products: [
+        .executable(name: "Elvora", targets: ["Elvora"]),
+        .executable(name: "elvora-tool", targets: ["elvora-tool"]),
+        // The product is built as `elvora-cli` because macOS filesystems compare `Elvora` and
+        // `elvora` as the same path; the app bundle installs this product under the public name
+        // `elvora` (scripts/bundle.sh).
+        .executable(name: "elvora-cli", targets: ["ElvoraCommand"]),
+    ],
     dependencies: [
         // Google's WebRTC, prebuilt (BSD-3-Clause), for voice in parties: arm64 and x86_64.
         .package(url: "https://github.com/stasel/WebRTC.git", exact: "155.0.0"),
@@ -31,8 +39,12 @@ let package = Package(
         .target(name: "ElvoraOnline", dependencies: ["ElvoraCore", "CShareAudio", .product(name: "WebRTC", package: "WebRTC")], path: "Sources/ElvoraOnline"),
         // The PS5-style launcher.
         .executableTarget(name: "Elvora", dependencies: ["ElvoraCore", "ElvoraSharePlay", "ElvoraOnline", "ElvoraMediaServer", .product(name: "WebRTC", package: "WebRTC")], path: "Sources/Elvora"),
-        // The same pipeline from the command line, for scripted checks.
-        .executableTarget(name: "elvora-tool", dependencies: ["ElvoraCore"], path: "Sources/elvora-tool"),
+        // The shared, versioned command surface used by both command-line entry points.
+        .target(name: "ElvoraCLI", dependencies: ["ElvoraCore"], path: "Sources/ElvoraCLI"),
+        // The public `elvora` command.
+        .executableTarget(name: "ElvoraCommand", dependencies: ["ElvoraCLI"], path: "Sources/ElvoraCommand"),
+        // The same pipeline from the command line, for scripted checks. Its older commands stay.
+        .executableTarget(name: "elvora-tool", dependencies: ["ElvoraCore", "ElvoraCLI"], path: "Sources/elvora-tool"),
         // Unit tests of the core, run with `swift test`.
         .testTarget(name: "ElvoraCoreTests", dependencies: ["ElvoraCore"], path: "Tests/ElvoraCoreTests", exclude: ["Fixtures"]),
         // Share play's WebRTC wiring end to end in one process, with a synthetic picture.
@@ -43,5 +55,7 @@ let package = Package(
         .testTarget(name: "ElvoraOnlineTests", dependencies: ["ElvoraOnline"], path: "Tests/ElvoraOnlineTests"),
         // The launcher's English texts against l10n/en.json.
         .testTarget(name: "ElvoraTests", dependencies: ["Elvora"], path: "Tests/ElvoraTests"),
+        // The command surface: parsing, schema matching and JSON-safe encoding (no GUI needed).
+        .testTarget(name: "ElvoraCLITests", dependencies: ["ElvoraCLI", "ElvoraCore"], path: "Tests/ElvoraCLITests"),
     ]
 )

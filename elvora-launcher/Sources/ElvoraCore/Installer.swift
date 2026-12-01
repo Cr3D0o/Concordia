@@ -22,11 +22,20 @@ public struct Toolkit: Sendable {
         }
     }
 
-    /// CONCORDIA_TOOLKIT, else the app bundle's toolkit.
+    /// ELVORA_TOOLKIT (or the older CONCORDIA_TOOLKIT), then the app bundle's toolkit. The
+    /// bundled CLI sits in Contents/MacOS, so its sibling Resources/toolkit is found too.
     public static func locate() -> Toolkit? {
         var candidates: [URL] = []
-        if let path = ProcessInfo.processInfo.environment["CONCORDIA_TOOLKIT"] { candidates.append(URL(fileURLWithPath: path)) }
+        if let path = ProcessInfo.processInfo.environment["ELVORA_TOOLKIT"] ?? ProcessInfo.processInfo.environment["CONCORDIA_TOOLKIT"] {
+            candidates.append(URL(fileURLWithPath: path))
+        }
         if let resources = Bundle.main.resourceURL { candidates.append(resources.appendingPathComponent("toolkit")) }
+        if let executable = Bundle.main.executableURL {
+            candidates.append(executable.deletingLastPathComponent().appendingPathComponent("../Resources/toolkit"))
+        }
+        if let app = ProcessInfo.processInfo.environment["ELVORA_APP"] {
+            candidates.append(URL(fileURLWithPath: app).appendingPathComponent("Contents/Resources/toolkit"))
+        }
         return candidates.map(Toolkit.init).first { FileManager.default.isExecutableFile(atPath: $0.relinker.path) }
     }
 

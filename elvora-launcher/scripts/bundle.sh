@@ -20,6 +20,8 @@ esac
 
 "$root/scripts/build-rust.sh" >/dev/null
 swift build -c "$configuration" --product Elvora
+swift build -c "$configuration" --product elvora-cli
+swift build -c "$configuration" --product elvora-tool
 products="$(swift build -c "$configuration" --show-bin-path | tail -1)"
 helper="$root/rust/target/release/elvora-unlocker"
 [ -x "$helper" ] || { echo "the Rust unlock helper was not built" >&2; exit 1; }
@@ -33,6 +35,25 @@ xbox="$root/rust/target/release/xbox-compat"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp "$products/Elvora" "$app/Contents/MacOS/Elvora"
+# The app's executable is `Elvora`; macOS compares names case-insensitively, so a public `elvora`
+# beside it would be the same path. The command line lives under Resources/cli and a small wrapper
+# gives it the public name, carrying ELVORA_APP so it can find the app bundle's toolkit and version.
+mkdir -p "$app/Contents/Resources/cli"
+cp "$products/elvora-cli" "$app/Contents/Resources/cli/elvora-cli"
+cp "$products/elvora-tool" "$app/Contents/Resources/cli/elvora-tool"
+chmod +x "$app/Contents/Resources/cli/elvora-cli" "$app/Contents/Resources/cli/elvora-tool"
+mkdir -p "$app/Contents/Resources/cli/bin"
+cat > "$app/Contents/Resources/cli/bin/elvora" <<'CLI'
+#!/bin/sh
+app="$(cd "$(dirname "$0")/../../../.." && pwd)"
+ELVORA_APP="$app" exec "$app/Contents/Resources/cli/elvora-cli" "$@"
+CLI
+cat > "$app/Contents/Resources/cli/bin/elvora-tool" <<'CLI'
+#!/bin/sh
+app="$(cd "$(dirname "$0")/../../../.." && pwd)"
+ELVORA_APP="$app" exec "$app/Contents/Resources/cli/elvora-tool" "$@"
+CLI
+chmod +x "$app/Contents/Resources/cli/bin/elvora" "$app/Contents/Resources/cli/bin/elvora-tool"
 cp "$helper" "$app/Contents/Resources/elvora-unlocker"
 cp "$backend" "$app/Contents/Resources/elvora-backend"
 cp "$engine" "$app/Contents/Resources/arcane"

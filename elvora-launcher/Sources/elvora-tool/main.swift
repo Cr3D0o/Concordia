@@ -1,4 +1,5 @@
 import ElvoraCore
+import ElvoraCLI
 import Foundation
 
 // elvora-tool unwrap <self> <elf>
@@ -26,6 +27,20 @@ func say(_ line: String) {
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 guard let command = arguments.first else { fail(usage) }
+
+// The shared command surface for the groups that do not overlap the older single-purpose
+// commands below. `install` stays the older `install <game folder> <games folder>` shape; the
+// public `elvora install <game-id>` command lives in the `elvora` executable.
+let sharedCommands: Set<String> = [
+    "help", "commands", "version", "capabilities", "status", "health", "inspect",
+    "games", "game", "library", "processes", "operations", "settings", "config",
+    "logs", "diagnostics", "compatibility", "engine", "backend", "controller",
+    "archives", "updates", "account", "self-test", "test",
+]
+if sharedCommands.contains(command) {
+    exit(ElvoraCLI.run(arguments: Array(arguments)))
+}
+
 switch command {
 case "unwrap":
     guard arguments.count == 3 else { fail(usage) }
@@ -39,13 +54,15 @@ case "scan":
     guard arguments.count == 2 else { fail(usage) }
     let root = URL(fileURLWithPath: arguments[1])
     for game in GameLibrary.scan(root) {
-        let installed = Installer.record(of: Installer.bundle(for: game, root: root)) != nil
-        print("\(game.titleID)\t\(game.name)\t\(game.executable)\t\(installed ? "installed" : game.isDecoy ? "decoy" : "locked")\t\(game.folder.path)")
+        let installed = !game.isDecoy && Installer.record(of: Installer.bundle(for: game, root: root)) != nil
+        print("\(game.titleID)\t\(game.name)\t\(game.executable)\t\(game.isDecoy ? "decoy" : installed ? "installed" : "locked")\t\(game.folder.path)")
     }
 case "install":
     guard arguments.count == 3 else { fail(usage) }
-    guard let toolkit = Toolkit.locate() else { fail("no toolkit: set CONCORDIA_TOOLKIT") }
     guard let game = GameLibrary.inspect(URL(fileURLWithPath: arguments[1])) else { fail("not a game folder: \(arguments[1])") }
+    guard !game.isDecoy else { fail("decoy build: no game executable to install") }
+    guard game.executable != .xbox else { fail("Xbox titles are read-only") }
+    guard let toolkit = Toolkit.locate() else { fail("no toolkit: set CONCORDIA_TOOLKIT") }
     let installer = Installer(game: game, toolkit: toolkit, progress: { step, fraction in
         print(String(format: "[%@ %3.0f%%]", "\(step)", fraction * 100))
     }, log: { line in print(line) })
@@ -121,6 +138,9 @@ case "theme":
         fail("FAIL: \(error)")
     }
 case "remote":
+    // This server exists to exercise the remote interface. Its game starts are pretend; say so
+    // before a script or an agent can mistake them for real execution.
+    FileHandle.standardError.write(Data("SIMULATION ONLY: elvora-tool remote pretends to launch games; no game is executed.\n".utf8))
     var allowAll = false
     var file = PairedDevices.defaultFile
     var port: UInt16 = 0

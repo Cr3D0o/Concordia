@@ -3,6 +3,7 @@ import ElvoraMediaServer
 import ElvoraOnline
 import AppKit
 import Combine
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 import os
@@ -679,6 +680,10 @@ final class AppModel: ObservableObject {
     private var installLog: [String: [String]] = [:]
     /// Watches the games folders and scans them again when something is copied in (LibraryWatch.swift).
     private var libraryMonitor: LibraryMonitor?
+    /// The same-user local channel the CLI reads and sends supported actions through.
+    var appControl: AppControlServer?
+    /// The CLI writes preferences in another process; this hears it and reloads the GUI.
+    private var preferencesObserver: NSObjectProtocol?
     /// Game ID to the games folder it was found in: its unlocked copy is in that folder's store.
     private var gameRoots: [String: URL] = [:]
     /// Each games folder as the last scan found it (Settings → Game Library).
@@ -743,6 +748,12 @@ final class AppModel: ObservableObject {
     private var playAfterUnlock: String?
     private var toastTask: Task<Void, Never>?
     private var startWatch: Task<Void, Never>?
+    /// The process that the launch request created, found by its path while AppKit has not yet
+    /// returned an NSRunningApplication for it. This is what makes Stop able to end a game that is
+    /// still "starting" instead of reporting success over an orphan process.
+    private(set) var startingProcessPID: pid_t?
+    private var startingProcessWatch: Task<Void, Never>?
+    private var startingExecutablePrefix: String?
     private var exitWatch: DispatchSourceProcess?
     /// The Mac's power and the battery and heat profiles in force (PowerWatch.swift).
     let power = PowerWatch()
@@ -856,6 +867,7 @@ final class AppModel: ObservableObject {
             MainActor.assumeIsolated {
                 self?.preparer?.cancel()
                 self?.installer?.cancel()
+                self?.appControl?.stop()
                 ChildProcesses.endAll()
                 // Quit as it should: no crash to offer next time.
                 LauncherWatch.shared.quitting()
@@ -884,6 +896,16 @@ final class AppModel: ObservableObject {
         if self.preferences.onboarded && persists { rescan() }
         if persists { startControllers() }
         if persists {
+            preferencesObserver = DistributedNotificationCenter.default().addObserver(forName: ElvoraPreferences.changedNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let reloaded = Preferences.load()
+                    guard reloaded != self.preferences else { return }
+                    self.preferences = reloaded
+                    self.rescan()
+                }
+            }
+            startControlServer()
             // The theme song follows whatever the launcher shows.
             musicSink = objectWillChange.debounce(for: .milliseconds(120), scheduler: RunLoop.main).sink { [weak self] _ in
                 MainActor.assumeIsolated { self?.updateMusic() }
@@ -2573,6 +2595,9 @@ final class AppModel: ObservableObject {
         Sounds.shared.play(.select)
         preferences.lastPlayed[game.id] = Date()
         withAnimation(Motion.overlay) { starting = game }
+        startingProcessPID = nil
+        startingExecutablePrefix = bundle.standardizedFileURL.path + "/Contents/MacOS/"
+        trackStartingProcess(game: game, bundle: bundle)
         // A bundle made by an older launcher still carries the marks that make macOS verify it.
         Installer.clearMarks(bundle)
         NSWorkspace.shared.openApplication(at: bundle, configuration: configuration) { app, error in
@@ -2593,6 +2618,9 @@ final class AppModel: ObservableObject {
                     self.watchForWindow(of: app)
                 } else {
                     self.startCover = nil
+                    self.startingProcessPID = nil
+                    self.startingExecutablePrefix = nil
+                    self.startingProcessWatch?.cancel()
                     withAnimation(Motion.overlay) { self.starting = nil }
                     self.show(T.text(.startFailed) + (error.map { ": " + $0.localizedDescription } ?? ""), symbol: "exclamationmark.triangle.fill")
                 }
@@ -2939,6 +2967,50 @@ final class AppModel: ObservableObject {
         kill(pid, 0) == 0 || errno != ESRCH
     }
 
+    /// The process the launch request created, found while AppKit has not yet returned its
+    /// NSRunningApplication. Only an executable inside this game's converted bundle matches.
+    private func trackStartingProcess(game: Game, bundle: URL) {
+        startingProcessWatch?.cancel()
+        let prefix = bundle.standardizedFileURL.path + "/Contents/MacOS/"
+        startingProcessWatch = Task { @MainActor [weak self] in
+            let deadline = Date().addingTimeInterval(20)
+            while !Task.isCancelled, Date() < deadline {
+                guard let self, self.starting?.id == game.id else { return }
+                if let pid = Self.gameProcess(under: prefix) {
+                    self.startingProcessPID = pid
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+    }
+
+    nonisolated static func executablePath(of pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        return String(cString: buffer)
+    }
+
+    /// A process whose executable is inside `prefix`, from the kernel's process table. This is
+    /// deliberately narrow: only a path under the game's own converted bundle is returned.
+    nonisolated static func gameProcess(under prefix: String) -> pid_t? {
+        var name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        guard sysctl(&name, 4, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        size += size / 4
+        let stride = MemoryLayout<kinfo_proc>.stride
+        var table = [kinfo_proc](repeating: kinfo_proc(), count: size / stride)
+        guard table.withUnsafeMutableBytes({ sysctl(&name, 4, $0.baseAddress, &size, nil, 0) }) == 0 else { return nil }
+        for info in table.prefix(size / stride) {
+            let pid = info.kp_proc.p_pid
+            guard pid > 0, pid != getpid(), let path = executablePath(of: pid), path.hasPrefix(prefix) else { continue }
+            return pid
+        }
+        return nil
+    }
+
     private static func hasWindow(_ pid: pid_t) -> Bool {
         guard let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[CFString: Any]] else { return false }
         return windows.contains { window in
@@ -2951,11 +3023,41 @@ final class AppModel: ObservableObject {
     /// Esc on the splash: the game is stopped before it ever shows.
     func cancelStart() {
         guard starting != nil else { return }
+        let pid = startingProcessPID
+        let prefix = startingExecutablePrefix
         startWatch?.cancel()
+        startingProcessWatch?.cancel()
+        startingProcessPID = nil
+        startingExecutablePrefix = nil
         startCover = nil
         Sounds.shared.play(.back)
         withAnimation(Motion.overlay) { starting = nil }
         running?.app.forceTerminate()
+        // AppKit may not have handed over an NSRunningApplication yet, but the game's process is
+        // already there. Only end it when its executable is still under this game's bundle.
+        if let pid, let prefix, let path = Self.executablePath(of: pid), path.hasPrefix(prefix), Self.isAlive(pid) {
+            if let app = NSRunningApplication(processIdentifier: pid) { app.forceTerminate() } else { kill(pid, SIGTERM) }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                guard Self.isAlive(pid), let path = Self.executablePath(of: pid), path.hasPrefix(prefix) else { return }
+                kill(pid, SIGKILL)
+            }
+        } else if let prefix {
+            // The 20-second tracker may not have found the process yet (a slow-spawning game).
+            // Watch the game's own executable prefix briefly and end only a process inside it.
+            startingProcessWatch = Task { @MainActor in
+                let deadline = Date().addingTimeInterval(5)
+                while !Task.isCancelled, Date() < deadline {
+                    if let pid = Self.gameProcess(under: prefix), Self.isAlive(pid) {
+                        if let app = NSRunningApplication(processIdentifier: pid) { app.forceTerminate() } else { kill(pid, SIGTERM) }
+                        try? await Task.sleep(for: .seconds(2))
+                        if Self.isAlive(pid), let path = Self.executablePath(of: pid), path.hasPrefix(prefix) { kill(pid, SIGKILL) }
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+            }
+        }
     }
 
     /// The game playing takes the front.

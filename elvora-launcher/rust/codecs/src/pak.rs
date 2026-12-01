@@ -764,8 +764,9 @@ mod tests {
         }
 
         fn write(&self, path: &Path) {
+            type Located = (String, i64, i64, i64, u32, Vec<(i64, i64)>);
             let mut pak = Vec::new();
-            let mut located: Vec<(String, i64, i64, i64, u32, Vec<(i64, i64)>)> = Vec::new();
+            let mut located: Vec<Located> = Vec::new();
             for (name, data, compressed) in &self.files {
                 let offset = pak.len() as i64;
                 let stored = if *compressed {
@@ -827,12 +828,13 @@ mod tests {
                     if *method != 0 {
                         bits |= (blocks.len() as u32) << 6 | 32;
                     }
-                    if self.explicit_block_size.is_some() && *method != 0 {
+                    let explicit_block = self.explicit_block_size.filter(|_| *method != 0);
+                    if explicit_block.is_some() {
                         bits = (bits & !0x3F) | 0x3F;
                     }
                     encoded.extend_from_slice(&bits.to_le_bytes());
-                    if self.explicit_block_size.is_some() && *method != 0 {
-                        encoded.extend_from_slice(&self.explicit_block_size.unwrap().to_le_bytes());
+                    if let Some(block_size) = explicit_block {
+                        encoded.extend_from_slice(&block_size.to_le_bytes());
                     }
                     encoded.extend_from_slice(&u32::try_from(*offset).unwrap().to_le_bytes());
                     encoded.extend_from_slice(&u32::try_from(*uncompressed).unwrap().to_le_bytes());

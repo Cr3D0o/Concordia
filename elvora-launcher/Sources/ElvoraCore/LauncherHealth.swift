@@ -47,6 +47,14 @@ public struct LauncherProblem: Codable, Equatable, Sendable {
     public var endedUnquit: Bool { kind == .crash || recovered != true }
 
     public var stalledFor: TimeInterval? { stalledMs.map { Double($0) / 1000 } }
+
+    /// A crash with an actual error, rather than a run that merely ended without quitting (Force
+    /// Quit or a kill signal leaves no report). Used so diagnostics do not call an unexplained exit
+    /// a crash.
+    public var confirmedCrash: Bool {
+        guard kind == .crash, let error, !error.isEmpty else { return false }
+        return !error.contains(LauncherHealth.noMacOSReport)
+    }
 }
 
 extension JSONEncoder {
