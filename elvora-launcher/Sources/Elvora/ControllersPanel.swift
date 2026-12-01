@@ -415,11 +415,7 @@ struct PadStatusPill: View {
     @Environment(\.scale) private var scale
     @Environment(\.look) private var look
 
-    /// Read so the view is drawn again in another language (its texts come from T).
-    @Environment(\.languageCode) private var languageCode
-
     var body: some View {
-        let _ = languageCode
         HStack(spacing: 8 * scale) {
             BatteryBars(level: pad.battery?.level ?? .empty, color: PhoneIndicator.orange)
                 .frame(width: 22 * scale, height: 11 * scale)

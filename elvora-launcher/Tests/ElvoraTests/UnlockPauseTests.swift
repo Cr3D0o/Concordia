@@ -218,15 +218,9 @@ final class UnlockPauseTests: XCTestCase {
         XCTAssertEqual(model.remoteGame(games[1]).state, .installing, "cancelling is still busy")
     }
 
-    func testTheTextsInEnglishAndTurkish() {
-        let saved = T.language
-        defer { T.language = saved }
-        T.language = .english
+    func testTheTextsInEnglish() {
         XCTAssertEqual(TUnlock.text(.unlockPause), "Pause")
         XCTAssertEqual(TUnlock.text(.unlockResume), "Resume")
         XCTAssertEqual(TUnlock.format(.cancelUnlockAskTitle, "Orbit Runner"), "Cancel the unlock of Orbit Runner?")
-        T.language = .turkish
-        XCTAssertEqual(TUnlock.text(.unlockPause), "Duraklat")
-        XCTAssertEqual(TUnlock.format(.cancelUnlockAskTitle, "Orbit Runner"), "Orbit Runner için kilit açma iptal edilsin mi?")
     }
 }

@@ -1,9 +1,10 @@
 @testable import ElvoraCore
 import XCTest
 
-/// The language files' reading: a user folder before the built-in one, English as the fallback,
-/// the "languageName" text (or an old file's "@meta" name), the console language from the file's
-/// code and the placeholder rules of Elvora-Desktop's check_translations.dart.
+/// The language-file parser's reading, with fake languages as fixtures: the older file before
+/// the newer one, English as the fallback, "languageName" (or an old file's "@meta"), the console
+/// language from the code and the placeholder rules of Elvora-Desktop's check_translations.dart.
+/// Elvora ships only en.json; these fixtures are not exposed in the launcher.
 final class LanguageFilesTests: XCTestCase {
     var root: URL!
 
@@ -48,8 +49,8 @@ final class LanguageFilesTests: XCTestCase {
         XCTAssertEqual(texts.language("tr")?.name, "Türkçe (deneme)")
     }
 
-    /// A translator's file in the Languages folder made for an older launcher lacks the newer
-    /// keys: those texts come from the built-in file of its code, not from English.
+    /// An older fixture file lacks the newer keys: those texts come from the newer file of its
+    /// code, not from English.
     func testAUserFileWithoutSomeTextsTakesThemFromTheBuiltInFile() throws {
         try write("builtin", "en.json", #"{"languageName": "English", "back": "Back", "hintMove": "Move", "hintSelect": "Select"}"#)
         try write("builtin", "de.json", #"{"languageName": "Deutsch", "back": "Zurück", "hintMove": "Bewegen", "hintSelect": "Auswählen"}"#)

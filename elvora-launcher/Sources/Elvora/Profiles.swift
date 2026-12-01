@@ -35,7 +35,7 @@ extension AppModel {
     /// The settings that are each profile's own; the rest (games folder, engine, Steam, the
     /// server…) belong to the Mac.
     static let personalKeys: Set<String> = [
-        "language", "theme", "accent", "customTheme", "backdrop", "backdropFile", "menuMusicFile", "gameArtwork", "glassTransparency", "glassArtwork", "reduceTransparency", "reducedMotion",
+        "theme", "accent", "customTheme", "backdrop", "backdropFile", "menuMusicFile", "gameArtwork", "glassTransparency", "glassArtwork", "reduceTransparency", "reducedMotion",
         "sounds", "soundVolume", "musicVolume", "launcherVolume", "hideWhilePlaying", "pushToTalk", "noiseSuppression", "talkKey", "friendsJoin", "discordPresence", "discordJoin", "nowPlayingCard", "nowPlayingShare", "clips", "clipLength",
         "saveSync", "syncFolder", "syncThrough", "profileName", "alwaysShowHiddenTrophies", "controllerVibration", "controllerLight", "confirmCircle",
         "stickDeadzone", "pauseOnMenu", "shortcuts", "lastPlayed",
@@ -289,8 +289,6 @@ extension AppModel {
         var values = ProfileSettings.pick(Self.personalKeys, from: defaults)
         if let own = profile.settings {
             values.merge(own) { _, own in own }
-        } else {
-            values["language"] = .string(preferences.language.rawValue)
         }
         values["profileName"] = .string(profile.name)
         guard let merged = try? JSONDecoder().decode(Preferences.self, from: ProfileSettings.merge(values, keys: Self.personalKeys, into: data)) else { return }

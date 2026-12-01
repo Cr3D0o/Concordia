@@ -694,7 +694,7 @@ extension AppModel {
             case "payload_too_large": return T.text(.togetherErrorTooLarge)
             case "internal": return T.text(.togetherErrorInternal)
             // English is what the server writes in: there its sentence says more than the code.
-            default: return T.language == .english && !problem.title.isEmpty ? problem.title : T.format(.togetherErrorOther, problem.code)
+            default: return problem.title.isEmpty ? T.format(.togetherErrorOther, problem.code) : problem.title
             }
         }
         return T.text(.togetherUnreachable)

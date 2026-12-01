@@ -235,15 +235,14 @@ extension AppModel {
 
     /// Settings' categories, only the settings that match the search while there is one.
     private func settingsCategories() -> [PanelCategory] {
-        AppModel.searchSettings(allSettingsCategories(), for: settingsQuery, language: T.language.rawValue)
+        AppModel.searchSettings(allSettingsCategories(), for: settingsQuery)
     }
 
-    /// The settings whose words have every word of `query` (in the language the launcher speaks,
-    /// whatever the case and accents), in their categories; a category's name counts for each of
-    /// its settings. Everything when the query is blank.
-    static func searchSettings(_ categories: [PanelCategory], for query: String, language: String) -> [PanelCategory] {
-        let locale = Locale(identifier: language)
-        // Lower case in the language first (Turkish İ is i, I is ı), then without accents.
+    /// The settings whose words have every word of `query` (whatever the case and accents), in
+    /// their categories; a category's name counts for each of its settings. Everything when the
+    /// query is blank. The launcher is English-only, so search folds with its locale.
+    static func searchSettings(_ categories: [PanelCategory], for query: String) -> [PanelCategory] {
+        let locale = Locale(identifier: "en_US")
         func folded(_ text: String) -> String { text.lowercased(with: locale).folding(options: [.diacriticInsensitive, .widthInsensitive], locale: locale) }
         let words = folded(query).split(whereSeparator: \.isWhitespace).map(String.init)
         guard !words.isEmpty else { return categories }
@@ -311,10 +310,6 @@ extension AppModel {
                 self?.preferences.menuMusicFile = nil
             }))
         }
-        // Language is one row, in Appearance with the rest of how the launcher looks.
-        appearance.append(PanelRow(id: "language", title: T.text(.language), symbol: "globe", kind: .choice(options: Language.allCases.map(\.displayName), selected: Language.allCases.firstIndex(of: preferences.language) ?? 0) { [weak self] index in
-            self?.preferences.language = Language.allCases[index]
-        }))
         appearance.append(Self.settingsSection("appearance-window", T.text(.settingsSectionWindow)))
         if lookStyle.isGlass {
             // Only Glass has transparency to reduce, as on Windows and Linux.
@@ -1834,11 +1829,7 @@ struct KeyCaps: View {
     @Environment(\.scale) private var scale
     @State private var pulse = false
 
-    /// Read so the view is drawn again in another language (its texts come from T).
-    @Environment(\.languageCode) private var languageCode
-
     var body: some View {
-        let _ = languageCode
         HStack(spacing: 6 * scale) {
             if capturing {
                 Text(prompt ?? T.text(.pressKey)).font(.display(15 * scale, .semibold))

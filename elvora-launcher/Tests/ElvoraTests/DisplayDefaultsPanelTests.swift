@@ -143,6 +143,6 @@ final class DisplayDefaultsPanelTests: XCTestCase {
         chosen.displayDefaults = DisplayDefaults.formerBuiltIn
         let read = try XCTUnwrap(Preferences.read(try XCTUnwrap(chosen.encoded())))
         XCTAssertEqual(read.displayDefaults, DisplayDefaults.formerBuiltIn, "Window at 75 % chosen in this launcher is read as written")
-        XCTAssertEqual(Preferences.firstStart(preferred: []).preferencesVersion, Preferences.version)
+        XCTAssertEqual(Preferences.firstStart().preferencesVersion, Preferences.version)
     }
 }

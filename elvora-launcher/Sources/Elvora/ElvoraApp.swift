@@ -185,7 +185,6 @@ struct RootView: View {
             }
             .environment(\.scale, scale)
             .environment(\.look, look)
-            .environment(\.languageCode, model.preferences.language.code)
             .environment(\.circleConfirms, model.preferences.confirmCircle == true)
             .animation(Motion.fade, value: look)
             .preferredColorScheme(.dark)
@@ -200,7 +199,7 @@ struct RootView: View {
         }
         .background(GlassWindowHook(recipe: look.window))
         .ignoresSafeArea()
-        .environment(\.layoutDirection, model.preferences.language.isRightToLeft ? .rightToLeft : .leftToRight)
+        .environment(\.layoutDirection, .leftToRight)
         .onChange(of: look, initial: true) { _, now in Look.current = now }
         .onAppear {
             Input.shared.handler = { [weak model] command in model?.handle(command) ?? false }

@@ -165,7 +165,7 @@ impl Pak {
         &self.mount
     }
 
-    /// Every path in the archive, in the archive's index order.
+    /// Every path in the archive, sorted lexicographically.
     pub fn paths(&self) -> Vec<String> {
         self.entries.keys().cloned().collect()
     }
@@ -429,6 +429,12 @@ fn read_entry(reader: &mut Slice<'_>, version: u32) -> Result<Entry> {
 
 fn decode_entry(reader: &mut Slice<'_>, version: u32) -> Result<Entry> {
     let bits = reader.u32()?;
+    // Unreal stores the encoded block size in the low six bits. 0x3F means the
+    // full size follows as a u32; it must be consumed even though this reader
+    // does not need the value, or every following entry is misaligned.
+    if bits & 0x3F == 0x3F {
+        let _ = reader.u32()?;
+    }
     let block_count = ((bits >> 6) & 0xFFFF) as usize;
     let encrypted = (bits >> 22) & 1 != 0;
     let method = (bits >> 23) & 0x3F;
@@ -501,7 +507,13 @@ fn join(mount: &str, path: &str) -> String {
         mount = rest;
     }
     let mount = mount.strip_prefix('/').unwrap_or(mount);
-    format!("{mount}{path}")
+    let joined = format!("{mount}{path}");
+    // A root directory in the 4.26+ directory index is "/", so the joined path would
+    // otherwise begin with a slash and not match `pak-list`'s canonical paths.
+    joined
+        .strip_prefix('/')
+        .map(str::to_string)
+        .unwrap_or(joined)
 }
 
 fn checked_range(offset: i64, length: i64, file_len: u64, cap: u64) -> Option<(u64, usize)> {
@@ -685,6 +697,7 @@ mod tests {
         files: Vec<(String, Vec<u8>, bool)>,
         encrypted_index: bool,
         block_overrun: i64,
+        explicit_block_size: Option<u32>,
     }
 
     impl Writer {
@@ -695,11 +708,17 @@ mod tests {
                 files: Vec::new(),
                 encrypted_index: false,
                 block_overrun: 0,
+                explicit_block_size: None,
             }
         }
 
         fn add(mut self, path: &str, data: &[u8], zlib: bool) -> Self {
             self.files.push((path.into(), data.to_vec(), zlib));
+            self
+        }
+
+        fn with_explicit_block_size(mut self, size: u32) -> Self {
+            self.explicit_block_size = Some(size);
             self
         }
 
@@ -808,7 +827,13 @@ mod tests {
                     if *method != 0 {
                         bits |= (blocks.len() as u32) << 6 | 32;
                     }
+                    if self.explicit_block_size.is_some() && *method != 0 {
+                        bits = (bits & !0x3F) | 0x3F;
+                    }
                     encoded.extend_from_slice(&bits.to_le_bytes());
+                    if self.explicit_block_size.is_some() && *method != 0 {
+                        encoded.extend_from_slice(&self.explicit_block_size.unwrap().to_le_bytes());
+                    }
                     encoded.extend_from_slice(&u32::try_from(*offset).unwrap().to_le_bytes());
                     encoded.extend_from_slice(&u32::try_from(*uncompressed).unwrap().to_le_bytes());
                     if *method != 0 {
@@ -936,6 +961,35 @@ mod tests {
             assert!(pak.file_ending_with("missing.ini").unwrap().is_none());
             let _ = fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn encoded_entries_with_an_explicit_block_size_stay_aligned() {
+        let path = temp("encoded-block-size.pak");
+        let writer = Writer::new(11)
+            .with_explicit_block_size(2 * 1024 * 1024)
+            .add("Game/a.txt", b"the first encoded entry", true)
+            .add("Game/b.txt", b"the second encoded entry", true);
+        writer.write(&path);
+        let mut pak = Pak::open(&path).unwrap();
+        assert_eq!(pak.file("Game/a.txt").unwrap(), b"the first encoded entry");
+        assert_eq!(pak.file("Game/b.txt").unwrap(), b"the second encoded entry");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn encoded_root_paths_are_canonical() {
+        let path = temp("encoded-root.pak");
+        let writer = Writer::new(11).add("DataTableMetadata.json", b"root", false);
+        writer.write(&path);
+        let mut pak = Pak::open(&path).unwrap();
+        assert_eq!(pak.paths(), vec!["DataTableMetadata.json".to_string()]);
+        assert_eq!(
+            pak.file("DataTableMetadata.json").unwrap(),
+            b"root",
+            "the canonical path without a leading slash must read the entry"
+        );
+        let _ = fs::remove_file(path);
     }
 
     #[test]

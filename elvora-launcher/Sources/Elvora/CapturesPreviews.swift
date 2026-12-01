@@ -41,7 +41,7 @@ enum CapturesPreviews {
         }
         render("captures-share") { model in
             model.open(.gallery)
-            model.previewPostDraft(caption: T.language == .turkish ? "Çatıların üstünde gün batımı" : "Sunset over the rooftops", row: .caption)
+            model.previewPostDraft(caption: "Sunset over the rooftops", row: .caption)
         }
         render("captures-share-public") { model in
             model.open(.gallery)
@@ -84,7 +84,7 @@ enum CapturesPreviews {
         }
         render("captures-comments-reply") { model in
             model.previewCaptures(posts)
-            model.previewComments(page, line: 0, replyTo: page.items[0], draft: T.language == .turkish ? "Hangi bölüm bu?" : "Which chapter is this?")
+            model.previewComments(page, line: 0, replyTo: page.items[0], draft: "Which chapter is this?")
         }
         render("captures-comments-delete") { model in
             model.previewCaptures(posts)
@@ -110,11 +110,10 @@ enum CapturesPreviews {
             TogetherMedia(id: id, kind: "image", width: 1920, height: 1080, url: picture(index), thumb: picture(index))
         }
         let robin = TogetherPerson(userId: SocialPreviews.me.id, handle: SocialPreviews.me.handle, displayName: SocialPreviews.me.displayName, avatar: nil)
-        let turkish = T.language == .turkish
         return [
-            TogetherPost(id: "p3", author: SocialPreviews.mira, caption: turkish ? "Sonunda o bulmacayı çözdüm. Işıklara bakın!" : "Finally cracked that puzzle. Look at the lights!",
+            TogetherPost(id: "p3", author: SocialPreviews.mira, caption: "Finally cracked that puzzle. Look at the lights!",
                          game: game(0), visibility: .friends, media: [image("a", 0)], likes: 12, liked: false, comments: 4, createdAt: SocialPreviews.ago(0.4)),
-            TogetherPost(id: "p2", author: SocialPreviews.kenji, caption: turkish ? "Son saniyede kurtardım" : "Saved it at the last second",
+            TogetherPost(id: "p2", author: SocialPreviews.kenji, caption: "Saved it at the last second",
                          game: game(1), visibility: .public,
                          media: [TogetherMedia(id: "c", kind: "clip", width: 1280, height: 720, durationMs: 42_000, url: nil, poster: picture(1))],
                          likes: 31, liked: true, comments: 0, source: "phone", createdAt: SocialPreviews.ago(3)),
@@ -124,14 +123,13 @@ enum CapturesPreviews {
     }
 
     static func comments(on post: String) -> TogetherCommentPage {
-        let turkish = T.language == .turkish
         let robin = TogetherPerson(userId: SocialPreviews.me.id, handle: SocialPreviews.me.handle, displayName: SocialPreviews.me.displayName, avatar: nil)
-        let reply1 = TogetherComment(id: "r1", postId: post, author: SocialPreviews.mira, text: turkish ? "Üçüncü bölüm, çatıdan sonra" : "Chapter three, right after the roof",
+        let reply1 = TogetherComment(id: "r1", postId: post, author: SocialPreviews.mira, text: "Chapter three, right after the roof",
                                      replyTo: "c2", createdAt: SocialPreviews.ago(0.2))
-        let reply2 = TogetherComment(id: "r2", postId: post, author: robin, text: turkish ? "Teşekkürler, bu akşam deneyeceğim" : "Thanks, trying it tonight",
+        let reply2 = TogetherComment(id: "r2", postId: post, author: robin, text: "Thanks, trying it tonight",
                                      replyTo: "c2", createdAt: SocialPreviews.ago(0.1), canDelete: true)
         return TogetherCommentPage(items: [
-            TogetherComment(id: "c2", postId: post, author: SocialPreviews.kenji, text: turkish ? "Bu neresi? Hiç görmedim" : "Where is this? Never saw it",
+            TogetherComment(id: "c2", postId: post, author: SocialPreviews.kenji, text: "Where is this? Never saw it",
                             createdAt: SocialPreviews.ago(0.3), replies: [reply1, reply2]),
             TogetherComment(id: "c1", postId: post, author: robin, text: "GG", createdAt: SocialPreviews.ago(0.35), canDelete: true),
         ], next: nil)

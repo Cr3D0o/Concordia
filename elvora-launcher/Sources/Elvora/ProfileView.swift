@@ -571,11 +571,7 @@ struct ProfileTrophyRow: View {
     let focused: Bool
     @Environment(\.scale) private var scale
 
-    /// Read so the view is drawn again in another language (its texts come from T).
-    @Environment(\.languageCode) private var languageCode
-
     var body: some View {
-        let _ = languageCode
         let grade = TrophySet.Grade(name: trophy.grade)
         HStack(spacing: 16 * scale) {
             Image(systemName: "trophy.fill")

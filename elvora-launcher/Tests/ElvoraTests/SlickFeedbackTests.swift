@@ -9,16 +9,6 @@ import XCTest
 /// what it is.
 @MainActor
 final class SlickFeedbackTests: XCTestCase {
-    private var saved = Language.english
-
-    override func setUp() async throws {
-        saved = T.language
-    }
-
-    override func tearDown() async throws {
-        T.language = saved
-    }
-
     // MARK: Home's profile picture
 
     private func withProfiles() throws -> (AppModel, [LauncherProfile]) {
@@ -95,38 +85,33 @@ final class SlickFeedbackTests: XCTestCase {
 
     func testTheCountryIsPickedFromAListByItsNameAndKeptAsItsCode() throws {
         let model = try LauncherFixture.model()
-        T.language = .turkish
         var rows = model.countryRows()
         XCTAssertEqual(rows.map(\.id), ["together-country"])
-        XCTAssertEqual(rows[0].detail, "Ülkeni listeden seç")
+        XCTAssertEqual(rows[0].detail, T.text(.togetherCountryChoose))
         guard case .action = rows[0].kind else { return XCTFail("no field to type a code in") }
         model.toggleCountryPicker()
         rows = model.countryRows()
         XCTAssertEqual(rows.count, 1 + 1 + 1 + 249, "the row, the search, None and every country")
         XCTAssertEqual(rows[1].id, "together-country-search")
-        XCTAssertEqual(rows[2].title, "Yok")
-        XCTAssertTrue(rows.contains { $0.id == "together-country-DE" && $0.title == "🇩🇪 Almanya" })
-        model.searchCountries("alm")
+        XCTAssertEqual(rows[2].title, T.text(.togetherCountryNone))
+        XCTAssertTrue(rows.contains { $0.id == "together-country-DE" && $0.title == "🇩🇪 Germany" })
+        model.searchCountries("germ")
         rows = model.countryRows()
         XCTAssertEqual(rows.map(\.id), ["together-country", "together-country-search", "together-country-DE"])
         model.searchCountries("qqqq")
-        XCTAssertEqual(model.countryRows().last?.title, "“qqqq” ile eşleşen ülke yok")
-        model.searchCountries("alm")
+        XCTAssertEqual(model.countryRows().last?.id, "together-country-nomatch")
+        model.searchCountries("germ")
         guard case .action(_, let choose) = model.countryRows()[2].kind else { return XCTFail() }
         choose()
         XCTAssertEqual(model.profileDraft.country, "DE", "the two letters the server takes")
         rows = model.countryRows()
         XCTAssertEqual(rows.map(\.id), ["together-country"], "the list closed")
-        XCTAssertEqual(rows[0].detail, "🇩🇪 Almanya")
+        XCTAssertEqual(rows[0].detail, "🇩🇪 Germany")
         // None clears it.
         model.toggleCountryPicker()
         guard case .action(_, let none) = model.countryRows()[2].kind else { return XCTFail() }
         none()
         XCTAssertEqual(model.profileDraft.country, "")
-        // In English the same code reads in English.
-        T.language = .english
-        model.profileDraft.country = "DE"
-        XCTAssertEqual(model.countryRows()[0].detail, "🇩🇪 Germany")
     }
 
     // MARK: A refusal in the launcher's language
@@ -135,36 +120,32 @@ final class SlickFeedbackTests: XCTestCase {
         try JSONDecoder().decode(TogetherProblem.self, from: Data(#"{"status":400,"code":"\#(code)","title":"\#(title)"}"#.utf8))
     }
 
-    func testAServersRefusalIsNeverShownInItsEnglishInAnotherLanguage() throws {
+    func testAServersRefusalIsShownInEnglish() throws {
         let model = try LauncherFixture.model()
-        T.language = .turkish
-        XCTAssertEqual(model.togetherMessage(try problem("bad_request")), "Bu kabul edilmedi. Girdiğini denetleyip yeniden dene.")
-        XCTAssertEqual(model.togetherMessage(try problem("session_revoked")), "Oturumun sona erdi. Yeniden giriş yap.")
-        XCTAssertEqual(model.togetherMessage(try problem("not_found")), "Bu artık yok.")
-        XCTAssertEqual(model.togetherMessage(try problem("internal")), "Elvora'da bir sorun oldu. Biraz sonra yeniden dene.")
-        XCTAssertEqual(model.togetherMessage(try problem("something_new", title: "A sentence in English")), "Elvora bunu yapamadı (something_new).")
-        for code in ["bad_request", "unauthorized", "refresh_reused", "forbidden", "conflict", "full", "payload_too_large", "edit_limit"] {
+        let english: [(String, String)] = [
+            ("bad_request", "That wasn't accepted. Check what you entered and try again."),
+            ("session_revoked", "Your session has ended. Sign in again."),
+            ("not_found", "That's no longer there."),
+            ("internal", "Elvora had a problem. Try again in a moment."),
+        ]
+        for (code, text) in english {
+            XCTAssertEqual(model.togetherMessage(try problem(code)), text, code)
+        }
+        XCTAssertEqual(model.togetherMessage(try problem("something_new", title: "A sentence in English")), "A sentence in English", "English is the server's own language")
+        for code in ["bad_request", "unauthorized", "refresh_reused", "forbidden", "conflict", "full", "payload_too_large"] {
             XCTAssertFalse(model.togetherMessage(try problem(code)).contains("country code"), code)
         }
         // The codes with words of their own keep them.
         XCTAssertEqual(model.togetherMessage(try problem("handle_taken")), T.text(.togetherHandleTaken))
-        T.language = .english
-        XCTAssertEqual(model.togetherMessage(try problem("bad_request")), "That wasn't accepted. Check what you entered and try again.")
-        XCTAssertEqual(model.togetherMessage(try problem("something_new", title: "A sentence in English")), "A sentence in English", "English is the server's own language")
     }
 
     // MARK: Phones
 
-    func testAPairedDeviceWearsItsKindAndABrowserPadIsNamedInTheLanguage() throws {
+    func testAPairedDeviceWearsItsKindAndABrowserPadIsNamed() throws {
         _ = try LauncherFixture.model()
-        T.language = .english
         XCTAssertEqual(AppModel.phoneTitle("Android · Web"), "Android browser")
         XCTAssertEqual(AppModel.phoneTitle("Phone · Web"), "Phone browser")
         XCTAssertEqual(AppModel.phoneTitle("Utku's iPhone"), "Utku's iPhone", "the phone app's own name stays")
-        T.language = .turkish
-        XCTAssertEqual(AppModel.phoneTitle("Android · Web"), "Android tarayıcısı")
-        XCTAssertEqual(AppModel.phoneTitle("iPhone · Web"), "iPhone tarayıcısı")
-        XCTAssertEqual(AppModel.phoneTitle("Phone · Web"), "Telefon tarayıcısı")
         XCTAssertFalse(AppModel.phoneTitle("Android · Web").contains("·"))
         XCTAssertEqual(AppModel.phoneSymbol("Android · Web"), AndroidGlyph.symbol)
         XCTAssertEqual(AppModel.phoneSymbol("iPhone · Web"), "iphone")

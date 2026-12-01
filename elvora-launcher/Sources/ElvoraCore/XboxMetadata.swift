@@ -40,9 +40,22 @@ public struct XboxImage: Sendable, Hashable, Decodable {
         entryRVA = try values.decode(UInt32.self, forKey: .entryRva)
         imageSize = try values.decode(UInt32.self, forKey: .imageSize)
         modules = try values.decode([String].self, forKey: .modules)
-        guard identifier.hasPrefix("XBX"), !titleName.isEmpty else {
+        guard Self.isIdentifier(identifier) else {
             throw DecodingError.dataCorruptedError(forKey: .identifier, in: values,
-                                                   debugDescription: "the Xbox metadata is incomplete")
+                                                   debugDescription: "the Xbox identifier is not XBX followed by five uppercase hex digits")
+        }
+        guard !titleName.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .titleName, in: values,
+                                                   debugDescription: "the Xbox title name is empty")
+        }
+    }
+
+    /// The existing title ID format: `XBX` and exactly five uppercase hex digits.
+    private static func isIdentifier(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        guard bytes.count == 8, bytes.starts(with: Array("XBX".utf8)) else { return false }
+        return bytes.dropFirst(3).allSatisfy { byte in
+            (0x30...0x39).contains(byte) || (0x41...0x46).contains(byte)
         }
     }
 }
@@ -86,8 +99,12 @@ public enum XboxReader {
         if let cached, cached.stamp == stamp { return cached.image }
 
         guard XboxPreflight.locate() != nil else { return nil }
-        guard let data = try? XboxPreflight.metadata(for: folder),
-              let image = try? decode(data) else { return nil }
+        let image: XboxImage?
+        do {
+            image = try decode(try XboxPreflight.metadata(for: folder))
+        } catch {
+            return nil
+        }
         lock.lock()
         cache[key] = Cached(stamp: stamp, image: image)
         lock.unlock()
@@ -96,10 +113,12 @@ public enum XboxReader {
 
     /// The metadata for one executable, for tests and callers that already have a file.
     public static func at(_ url: URL) -> XboxImage? {
-        guard XboxPreflight.locate() != nil,
-              let data = try? XboxPreflight.metadata(for: url),
-              let image = try? decode(data) else { return nil }
-        return image
+        guard XboxPreflight.locate() != nil else { return nil }
+        do {
+            return try decode(try XboxPreflight.metadata(for: url))
+        } catch {
+            return nil
+        }
     }
 
     /// Decodes an object, or `null` when the tool found no Xbox title. Missing or malformed

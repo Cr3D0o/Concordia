@@ -84,22 +84,18 @@ final class MessagesOpenTests: XCTestCase {
     }
 }
 
-/// Settings' search field: what it finds, in the language the launcher speaks, and how the pad
-/// and the arrows get to it and back.
+/// Settings' search field: what it finds, and how the pad and the arrows get to it and back.
 @MainActor
 final class SettingsSearchTests: XCTestCase {
     func testTheSearchFindsTitlesAndDescriptionsWhateverTheCase() throws {
         let rows = [PanelRow(id: "a", title: "Interface Sounds", kind: .info("")), PanelRow(id: "b", title: "Clips", detail: "Keeps the last 30 seconds", kind: .info("")),
                     PanelRow(id: "c", title: "", kind: .info("1.0"))]
         let categories = [PanelCategory(id: "one", title: "Behaviour", symbol: "x", rows: rows), PanelCategory(id: "two", title: "Power", symbol: "y", rows: [PanelRow(id: "d", title: "Frame cap", kind: .info(""))])]
-        XCTAssertEqual(AppModel.searchSettings(categories, for: "  ", language: "en").map(\.id), ["one", "two"], "nothing typed: everything")
-        XCTAssertEqual(AppModel.searchSettings(categories, for: "sounds", language: "en").flatMap(\.rows).map(\.id), ["a"])
-        XCTAssertEqual(AppModel.searchSettings(categories, for: "SECONDS", language: "en").flatMap(\.rows).map(\.id), ["b"], "a description counts")
-        XCTAssertEqual(AppModel.searchSettings(categories, for: "power frame", language: "en").flatMap(\.rows).map(\.id), ["d"], "every word, the category's name too")
-        XCTAssertTrue(AppModel.searchSettings(categories, for: "zzz", language: "en").isEmpty)
-        let turkish = [PanelCategory(id: "t", title: "Davranış", symbol: "x", rows: [PanelRow(id: "s", title: "Arayüz sesleri", kind: .info("")), PanelRow(id: "i", title: "İndirme klasörü", kind: .info(""))])]
-        XCTAssertEqual(AppModel.searchSettings(turkish, for: "arayuz", language: "tr").flatMap(\.rows).map(\.id), ["s"], "accents aside")
-        XCTAssertEqual(AppModel.searchSettings(turkish, for: "indirme", language: "tr").flatMap(\.rows).map(\.id), ["i"], "Turkish capitals")
+        XCTAssertEqual(AppModel.searchSettings(categories, for: "  ").map(\.id), ["one", "two"], "nothing typed: everything")
+        XCTAssertEqual(AppModel.searchSettings(categories, for: "sounds").flatMap(\.rows).map(\.id), ["a"])
+        XCTAssertEqual(AppModel.searchSettings(categories, for: "SECONDS").flatMap(\.rows).map(\.id), ["b"], "a description counts")
+        XCTAssertEqual(AppModel.searchSettings(categories, for: "power frame").flatMap(\.rows).map(\.id), ["d"], "every word, the category's name too")
+        XCTAssertTrue(AppModel.searchSettings(categories, for: "zzz").isEmpty)
     }
 
     func testSettingsSearchesInTheLanguageShown() throws {

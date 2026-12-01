@@ -2,8 +2,8 @@ import ElvoraCore
 import AppKit
 import SwiftUI
 
-/// Profiles and the friends-only names, drawn offscreen for `--render-preview`: the first
-/// start's last step, the picker, Add Profile, the sign-in, the Options menu and the settings.
+/// Profiles and the friends-only names, drawn offscreen for `--render-preview`: the picker,
+/// Add Profile, the sign-in, the Options menu and the settings.
 @MainActor
 enum ProfilePreviews {
     static func run(_ preferences: Preferences, _ found: [Game], _ root: URL, _ still: NSImage?, _ output: URL) {
@@ -30,20 +30,6 @@ enum ProfilePreviews {
             let rows = model.panelCategories().first { $0.id == category }?.rows ?? []
             model.panelRow = rows.firstIndex { $0.id == row } ?? 0
         }
-
-        var fresh = preferences
-        fresh.onboarded = false
-        fresh.libraryFolders = [root.path]
-        PreviewRenderer.render(fresh, found, root, still, output.appendingPathComponent("onboarding3.png")) { model in
-            model.onboardingStep = 3
-            model.profileFlow.modeChoice = 1
-        }
-        InputModeState.shared.preview(.pad)
-        PreviewRenderer.render(fresh, found, root, still, output.appendingPathComponent("onboarding3-pad.png")) { model in
-            model.onboardingStep = 3
-            model.profileFlow.modeChoice = 0
-        }
-        InputModeState.shared.preview(.keyboard)
 
         render("profile-picker", .pad) { model in
             family(model)

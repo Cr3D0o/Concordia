@@ -2,14 +2,11 @@
 import ElvoraCore
 import XCTest
 
-/// How a challenge's time and values read, in English and Turkish.
+/// How a challenge's time and values read in English.
 @MainActor
 final class ChallengeTextTests: XCTestCase {
-    func testTimeLeftAndValuesInBothLanguages() {
+    func testTimeLeftAndValuesInEnglish() {
         T.texts = T.load([T.sourceFolder])
-        let saved = T.language
-        defer { T.language = saved }
-        T.language = .english
         XCTAssertEqual(AppModel.challengeClock(.endsIn(2 * 86400 + 600)), "Ends in 2 days")
         XCTAssertEqual(AppModel.challengeClock(.startsIn(3 * 3600)), "Starts in 3 hours")
         XCTAssertEqual(AppModel.challengeClock(.endsIn(30)), "Ends in 1 minute")
@@ -18,14 +15,6 @@ final class ChallengeTextTests: XCTestCase {
         XCTAssertEqual(AppModel.challengeValue(12, metric: .trophies), "12 trophies")
         XCTAssertEqual(AppModel.challengeValue(1830, metric: .points), "1,830 pts")
         XCTAssertEqual(AppModel.challengeValue(2 * 3600 + 5 * 60, metric: .time), "2 h 5 min")
-        T.language = .turkish
-        // The system's unit names may be joined to the number by a no-break space.
-        let plain = { (text: String) in text.replacingOccurrences(of: "\u{00A0}", with: " ").replacingOccurrences(of: "\u{202F}", with: " ") }
-        XCTAssertEqual(plain(AppModel.challengeClock(.endsIn(2 * 86400 + 600))), "2 gün içinde bitiyor")
-        XCTAssertEqual(plain(AppModel.challengeClock(.startsIn(3 * 3600))), "3 saat sonra başlıyor")
-        XCTAssertEqual(AppModel.challengeValue(12, metric: .trophies), "12 kupa")
-        XCTAssertEqual(TChal.text(.title), "Meydan okumalar")
-        XCTAssertEqual(TChal.format(.entrants, 4), "4 kişi katıldı")
     }
 
     /// Open or closed is the server's word, not this Mac's clock.
@@ -47,9 +36,6 @@ final class ChallengeTextTests: XCTestCase {
     /// Joining or leaving refused: the server's reason in words.
     func testRefusalsReadAsTheirReason() throws {
         T.texts = T.load([T.sourceFolder])
-        let saved = T.language
-        defer { T.language = saved }
-        T.language = .english
         let problem = { (code: String, status: Int) throws -> TogetherProblem in
             try JSONDecoder().decode(TogetherProblem.self, from: JSONSerialization.data(withJSONObject: ["status": status, "code": code, "title": ""]))
         }

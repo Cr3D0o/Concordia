@@ -29,7 +29,7 @@ Prints one JSON object on stdout:
 ```
 
 `version` is the pak version reported by the footer (3 to 11). `mount` is the archive's own mount
-point, and `paths` are the paths after joining the mount point, in the archive index's order.
+point, and `paths` are the paths after joining the mount point, in lexicographic order.
 
 ## `pak-read`
 

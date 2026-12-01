@@ -145,6 +145,16 @@ final class UnrealPakTests: XCTestCase {
         }
     }
 
+    func testRootEntriesUseCanonicalPaths() throws {
+        let url = folder.appendingPathComponent("root.pak")
+        try PakWriter(version: 11, files: [
+            (path: "DataTableMetadata.json", data: Data("root".utf8), zlib: false),
+        ]).write(to: url)
+        let pak = try UnrealPak(url: url)
+        XCTAssertEqual(pak.paths, ["DataTableMetadata.json"])
+        XCTAssertEqual(try pak.file("DataTableMetadata.json"), Data("root".utf8))
+    }
+
     func testAMissingEntryIsAnError() throws {
         let url = folder.appendingPathComponent("missing.pak")
         try PakWriter(version: 11, files: files()).write(to: url)

@@ -1,8 +1,6 @@
 {
   "languageName": "English",
   "welcome": "Welcome to Elvora",
-  "welcomeSubtitle": "Play PS5 games on your Mac. Let's set a few things up first.",
-  "chooseLanguage": "Language",
   "chooseTheme": "Pick a theme",
   "chooseThemeSubtitle": "You can change it later in Settings, or use your own picture or video.",
   "chooseFolder": "Where are your games?",
@@ -176,7 +174,6 @@
   "sounds": "Interface Sounds",
   "launcherVolume": "Launcher volume",
   "launcherVolumeDetail": "Everything the launcher plays: its sounds and music. 0 % is silent; games keep their own volume.",
-  "language": "Language",
   "storage": "Library",
   "rescan": "Scan Again",
   "about": "About",

@@ -1,13 +1,12 @@
 import Foundation
 
-/// The launcher's language files (tools/macos/launcher/l10n, TRANSLATING.md there): one flat JSON
-/// object of texts per language, as Weblate keeps monolingual JSON, named by its locale code
-/// (de.json is German, pt-BR.json Brazilian Portuguese). The language's own name is the text
-/// "languageName"; the console language a game starts in comes from the code
-/// (ConsoleLanguage.forLocale). The same format and keys as Elvora-Desktop's assets/l10n.
+/// The launcher's text file (l10n/en.json): one flat JSON object of English texts, with the
+/// language's own name under "languageName". The console language a game starts in comes from
+/// the code (ConsoleLanguage.forLocale). The same format and keys as Elvora-Desktop's assets/l10n;
+/// this launcher ships English only.
 public struct LanguageFile: Equatable, Sendable {
     public let code: String
-    /// The language's name in itself, as Settings lists it.
+    /// The language's name from "languageName"; the launcher ships English only.
     public let name: String
     /// The console language a game starts in when its own setting follows the launcher.
     public let consoleLanguage: Int
@@ -24,9 +23,9 @@ public struct LanguageFile: Equatable, Sendable {
 public enum LanguageFiles {
     /// The key of a language's own name ("Deutsch"), translated like every other text.
     public static let nameKey = "languageName"
-    /// Where a file had its name and console language before the files were made for Weblate:
-    /// {"@meta": {"name": "Deutsch", "consoleLanguage": 4}}. A file in the user's Languages folder
-    /// may still have it, so it is read, and never a text.
+    /// Where an older language file had its name and console language before "languageName":
+    /// {"@meta": {"name": "Deutsch", "consoleLanguage": 4}}. Read for compatibility with old
+    /// files, and never a text.
     public static let legacyMeta = "@meta"
     /// The console languages the engine knows (ConsoleLanguage in GameSettings.swift).
     public static let consoleLanguages = 22
@@ -60,10 +59,11 @@ public enum LanguageFiles {
                             consoleLanguage: ConsoleLanguage.forLocale(code) ?? legacyConsole ?? 1, texts: texts)
     }
 
-    /// The language files in [folders], the first folder first: a file there comes before one of
-    /// the same code further on (the user's Languages folder before the built-in files), a text it
-    /// lacks is the later file's, and one that cannot be read is left out. English comes first,
-    /// then the others by name.
+    /// The JSON files in [folders], the first folder first (the parser's tests use this to check
+    /// overlays): a file there comes before one of the same code further on, a text it lacks is
+    /// the later file's, and one that cannot be read is left out. English comes first, then the
+    /// others by name. The launcher itself passes only its built-in l10n folder, which holds
+    /// en.json alone.
     public static func load(_ folders: [URL], log: (String) -> Void = { _ in }) -> [LanguageFile] {
         var candidates: [String: [URL]] = [:]
         var order: [String] = []
@@ -99,48 +99,6 @@ public enum LanguageFiles {
             if a.code == english || b.code == english { return a.code == english }
             return a.name.lowercased() < b.name.lowercased()
         }
-    }
-
-    /// Codes a system may give for a language whose file has another one: Norwegian Bokmål and
-    /// Nynorsk read the Norwegian file, Tagalog the Filipino one, and the old code for Indonesian
-    /// the Indonesian one.
-    static let sameLanguage = ["nb": "no", "nn": "no", "tl": "fil", "in": "id"]
-    /// The regions that write Chinese in traditional characters when the system gives no script.
-    static let traditionalRegions: Set<String> = ["TW", "HK", "MO"]
-
-    /// The first of [preferred] (locale names as macOS gives them, Locale.preferredLanguages:
-    /// zh-Hant-TW, nb-NO, fil-PH, en_US) one of [codes] (the files' codes: zh-Hans, pt-BR, no) is
-    /// for, or nil. A locale takes the file of its language and script or region (pt-BR), else its
-    /// language's (pt). Chinese takes zh-Hant for Taiwan, Hong Kong and Macau or the Hant script,
-    /// and zh-Hans otherwise. The same rules as Elvora-Desktop's Language.matchLocale.
-    public static func match(_ preferred: [String], codes: [String]) -> String? {
-        var byKey: [String: String] = [:]
-        for code in codes { byKey[code.replacingOccurrences(of: "_", with: "-").lowercased()] = code }
-        for name in preferred {
-            let locale = name.split(whereSeparator: { $0 == "." || $0 == "@" }).first.map(String.init) ?? ""
-            let parts = locale.split(whereSeparator: { $0 == "-" || $0 == "_" }).map(String.init)
-            guard let first = parts.first?.lowercased() else { continue }
-            let language = sameLanguage[first] ?? first
-            var script: String?
-            var region: String?
-            for part in parts.dropFirst() {
-                if part.count == 4, script == nil {
-                    script = part.prefix(1).uppercased() + part.dropFirst().lowercased()
-                } else if part.count == 2 || part.count == 3, region == nil {
-                    region = part.uppercased()
-                }
-            }
-            if language == "zh", script == nil { script = traditionalRegions.contains(region ?? "") ? "Hant" : "Hans" }
-            var candidates: [String] = []
-            if let script, let region { candidates.append("\(language)-\(script)-\(region)") }
-            if let script { candidates.append("\(language)-\(script)") }
-            if let region { candidates.append("\(language)-\(region)") }
-            candidates.append(language)
-            for candidate in candidates {
-                if let code = byKey[candidate.lowercased()] { return code }
-            }
-        }
-        return nil
     }
 
     /// A text's placeholders as String(format:) fills them: (argument number, kind) for each,

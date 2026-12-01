@@ -8,7 +8,7 @@ import Foundation
 // elvora-tool toolkit-check <Elvora-toolkit-macos-….zip> [<store folder>]   (unpacks and verifies it as the
 //   launcher does, into a temporary store unless one is named; prints its version)
 // elvora-tool engines   (the toolkits on GitHub's releases, as the release list shows them)
-// elvora-tool remote [--allow-all] [--devices <file>] [--port <control port>] [--games <folder> [--language en|tr]] [--hidden]
+// elvora-tool remote [--allow-all] [--devices <file>] [--port <control port>] [--games <folder>] [--hidden]
 //   (the phone server, until killed; with --games it shows that library and plays games only pretend;
 //   --hidden leaves it out of Bonjour, so only a phone given its address finds it)
 func fail(_ message: String) -> Never {
@@ -16,7 +16,7 @@ func fail(_ message: String) -> Never {
     exit(2)
 }
 
-let usage = "usage: elvora-tool unwrap <self> <elf> | scan <games folder> | theme <snd0.at9> <out.wav> | update-check <version> [--download] | toolkit-check <zip> [<store folder>] | engines | install <game folder> <games folder> | remote [--allow-all] [--devices <file>] [--port <port>] [--games <folder> [--language en|tr]] [--hidden]"
+let usage = "usage: elvora-tool unwrap <self> <elf> | scan <games folder> | theme <snd0.at9> <out.wav> | update-check <version> [--download] | toolkit-check <zip> [<store folder>] | engines | install <game folder> <games folder> | remote [--allow-all] [--devices <file>] [--port <port>] [--games <folder>] [--hidden]"
 
 /// Prints a line at once, so a script reading the output sees it while the server runs.
 func say(_ line: String) {
@@ -125,7 +125,6 @@ case "remote":
     var file = PairedDevices.defaultFile
     var port: UInt16 = 0
     var library: [Game] = []
-    var language = "en"
     var hidden = false
     var rest = arguments.dropFirst()
     while let option = rest.popFirst() {
@@ -141,15 +140,11 @@ case "remote":
             guard let path = rest.popFirst() else { fail(usage) }
             library = GameLibrary.scan(URL(fileURLWithPath: path))
         case "--hidden": hidden = true
-        case "--language":
-            guard let value = rest.popFirst() else { fail(usage) }
-            language = value
         default: fail(usage)
         }
     }
     let server = Locked<RemoteServer?>(nil)
     let games = library
-    let shownLanguage = language
     let selected = Locked<String?>(games.first?.id)
     let playing = Locked<String?>(nil)
     let layouts = Locked<[String: String]>([:])
@@ -158,7 +153,7 @@ case "remote":
             RemoteGame(id: game.id, name: game.name, state: playing.value == game.id ? .running : .installed, trophies: nil,
                        art: RemoteArt.tag(icon: game.icon, background: game.background), layout: layouts.value[game.id])
         }
-        server.value?.publish(.library(games: list, selected: selected.value, running: playing.value, language: shownLanguage))
+        server.value?.publish(.library(games: list, selected: selected.value, running: playing.value, language: "en"))
     }
     let events = RemoteServer.Events(
         pairing: { request in

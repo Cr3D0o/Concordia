@@ -41,7 +41,7 @@ let package = Package(
         .testTarget(name: "ElvoraMediaServerTests", dependencies: ["ElvoraMediaServer"], path: "Tests/ElvoraMediaServerTests"),
         // Online play end to end in one process: two launchers, two fake engines, real data channels.
         .testTarget(name: "ElvoraOnlineTests", dependencies: ["ElvoraOnline"], path: "Tests/ElvoraOnlineTests"),
-        // The launcher's texts against its language files in l10n (TRANSLATING.md there).
+        // The launcher's English texts against l10n/en.json.
         .testTarget(name: "ElvoraTests", dependencies: ["Elvora"], path: "Tests/ElvoraTests"),
     ]
 )

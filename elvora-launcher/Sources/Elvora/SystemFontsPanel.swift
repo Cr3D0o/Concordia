@@ -34,7 +34,7 @@ extension AppModel {
     }
 
     func needsCJK(_ game: Game) -> Bool {
-        let language = settings(for: game).language ?? preferences.language.consoleLanguage
+        let language = settings(for: game).language ?? Language.english.consoleLanguage
         return AppModel.cjkLanguages.contains(language) || preferences.cjkGames?.contains(game.titleID) == true
     }
 

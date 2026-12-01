@@ -191,10 +191,7 @@ struct EncryptionSheet: View {
     let menu: MessageActions.Menu
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
-    @Environment(\.languageCode) private var languageCode
-
     var body: some View {
-        let _ = languageCode
         let rows = model.menuRows(menu)
         let focusedRow = min(menu.row, max(0, rows.count - 1))
         if let conversation = model.menuConversation(menu), let me = model.inbox?.me {

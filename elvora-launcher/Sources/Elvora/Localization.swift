@@ -1,67 +1,32 @@
 import ElvoraCore
 import Foundation
 
-/// A launcher language: one file in the l10n folder (or the user's Languages folder) named by its
-/// locale code, de.json for German, its own name the text "languageName" and its console language
-/// found from the code. The same files as Elvora-Desktop's; see l10n/TRANSLATING.md.
-struct Language: Hashable, Identifiable, Codable {
+/// The launcher's language: English, read from l10n/en.json. Elvora ships no other language
+/// files and offers no language picker.
+struct Language {
+    /// "en": the only code the launcher has.
     let code: String
 
-    init(code: String) { self.code = code }
+    private init(code: String) { self.code = code }
 
-    /// The language of [rawValue] when there is a file for it.
-    init?(rawValue: String) {
-        guard T.languages.contains(where: { $0.code == rawValue }) else { return nil }
-        code = rawValue
-    }
-
-    init(from decoder: Decoder) throws { code = try decoder.singleValueContainer().decode(String.self) }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        try container.encode(code)
-    }
-
-    /// English, there even when en.json is not; and Turkish, for the previews.
     static let english = Language(code: LanguageFiles.english)
-    static let turkish = Language(code: "tr")
-
-    /// Every language with a file, English first, then by name.
-    static var allCases: [Language] { T.languages }
 
     var rawValue: String { code }
-    var id: String { code }
-
-    /// The language's name in itself, as Settings lists it.
-    var displayName: String { T.texts.language(code)?.name ?? (code == LanguageFiles.english ? "English" : code) }
 
     /// The console language a game starts in when its own setting follows the launcher.
-    var consoleLanguage: Int { T.texts.language(code)?.consoleLanguage ?? 1 }
+    var consoleLanguage: Int { 1 }
 
-    /// Arabic and Urdu: the screens are laid out mirrored, and ← and → follow what they show.
-    var isRightToLeft: Bool { Locale.Language(identifier: code).characterDirection == .rightToLeft }
-
-    /// The locale dates, numbers and capitals follow: tr_TR and en_US for the first two, as before.
-    var locale: Locale {
-        switch code {
-        case "tr": return Locale(identifier: "tr_TR")
-        case "en": return Locale(identifier: "en_US")
-        default: return Locale(identifier: code.replacingOccurrences(of: "-", with: "_"))
-        }
-    }
+    /// The locale dates, numbers and capitals follow.
+    var locale: Locale { Locale(identifier: "en_US") }
 }
 
-/// Every user-facing text, read from the language files (l10n/en.json, tr.json, …). `T.text(.key)`
-/// reads the current language; a text it does not have is the English one.
+/// Every user-facing text, read from l10n/en.json. A text it does not have is the key itself.
 enum T {
-    nonisolated(unsafe) static var language: Language = .english
+    /// English, fixed: there is no language selection.
+    static let language = Language.english
 
-    /// Where a translator tries a file in a released launcher; one there comes before the built-in
-    /// file of its code.
-    static let userFolder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Elvora/Languages")
-
-    /// The built-in files: Contents/Resources/l10n in the app (build_launcher_app.sh copies them),
-    /// else the source tree's for `swift run` and the previews.
+    /// The built-in file: Contents/Resources/l10n in the app (scripts/bundle.sh copies it), else
+    /// the source tree's for `swift run` and the previews.
     static var builtInFolder: URL {
         if let bundled = Bundle.main.resourceURL?.appendingPathComponent("l10n"),
            FileManager.default.fileExists(atPath: bundled.appendingPathComponent("en.json").path) { return bundled }
@@ -72,19 +37,13 @@ enum T {
 
     nonisolated(unsafe) static var texts = load()
 
-    static func load(_ folders: [URL] = [userFolder, builtInFolder]) -> LanguageTexts {
+    static func load(_ folders: [URL] = [builtInFolder]) -> LanguageTexts {
         LanguageTexts(LanguageFiles.load(folders) { NSLog("[elvora-launcher] %@", $0) })
-    }
-
-    /// Every language with a file, English first even without one.
-    static var languages: [Language] {
-        let found = texts.languages.map { Language(code: $0.code) }
-        return found.first == .english ? found : [.english] + found.filter { $0 != .english }
     }
 
     static var locale: Locale { language.locale }
 
-    /// The text of the JSON key [key] in the current language.
+    /// The text of the JSON key [key] in English.
     static func string(_ key: String) -> String { texts.text(key, in: language.code) }
 
     static func text(_ key: Key) -> String { string(key.rawValue) }
@@ -133,7 +92,7 @@ enum T {
 
     enum Key: String, CaseIterable {
         case togetherErrorBadRequest, togetherErrorSignedOut, togetherErrorForbidden, togetherErrorNotFound, togetherErrorConflict, togetherErrorFull, togetherErrorTooLarge, togetherErrorInternal, togetherErrorOther
-        case welcome, welcomeSubtitle, chooseLanguage, chooseTheme, chooseThemeSubtitle, chooseFolder, chooseFolderSubtitle
+        case welcome, chooseTheme, chooseThemeSubtitle, chooseFolder, chooseFolderSubtitle
         case pickFolder, changeFolder, gamesFound, noGamesFound, continueAction, back, start, skip
         case games, library, settings, settingsSearch, settingsSearchNone, play, unlock, unlocking, cancel, queued, update, retry, options
         case locked, ready, updateAvailable, failed, starting, startingText, running
@@ -148,7 +107,7 @@ enum T {
         case deleteGameFailed, deleteGameForeverTitle, deleteGameNoTrash, deleteGameForever, deleteGameRefusedFolder, deleteGameRefusedLink, deleteGameRefusedShared, deleteGamePartly
         case trashMac, gameBusyUpdating
         case appearance, theme, accent, background, backgroundTheme, backgroundImage, backgroundVideo, chooseFile, gameArtwork
-        case motion, motionFull, motionReduced, sounds, launcherVolume, launcherVolumeDetail, language, storage, rescan, about, aboutText, toolkitVersion
+        case motion, motionFull, motionReduced, sounds, launcherVolume, launcherVolumeDetail, storage, rescan, about, aboutText, toolkitVersion
         case profileName, behaviour, hideWhilePlaying, rosettaMissing, rosettaInstall
         case settingsGroupOnline, settingsGroupPlay, settingsGroupSystem, settingsSectionSound, settingsSectionWhilePlaying, settingsSectionRecording, settingsSectionSocial, settingsSectionWindow, settingsSectionSync
         case moveToApplications, moveToApplicationsText, moveNow, later, noToolkit

@@ -5,15 +5,13 @@ import MetalKit
 import SwiftUI
 import XCTest
 
-/// The first start as it comes up, before any key: every language and every theme is on the
-/// screen, the arrows move through them and the choice is the one kept.
+/// The first start as it comes up, before any key: the theme step and the games folder step.
 @MainActor
 final class FirstStartTests: XCTestCase {
-    func fresh(_ language: Language = .english) throws -> AppModel {
+    func fresh() throws -> AppModel {
         try LauncherFixture.model(games: 1) {
             $0.onboarded = false
             $0.libraryFolders = []
-            $0.language = language
         }
     }
 
@@ -25,84 +23,27 @@ final class FirstStartTests: XCTestCase {
         return url
     }
 
-    func testTheLanguageStepFitsTheWindowWithEveryLanguage() throws {
+    func testTheThemeStepFitsTheWindow() throws {
         let model = try fresh()
-        XCTAssertGreaterThan(Language.allCases.count, 20, "the built-in languages")
+        model.onboardingStep = 0
         let host = NSHostingView(rootView: OnboardingView().environmentObject(model).environment(\.scale, 1))
         let wanted = host.fittingSize
-        XCTAssertLessThanOrEqual(wanted.width, 1600, "the step asks for more width than the window has: its cards run off the screen")
+        XCTAssertLessThanOrEqual(wanted.width, 1600, "the step asks for more width than the window has")
         XCTAssertLessThanOrEqual(wanted.height, 900)
+        XCTAssertEqual(model.onboardingStep, 0)
     }
 
-    /// The cards of every language fit the room the step has, at the window's usual size and
-    /// at its smallest.
-    func testTheLanguageCardsFitTheRoomTheyHave() {
-        for (size, scale) in [(CGSize(width: 1380, height: 430), CGFloat(1)), (CGSize(width: 938, height: 290), 0.68), (CGSize(width: 2000, height: 640), 1.45)] {
-            let grid = LanguageGrid(count: 28, size: size, scale: scale)
-            XCTAssertEqual(grid.rows, 4)
-            let columns = CGFloat(LanguageGrid.columns)
-            XCTAssertLessThanOrEqual(grid.width * columns + grid.spacing * (columns - 1), size.width + 0.01, "seven cards and their gaps fit the width")
-            XCTAssertLessThanOrEqual(grid.height * CGFloat(grid.rows) + grid.runSpacing * CGFloat(grid.rows - 1), size.height + 0.01, "the rows fit the height")
-            XCTAssertLessThanOrEqual(grid.width, 200 * scale)
-            XCTAssertLessThanOrEqual(grid.height, 96 * scale)
-            XCTAssertGreaterThan(grid.height, 40 * scale, "a card tall enough for a name")
-            XCTAssertEqual((0..<grid.rows).flatMap { Array(grid.row($0, count: 28)) }, Array(0..<28), "every language has its card, once")
-            // Past 28 languages (Polish made 29) a fifth row comes: the cards get shorter and still fit.
-            let five = LanguageGrid(count: 35, size: size, scale: scale)
-            XCTAssertEqual(five.rows, 5)
-            XCTAssertLessThanOrEqual(five.height * 5 + five.runSpacing * 4, size.height + 0.01, "five rows fit the height")
-            XCTAssertGreaterThan(five.height, 40 * scale, "a card tall enough for a name")
-        }
-        let shipped = LanguageGrid(count: Language.allCases.count, size: CGSize(width: 938, height: 290), scale: 0.68)
-        XCTAssertGreaterThan(shipped.height, 40 * 0.68, "every shipped language has a card tall enough for its name")
-        XCTAssertEqual(LanguageGrid(count: 2, size: CGSize(width: 1380, height: 430), scale: 1).rows, 1)
-        XCTAssertEqual(LanguageGrid(count: 2, size: CGSize(width: 1380, height: 430), scale: 1).height, 96, "few languages: the card at its full size")
-        XCTAssertEqual(LanguageGrid.move(.down, from: 3, count: 28), 10)
-        XCTAssertNil(LanguageGrid.move(.down, from: 24, count: 28))
-        XCTAssertNil(LanguageGrid.move(.left, from: 0, count: 28))
-        XCTAssertEqual(LanguageGrid.move(.right, from: 6, count: 28), 7, "right at a row's end goes on to the next row")
-    }
-
-    func testTheLanguageHeadingIsInTurkishCapitals() throws {
-        _ = try fresh(.turkish)
-        XCTAssertEqual(T.text(.chooseLanguage).uppercased(with: T.locale), "DİL")
-    }
-
-    func testTheThemeStepFitsTheWindow() throws {
+    func testTheFolderStepFitsTheWindow() throws {
         let model = try fresh()
         model.onboardingStep = 1
         let host = NSHostingView(rootView: OnboardingView().environmentObject(model).environment(\.scale, 1))
         XCTAssertLessThanOrEqual(host.fittingSize.width, 1600)
-    }
-
-    func testTheArrowsMoveThroughTheLanguagesAndTheChoiceIsKept() throws {
-        let model = try fresh()
-        let languages = Language.allCases
-        XCTAssertEqual(model.onboardingChoice, languages.firstIndex(of: .english), "the language it starts in is the one chosen")
-        model.onboardingChoice = 0
-        XCTAssertTrue(model.onboardingCommand(.right))
-        XCTAssertEqual(model.onboardingChoice, 1)
-        XCTAssertEqual(model.preferences.language, languages[1], "the step is drawn in the language the selection is on")
-        XCTAssertTrue(model.onboardingCommand(.down))
-        XCTAssertEqual(model.onboardingChoice, 8, "down goes a row of seven down")
-        XCTAssertEqual(model.preferences.language, languages[8])
-        XCTAssertTrue(model.onboardingCommand(.up))
-        XCTAssertEqual(model.onboardingChoice, 1)
-        XCTAssertTrue(model.onboardingCommand(.up))
-        XCTAssertEqual(model.onboardingChoice, 1, "no row above the first")
-        model.onboardingChoice = languages.count - 1
-        XCTAssertTrue(model.onboardingCommand(.down))
-        XCTAssertEqual(model.onboardingChoice, languages.count - 1, "no row under the last")
-        let turkish = try XCTUnwrap(languages.firstIndex(of: .turkish))
-        model.onboardingChoice = turkish
-        XCTAssertTrue(model.onboardingCommand(.select))
-        XCTAssertEqual(model.preferences.language, .turkish)
-        XCTAssertEqual(model.onboardingStep, 1)
+        XCTAssertLessThanOrEqual(host.fittingSize.height, 900)
     }
 
     func testTheArrowsMoveThroughTheThemesAndTheChoiceIsKept() throws {
         let model = try fresh()
-        model.onboardingStep = 1
+        XCTAssertEqual(model.onboardingStep, 0)
         XCTAssertEqual(model.onboardingChoice, model.preferences.theme.rawValue)
         model.onboardingChoice = 0
         XCTAssertTrue(model.onboardingCommand(.right))
@@ -110,9 +51,9 @@ final class FirstStartTests: XCTestCase {
         XCTAssertTrue(model.onboardingCommand(.right))
         XCTAssertTrue(model.onboardingCommand(.select))
         XCTAssertEqual(model.preferences.theme, Theme(rawValue: 2))
-        XCTAssertEqual(model.onboardingStep, 2)
+        XCTAssertEqual(model.onboardingStep, 1, "the folder step follows the theme")
         XCTAssertTrue(model.onboardingCommand(.back))
-        XCTAssertEqual(model.onboardingStep, 1)
+        XCTAssertEqual(model.onboardingStep, 0)
         XCTAssertEqual(model.onboardingChoice, 2, "back on the step, the choice is where it was left")
     }
 
@@ -149,16 +90,14 @@ final class FirstStartTests: XCTestCase {
         XCTAssertGreaterThan(card.frames, 0, "a paused card drew nothing (the selected one drew \(selected.frames) frames, window shown: \(shown))")
     }
 
-    /// The theme step as a person reaches it: the language chosen, the step coming in. Every
-    /// card's background has drawn a frame at the size the card has.
+    /// The theme step as a person reaches it: every card's background has drawn a frame at the
+    /// size the card has.
     func testEveryThemeCardHasItsPictureWhenTheStepComesUp() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device here") }
         let model = try fresh()
         let screen = try LauncherWindow(model)
         defer { screen.close() }
         XCTAssertEqual(model.onboardingStep, 0)
-        model.onboardingConfirm()
-        XCTAssertEqual(model.onboardingStep, 1)
         screen.wait(2)
         // The cards' backgrounds are the small ones: the window's own is as large as the window.
         let cards = screen.views(BackgroundView.self).filter { $0.bounds.width < 600 }
@@ -176,8 +115,7 @@ final class FirstStartTests: XCTestCase {
         XCTAssertEqual(cards.filter { !$0.isPaused }.count, 1, "the selected card moves, the others stand still")
     }
 
-    /// The four screens as they come up, in English and in Turkish, kept as pictures when
-    /// CONCORDIA_TEST_SHOTS says where.
+    /// The two screens as they come up, kept as pictures when CONCORDIA_TEST_SHOTS says where.
     func testTheFirstStartScreensDraw() throws {
         let still = BackgroundView.still(theme: .cosmic, width: 1600, height: 900, time: 200) ?? NSImage(size: NSSize(width: 16, height: 9), flipped: false) { rect in
             NSColor(calibratedRed: 0.03, green: 0.05, blue: 0.14, alpha: 1).setFill()
@@ -189,14 +127,17 @@ final class FirstStartTests: XCTestCase {
         }
         let folder = shots ?? FileManager.default.temporaryDirectory.appendingPathComponent("Elvora-first-start-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        for language in [Language.english, .turkish] {
-            let model = try fresh(language)
-            for step in 0..<2 {
-                let file = folder.appendingPathComponent("first-start-\(step == 0 ? "language" : "theme")-\(language.code).png")
-                PreviewRenderer.render(model.preferences, [], URL(fileURLWithPath: NSTemporaryDirectory()), still, file) { $0.onboardingStep = step }
-                let size = try XCTUnwrap(NSImage(contentsOf: file)?.representations.first, "no picture of step \(step) in \(language.code)")
-                XCTAssertEqual(size.pixelsWide, Int(PreviewRenderer.size.width))
-            }
+        XCTAssertEqual(AppModel.onboardingStepCount, 2)
+        let model = try fresh()
+        var screens: [Data] = []
+        for step in 0..<AppModel.onboardingStepCount {
+            let file = folder.appendingPathComponent("first-start-\(step == 0 ? "theme" : "folder").png")
+            PreviewRenderer.render(model.preferences, [], URL(fileURLWithPath: NSTemporaryDirectory()), still, file) { $0.onboardingStep = step }
+            let size = try XCTUnwrap(NSImage(contentsOf: file)?.representations.first, "no picture of step \(step)")
+            XCTAssertEqual(size.pixelsWide, Int(PreviewRenderer.size.width))
+            screens.append(try Data(contentsOf: file))
         }
+        XCTAssertNotEqual(screens[0], screens[1], "the two first-start steps must draw different screens")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("first-start-2.png").path))
     }
 }

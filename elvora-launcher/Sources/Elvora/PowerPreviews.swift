@@ -28,12 +28,6 @@ enum PowerPreviews {
         }
         render("power-settings", .pad, battery) { model in settings(model, row: "batteryCap") }
         render("power-settings-hot", .keyboard, hot) { model in settings(model, row: "powerUndo") }
-        render("power-settings-tr", .pad, battery) { model in
-            var turkish = model.preferences
-            turkish.language = .turkish
-            model.preferences = turkish
-            settings(model, row: "hotOn")
-        }
         render("power-quick", .pad, battery) { model in model.overlay = .quickMenu }
         render("power-quick-hot", .pad, hotOnBattery) { model in
             model.overlay = .quickMenu

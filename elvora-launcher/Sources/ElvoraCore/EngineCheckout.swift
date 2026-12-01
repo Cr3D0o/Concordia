@@ -420,7 +420,7 @@ public final class EngineGit: @unchecked Sendable {
         return lines.first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 
-    /// `git describe --tags --always` without its v: the release version build_launcher_app.sh
+    /// `git describe --tags --always` without its v: the release version scripts/bundle.sh
     /// gives a toolkit (0.2.29-arm, or a longer form between releases).
     public func describe(_ cancel: UnpackCancel? = nil) -> String {
         guard let result = try? run(tools.git, ["describe", "--tags", "--always"], quiet: true, cancel: cancel), result.0 == 0,

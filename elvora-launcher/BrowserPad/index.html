@@ -557,36 +557,8 @@ body.rumble .touchpad-light { opacity: 1; filter: brightness(1.4); }
       typeKicker: "The game is asking", typeTitle: "Type here", send: "Send",
       emptyConnection: "No connection",
     },
-    tr: {
-      connecting: "Bağlanıyor", pairing: "Eşleşiyor", connected: "Bağlı", reconnecting: "Yeniden bağlanıyor",
-      waiting: "Bekliyor", offline: "Çevrimdışı", ended: "Oturum bitti",
-      browserController: "Tarayıcı kumandası",
-      connectingTitle: "Elvora'ya bağlanılıyor", connectingText: "Yerel ağda Mac'in aranıyor.",
-      pairTitle: "Bu kumandaya izin ver", pairText: "Kodun Mac'inde görünenle aynı olduğuna bak, sonra orada İzin Ver'i seç.",
-      pairFoot: "Mac'inde onay bekleniyor…",
-      busyTitle: "Tüm yerler dolu", busyText: "Elvora dört oyuncu yerini de kullanıyor. Bir yer boşalınca bu sayfa katılır.",
-      busyFoot: "Boş yer bekleniyor…",
-      deniedTitle: "Kumandaya izin verilmedi", deniedText: "Elvora bu kumandayı reddetti. Yeniden sormak için Tarayıcıdan oyna'dan yeni QR kodu tara.",
-      expiredTitle: "Oturumun süresi doldu", expiredText: "Bu kumanda bağlantısı artık geçerli değil. Mac'inde Tarayıcıdan oyna'yı aç ve yeni QR kodu tara.",
-      lostTitle: "Bağlantı koptu", lostText: "Elvora yanıt vermiyor. Bu cihazın aynı Wi-Fi'da olduğuna bak, sonra yeniden dene.",
-      unavailableTitle: "Elvora kullanılamıyor", unavailableText: "Başlatıcı yanıt vermiyor. Elvora'yı aç, Tarayıcıdan oyna'yı aç, sonra yeniden dene.",
-      protocolTitle: "Elvora'yı güncelle", protocolText: "Bu kumanda ile başlatıcı aynı sürümde değil. Güncelle veya yeniden yükle, sonra yeniden tara.",
-      leftTitle: "Kumanda ayrıldı", leftText: "Tarayıcıdan oyna açıkken yeniden taramadan bağlanabilirsin.",
-      unsupportedTitle: "Tarayıcı desteklenmiyor", unsupportedText: "Bu kumanda WebSocket ve işaretçi desteği olan güncel bir tarayıcı gerektirir.",
-      reconnect: "Yeniden bağlan", tryAgain: "Yeniden dene", reload: "Yenile", cancel: "Vazgeç", disconnect: "Bağlantıyı kes",
-      connectedToast: "Bağlandı:", localFoot: "Elvora · yerel bağlantı",
-      menu: "Kumanda menüsü", menuTitle: "Elvora Pad", close: "Kapat", done: "Tamam",
-      player: "Oyuncu", haptics: "Titreşim", hapticsText: "Basınca ve oyun titreştiğinde titrer", hapticsNone: "Bu tarayıcı titreşemiyor",
-      fullscreen: "Tam ekran", fullscreenText: "Kumanda için daha fazla alan",
-      fullscreenHint: "iPhone'da tam ekran için bu sayfayı Ana Ekran'a ekle.",
-      disconnectedState: "Bağlantı kesildi", notReady: "Hazır değil",
-      typeKicker: "Oyun soruyor", typeTitle: "Buraya yaz", send: "Gönder",
-      emptyConnection: "Bağlantı yok",
-    },
   };
-  const lang = (navigator.languages || [navigator.language || "en"]).some((l) => /^tr\b/i.test(l)) ? "tr" : "en";
-  const t = (key) => (words[lang] && words[lang][key]) || words.en[key] || key;
-  document.documentElement.lang = lang;
+  const t = (key) => words.en[key] || key;
 
   // ---------- Elements ----------
   const $ = (id) => document.getElementById(id);

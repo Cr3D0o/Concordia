@@ -9,7 +9,6 @@ import XCTest
 final class CustomOptionsPanelTests: XCTestCase {
     override func setUp() {
         super.setUp()
-        T.language = .english
     }
 
     func advanced(_ model: AppModel) throws -> [PanelRow] {

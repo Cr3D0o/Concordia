@@ -12,7 +12,6 @@ struct Preferences: Codable, Equatable {
     enum Backdrop: String, Codable { case theme, image, video }
 
     var onboarded = false
-    var language = Language.english
     var theme = Theme.cosmic
     var accent: AccentColor?
     /// A made or installed theme (ThemeDesign id) in place of the built-in theme and accent.
@@ -163,15 +162,10 @@ struct Preferences: Codable, Equatable {
         return saved
     }
 
-    /// The choices of a launcher started for the first time: the launcher's language is the first
-    /// of the Mac's languages (System Settings › General › Language & Region) it has a file for,
-    /// English when it has none of them.
-    static func firstStart(preferred: [String] = Locale.preferredLanguages) -> Preferences {
+    /// The choices of a launcher started for the first time. Elvora has one language, English.
+    static func firstStart() -> Preferences {
         var preferences = Preferences()
         preferences.preferencesVersion = version
-        if let code = LanguageFiles.match(preferred, codes: Language.allCases.map(\.code)), let language = Language(rawValue: code) {
-            preferences.language = language
-        }
         return preferences
     }
 
@@ -508,6 +502,8 @@ final class AppModel: ObservableObject {
     var openLink: (URL) -> Void = { NSWorkspace.shared.open($0) }
     @Published private(set) var galleryShots: [URL] = []
     @Published var onboardingStep = 0
+    /// The first start's steps: the theme, then the games folder.
+    static let onboardingStepCount = 2
     @Published var onboardingChoices: [Int: Int] = [:]
     @Published private(set) var progress: [String: (Installer.Step, Double)] = [:]
     @Published private(set) var queue: [String] = []
@@ -961,7 +957,6 @@ final class AppModel: ObservableObject {
     }
 
     private func apply() {
-        T.language = preferences.language
         if persists { DispatchQueue.main.async { [weak self] in self?.stepPrepare() } }
         power.profiles = preferences.powerProfiles ?? PowerProfiles()
         Motion.reduced = preferences.reducedMotion || power.adjustment.dimEffects
@@ -1649,7 +1644,7 @@ final class AppModel: ObservableObject {
 
     /// The trophy texts follow the language the game runs in.
     func trophyLanguages(_ game: Game) -> [String] {
-        let number = settings(for: game).language ?? preferences.language.consoleLanguage
+        let number = settings(for: game).language ?? Language.english.consoleLanguage
         return ConsoleLanguage.tag(number).map { [$0] } ?? []
     }
 
@@ -2556,7 +2551,7 @@ final class AppModel: ObservableObject {
         let written = (try? settings.writeInputFile(to: inputFile)) != nil
         let screenshots = screenshotsFolder
         try? FileManager.default.createDirectory(at: screenshots, withIntermediateDirectories: true)
-        let launcherEnvironment = settings.environment(launcherLanguage: preferences.language.consoleLanguage, inputFile: written ? inputFile : nil, screenshots: screenshots, fonts: gameFontsFolder(), trace: trace)
+        let launcherEnvironment = settings.environment(launcherLanguage: Language.english.consoleLanguage, inputFile: written ? inputFile : nil, screenshots: screenshots, fonts: gameFontsFolder(), trace: trace)
             .merging(remote?.bridgeEnvironment ?? [:]) { _, phone in phone }
             // The update and add-ons dumped beside the game.
             .merging(GameAddons.environment(for: game)) { own, _ in own }
@@ -3325,7 +3320,7 @@ final class AppModel: ObservableObject {
             remote.publish(look)
         }
         let library = RemoteMessage.library(games: games.map(remoteGame), selected: selectedGame?.id, running: (playingGame ?? starting)?.id,
-                                            language: preferences.language.rawValue)
+                                            language: Language.english.rawValue)
         guard library != phoneLibrary else { return }
         phoneLibrary = library
         remote.publish(library)

@@ -148,6 +148,61 @@ final class XboxMetadataTests: XCTestCase {
         XCTAssertNil(try XboxReader.decode(Data("null".utf8)), "no title is a valid answer")
     }
 
+    func testAnIdentifierThatIsNotTheExpectedFormatIsRefused() {
+        let fields = "\"titleName\":\"GTA VI\",\"executable\":\"game_scarlett_master.exe\",\"path\":\"/games/GTA6/game_scarlett_master.exe\",\"imageBase\":5368709120,\"entryRva\":4096,\"imageSize\":12288,\"modules\":[]"
+        for identifier in ["XBXgarbage", "XBX1234", "XBX123456", "xbx73854", "XBX7385a"] {
+            let json = Data("{\"identifier\":\"\(identifier)\",\(fields)}".utf8)
+            XCTAssertThrowsError(try XboxReader.decode(json), identifier)
+        }
+        let valid = Data("{\"identifier\":\"XBX73854\",\(fields)}".utf8)
+        XCTAssertNoThrow(try XboxReader.decode(valid))
+    }
+
+    /// A fake `xbox-compat` that records each launch and prints `output`.
+    private func fakeTool(_ output: String, loggingTo log: URL) throws -> URL {
+        let tool = root.appendingPathComponent("xbox-compat")
+        let script = "#!/bin/sh\nprintf x >> '\(log.path)'\nprintf '%s' '\(output)'\n"
+        try Data(script.utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        return tool
+    }
+
+    func testAValidNullOrResultIsCachedAndDoesNotLaunchAgain() throws {
+        let folder = root.appendingPathComponent("ordinary-windows")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("MZ".utf8).write(to: folder.appendingPathComponent("app.exe"))
+        let log = root.appendingPathComponent("null-launches")
+        let tool = try fakeTool("null", loggingTo: log)
+        let previous = ProcessInfo.processInfo.environment["ELVORA_XBOX"]
+        setenv("ELVORA_XBOX", tool.path, 1)
+        defer {
+            if let previous { setenv("ELVORA_XBOX", previous, 1) } else { unsetenv("ELVORA_XBOX") }
+        }
+
+        XCTAssertNil(XboxReader.title(in: folder))
+        XCTAssertNil(XboxReader.title(in: folder))
+        XCTAssertEqual(try String(contentsOf: log, encoding: .utf8).count, 1,
+                       "a valid null is a cached answer, not a failed launch")
+    }
+
+    func testMalformedOutputIsNotCachedAsANull() throws {
+        let folder = root.appendingPathComponent("malformed")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("MZ".utf8).write(to: folder.appendingPathComponent("app.exe"))
+        let log = root.appendingPathComponent("malformed-launches")
+        let tool = try fakeTool("not json", loggingTo: log)
+        let previous = ProcessInfo.processInfo.environment["ELVORA_XBOX"]
+        setenv("ELVORA_XBOX", tool.path, 1)
+        defer {
+            if let previous { setenv("ELVORA_XBOX", previous, 1) } else { unsetenv("ELVORA_XBOX") }
+        }
+
+        XCTAssertNil(XboxReader.title(in: folder))
+        XCTAssertNil(XboxReader.title(in: folder))
+        XCTAssertEqual(try String(contentsOf: log, encoding: .utf8).count, 2,
+                       "a malformed answer is retried, because it is not a valid no-title result")
+    }
+
     func testLibraryListsAnXboxTitleWithoutAnEboot() throws {
         let folder = root.appendingPathComponent("GTA6")
         _ = try write(PEImage(imports: ["xgameruntime.dll"]), named: "game_scarlett_master.exe", in: folder)

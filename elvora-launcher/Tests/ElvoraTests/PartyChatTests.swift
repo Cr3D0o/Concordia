@@ -154,7 +154,7 @@ final class PartyChatTests: XCTestCase {
         XCTAssertFalse(model.partyChatFocused)
     }
 
-    func testTheNewTextsAreInEnglishAndTurkish() {
+    func testTheNewTextsAreInEnglish() {
         T.texts = T.load([T.sourceFolder])
         for key in [TChat.Key.partyChat, .partyChatPlaceholder, .partyChatEmpty, .formerMember] {
             XCTAssertNotEqual(T.string(key.rawValue), key.rawValue, key.rawValue)

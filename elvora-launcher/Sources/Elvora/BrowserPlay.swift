@@ -33,7 +33,7 @@ final class BrowserPlay: ObservableObject {
     /// After the last browser leaves, how long the server stays up for it to come back.
     static let grace: TimeInterval = 120
 
-    /// The page every launcher build carries (build_launcher_app.sh), else the source tree's.
+    /// The page every launcher build carries (scripts/bundle.sh), else the source tree's.
     static var page: Data? {
         if let bundled = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "browser-pad"), let data = try? Data(contentsOf: bundled) { return data }
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../BrowserPad/index.html").standardized

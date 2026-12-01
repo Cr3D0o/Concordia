@@ -1,8 +1,9 @@
 import ElvoraCore
 import SwiftUI
 
-/// First start: language, one of the three themes, then the games folder. The first profile is
-/// local; Elvora has no account or sign-in.
+/// First start: one of the themes, then the games folder. Elvora has one language,
+/// English. The first profile is local; Elvora has no account or sign-in. The two steps are
+/// `AppModel.onboardingStepCount` for the view, the previews and the tests.
 struct OnboardingView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
@@ -24,19 +25,18 @@ struct OnboardingView: View {
             }
             .padding(.bottom, 34 * scale)
             HStack(spacing: 10 * scale) {
-                ForEach(0..<3) { step in
+                ForEach(0..<AppModel.onboardingStepCount) { step in
                     Capsule()
                         .fill(Color.white.opacity(step <= model.onboardingStep ? 0.95 : 0.22))
                         .frame(width: step == model.onboardingStep ? 46 * scale : 18 * scale, height: 5 * scale)
                 }
             }
             .animation(Motion.layout, value: model.onboardingStep)
-            .spokenStatus(T.format(.onboardingStep, model.onboardingStep + 1, 3))
+            .spokenStatus(T.format(.onboardingStep, model.onboardingStep + 1, AppModel.onboardingStepCount))
             .padding(.bottom, 54 * scale)
             Group {
                 switch model.onboardingStep {
-                case 0: LanguageStep()
-                case 1: ThemeStep()
+                case 0: ThemeStep()
                 default: FolderStep()
                 }
             }
@@ -69,103 +69,6 @@ private struct StepTitle: View {
             Text(title).font(.display(54 * scale, .light)).foregroundStyle(.white)
             Text(subtitle).font(.display(19 * scale)).foregroundStyle(.white.opacity(0.7)).frame(maxWidth: 720 * scale, alignment: .leading)
         }
-    }
-}
-
-/// The language cards' rows: `columns` to a row (the step's arrows move along them), each card
-/// as wide and as tall as the space lets it be, up to 200 by 96, as on Windows and Linux.
-struct LanguageGrid: Equatable {
-    static let columns = 7
-
-    let rows: Int
-    let spacing: CGFloat
-    let runSpacing: CGFloat
-    let width: CGFloat
-    let height: CGFloat
-    let padding: CGFloat
-    /// A short card leaves the code out: the name is what a person looks for.
-    let withCode: Bool
-
-    init(count: Int, size: CGSize, scale: CGFloat) {
-        let columns = CGFloat(LanguageGrid.columns)
-        rows = max(1, (count + LanguageGrid.columns - 1) / LanguageGrid.columns)
-        spacing = 20 * scale
-        runSpacing = 18 * scale
-        width = max(0, min(200 * scale, (size.width - spacing * (columns - 1)) / columns))
-        // Room under the last row, so it does not run into the hint bar.
-        let room = size.height - 28 * scale
-        height = max(0, min(96 * scale, (room - runSpacing * CGFloat(rows - 1)) / CGFloat(rows)))
-        padding = (height >= 96 * scale ? 18 : 12) * scale
-        withCode = height >= 80 * scale
-    }
-
-    /// The cards of one row, by their place in the list.
-    func row(_ row: Int, count: Int) -> Range<Int> {
-        let first = min(count, row * LanguageGrid.columns)
-        return first..<min(count, first + LanguageGrid.columns)
-    }
-
-    /// Where an arrow takes the selection from `choice`; nil where there is nothing that way.
-    static func move(_ command: Command, from choice: Int, count: Int) -> Int? {
-        let next: Int
-        switch command {
-        case .left: next = choice - 1
-        case .right: next = choice + 1
-        case .up: next = choice - columns
-        case .down: next = choice + columns
-        default: return nil
-        }
-        return next >= 0 && next < count ? next : nil
-    }
-}
-
-private struct LanguageStep: View {
-    @EnvironmentObject private var model: AppModel
-    @Environment(\.scale) private var scale
-
-    var body: some View {
-        let languages = Language.allCases
-        VStack(alignment: .leading, spacing: 46 * scale) {
-            StepTitle(title: T.text(.welcome), subtitle: T.text(.welcomeSubtitle))
-            VStack(alignment: .leading, spacing: 16 * scale) {
-                // In the language's own capitals (Turkish DİL, not DIL).
-                Text(T.text(.chooseLanguage).uppercased(with: T.locale)).font(.display(14 * scale, .semibold)).tracking(0.8).foregroundStyle(.white.opacity(0.55))
-                // The cards share the space the step has: every language is on the screen at once.
-                GeometryReader { proxy in
-                    let grid = LanguageGrid(count: languages.count, size: proxy.size, scale: scale)
-                    VStack(alignment: .leading, spacing: grid.runSpacing) {
-                        ForEach(0..<grid.rows, id: \.self) { row in
-                            HStack(spacing: grid.spacing) {
-                                ForEach(Array(grid.row(row, count: languages.count)), id: \.self) { index in
-                                    card(languages[index], index, grid)
-                                }
-                            }
-                        }
-                    }
-                    .animation(Motion.focus, value: model.onboardingChoice)
-                }
-            }
-        }
-    }
-
-    private func card(_ language: Language, _ index: Int, _ grid: LanguageGrid) -> some View {
-        let focused = model.onboardingChoice == index
-        return VStack(alignment: .leading, spacing: 6 * scale) {
-            if grid.withCode { Text(language.code.uppercased()).font(.display(13 * scale, .bold)).opacity(0.6).lineLimit(1) }
-            // A long name (Bahasa Indonesia) is drawn smaller, never cut off.
-            Text(language.displayName).font(.display(22 * scale, .medium)).lineLimit(1).minimumScaleFactor(0.5)
-        }
-        .foregroundStyle(focused ? Color.black : .white)
-        .padding(grid.padding)
-        .frame(width: grid.width, height: grid.height, alignment: .bottomLeading)
-        .background(FocusFill(RoundedRectangle(cornerRadius: 20 * scale, style: .continuous), focused: focused, idle: Color.white.opacity(0.1)))
-        .overlay(RoundedRectangle(cornerRadius: 20 * scale, style: .continuous).strokeBorder(Color.white.opacity(focused ? 0 : 0.14)))
-        .scaleEffect(focused ? 1.04 : 1)
-        .shadow(color: .white.opacity(focused ? 0.3 : 0), radius: 20 * scale)
-        .zIndex(focused ? 1 : 0)
-        .contentShape(Rectangle())
-        .onTapGesture { model.onboardingChoice = index; model.onboardingConfirm() }
-        .spokenButton(language.displayName, selected: focused) { model.onboardingChoice = index; model.onboardingConfirm() }
     }
 }
 
@@ -278,19 +181,17 @@ extension AppModel {
 
     private func defaultChoice(_ step: Int) -> Int {
         switch step {
-        case 0: return Language.allCases.firstIndex(of: preferences.language) ?? 0
-        case 1: return preferences.theme.rawValue
+        case 0: return preferences.theme.rawValue
         default: return preferences.libraryFolders.isEmpty ? 0 : 1
         }
     }
 
     func onboardingCommand(_ command: Command) -> Bool {
-        let count = onboardingStep == 0 ? Language.allCases.count : onboardingStep == 1 ? Theme.allCases.count : (preferences.libraryFolders.isEmpty ? 1 : 2)
+        let count = onboardingStep == 0 ? Theme.allCases.count : (preferences.libraryFolders.isEmpty ? 1 : 2)
         switch command {
-        case .left, .right, .up, .down:
-            // The languages are rows of cards: up and down move a row there, and nowhere else.
-            guard onboardingStep == 0 || command == .left || command == .right else { break }
-            if let next = LanguageGrid.move(command, from: onboardingChoice, count: count) { onboardingChoice = next; previewChoice(); Sounds.shared.play(.move) }
+        case .left, .right:
+            let next = onboardingChoice + (command == .right ? 1 : -1)
+            if next >= 0 && next < count { onboardingChoice = next; previewChoice(); Sounds.shared.play(.move) }
         case .select:
             onboardingConfirm()
         case .back:
@@ -301,21 +202,17 @@ extension AppModel {
         return true
     }
 
-    /// The language and theme steps show their choice at once.
+    /// The theme step shows its choice at once.
     private func previewChoice() {
-        if onboardingStep == 0 { preferences.language = Language.allCases[onboardingChoice] }
-        if onboardingStep == 1 { preferences.theme = Theme(rawValue: onboardingChoice) ?? .cosmic }
+        if onboardingStep == 0 { preferences.theme = Theme(rawValue: onboardingChoice) ?? .cosmic }
     }
 
     func onboardingConfirm() {
         switch onboardingStep {
         case 0:
-            preferences.language = Language.allCases[onboardingChoice]
-            advance()
-        case 1:
             preferences.theme = Theme(rawValue: onboardingChoice) ?? .cosmic
             advance()
-        case 2:
+        case 1:
             if onboardingChoice == 1 && !preferences.libraryFolders.isEmpty {
                 if !preferences.onboarded && !profiles.book.profiles.isEmpty {
                     finishOnboarding()

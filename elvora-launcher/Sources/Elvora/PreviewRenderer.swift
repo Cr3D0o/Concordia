@@ -65,8 +65,6 @@ enum PreviewRenderer {
         preferences.libraryFolders = [root.path]
         preferences.sounds = false
         preferences.profileName = "Robin"
-        // CONCORDIA_PREVIEW_LANGUAGE=tr draws the screens in Turkish.
-        preferences.language = ProcessInfo.processInfo.environment["CONCORDIA_PREVIEW_LANGUAGE"].flatMap(Language.init(rawValue:)) ?? .english
         // CONCORDIA_PREVIEW_SCREENSHOTS=<folder> is where the gallery looks.
         if let shots = ProcessInfo.processInfo.environment["CONCORDIA_PREVIEW_SCREENSHOTS"] { preferences.screenshotsFolder = shots }
 
@@ -574,9 +572,14 @@ enum PreviewRenderer {
         var fresh = preferences
         fresh.onboarded = false
         fresh.libraryFolders = []
-        for step in 0..<3 {
-            if step == 2 { fresh.libraryFolders = [root.path] }
-            render(fresh, step == 2 ? found : [], root, still, output.appendingPathComponent("onboarding\(step).png")) { model in model.onboardingStep = step }
+        // The first start has two steps: the theme, then the games folder. The folder step shows
+        // the games once one is picked.
+        for name in ["onboarding2.png", "onboarding3.png", "onboarding3-pad.png"] {
+            try? FileManager.default.removeItem(at: output.appendingPathComponent(name))
+        }
+        for step in 0..<AppModel.onboardingStepCount {
+            if step == 1 { fresh.libraryFolders = [root.path] }
+            render(fresh, step == 1 ? found : [], root, still, output.appendingPathComponent("onboarding\(step).png")) { model in model.onboardingStep = step }
         }
         SocialPreviews.run(preferences, found, root, still, output)
         DiscoverPreviews.run(preferences, found, root, still, output)
