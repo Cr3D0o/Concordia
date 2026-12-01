@@ -24,7 +24,7 @@ public struct GameArchive: Hashable, Sendable {
     public var partial: URL { GameArchives.partial(for: folder) }
 
     /// A game packed in one .ffpfsc file rather than a zip.
-    public var isFfpfsc: Bool { Ffpfsc.matches(url) }
+    public var isFfpfsc: Bool { url.pathExtension.lowercased() == "ffpfsc" }
 }
 
 /// What a zip holds, read from its list of files (not their contents, but a param.json).
@@ -74,6 +74,16 @@ public struct ArchiveError: LocalizedError, Equatable {
     public let message: String
     public init(_ message: String) { self.message = message }
     public var errorDescription: String? { message }
+}
+
+/// Why a .ffpfsc is not unpacked though it reads as one: the two the launcher can say for sure,
+/// unlike a file that is damaged or still being copied.
+public enum ArchiveProblem: String, Sendable, Equatable {
+    /// Its PFSC blocks are compressed. ElvoraDevKit's packager never writes those, other tools do.
+    case compressed
+    /// A layout the launcher does not read: signed, encrypted, 64-bit inodes, or any other than
+    /// the one ElvoraDevKit's FfpfscPackager writes.
+    case unsupported
 }
 
 /// A stop asked for from the interface while a job runs on another thread.

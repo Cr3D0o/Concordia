@@ -435,12 +435,4 @@ final class FfpfscTests: XCTestCase {
         XCTAssertTrue(plan.looksLikeGame)
     }
 
-    func testIconLimits() {
-        var picture: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13] + Array("IHDR".utf8) + [0, 0, 0x20, 0, 0, 0, 0x20, 0, 8, 6, 0, 0, 0]
-        XCTAssertFalse(Ffpfsc.isReasonablePNG(picture), "8192 x 8192 is too large to decode for an icon")
-        picture[18] = 0
-        picture[22] = 0
-        XCTAssertTrue(Ffpfsc.isReasonablePNG(picture))
-        XCTAssertFalse(Ffpfsc.isReasonablePNG(Array(picture.prefix(20))))
-    }
 }

@@ -36,8 +36,7 @@ final class ThemeMusic {
     func play(_ game: Game?, fallback: URL? = nil) {
         let song: (id: String, url: URL, atrac9: Bool)?
         if let game, let music = game.music {
-            // A disc's song is a file AVFoundation reads (retro.json's music), not a dump's ATRAC9.
-            song = (game.id, music, game.retro == nil)
+            song = (game.id, music, true)
         } else {
             song = fallback.map { ("theme:" + $0.path, $0, false) }
         }

@@ -35,6 +35,8 @@ struct PanelRow: Identifiable {
     var pictureAspect: Double?
     /// The detail is advice to read whole (the controller troubleshooter): no line limit.
     var wraps = false
+    /// The detail is a report whose columns line up only in a monospaced face (the Xbox preflight).
+    var monospaced = false
     /// What △ does on this row, with the hint saying so (a Hub theme: Wear on my profile).
     var option: Option?
     /// A stepper's value that goes round, as degrees do: past one end it comes back at the other.
@@ -137,6 +139,7 @@ extension AppModel {
         case .cloudStorage: return [PanelCategory(id: "cloud", title: TCloud.text(.storageTitle), symbol: "externaldrive.badge.icloud", rows: cloudStorageRows())]
         case .compat: return [PanelCategory(id: "compat", title: compatTitle, symbol: "person.3.sequence", rows: compatRows())]
         case .crashReport: return [PanelCategory(id: "report", title: TC.text(.reportKicker), symbol: "stethoscope", rows: crashReportRows())]
+        case .xboxReport: return selectedGame.map { _ in [PanelCategory(id: "xbox", title: T.text(.xboxTitle), symbol: "xbox.logo", rows: xboxReportRows())] } ?? []
         case .findPlayers: return findPlayersCategories()
         case .gameHub: return hubCategories()
         case .lfgPost: return [PanelCategory(id: "post", title: FP.text(.findPlayers), symbol: "plus.bubble", rows: lfgPostRows())]
@@ -179,6 +182,36 @@ extension AppModel {
         case .gameFiles: return [PanelCategory(id: "files", title: gameFilesTitle, symbol: "archivebox", rows: gameFilesRows())]
         default: return []
         }
+    }
+
+    /// The bundled `xbox-compat`'s report on the selected Xbox title, with a copy button and a
+    /// retry. Read-only: the preflight never maps, patches or starts the image.
+    func xboxReportRows() -> [PanelRow] {
+        guard let report = xboxReport else { return [] }
+        let body: String
+        if let text = report.text {
+            body = text
+        } else if let failure = report.failure {
+            body = failure
+        } else {
+            body = "…"
+        }
+        var rows: [PanelRow] = [
+            PanelRow(id: "xbox-report", title: T.text(.xboxTitle),
+                     detail: T.text(.xboxNotSupported) + "\n\n" + body,
+                     symbol: report.isReading ? "hourglass" : (report.failure == nil ? "xbox.logo" : "exclamationmark.triangle"),
+                     kind: .info(""), wraps: true, monospaced: true),
+        ]
+        // Retry stays on row 1 while the report arrives, so the focus does not jump.
+        if let game = selectedGame {
+            rows.append(PanelRow(id: "xbox-retry", title: T.text(.retry), symbol: "arrow.clockwise",
+                                 kind: .action(destructive: false) { [weak self] in self?.readXboxReport(game) }))
+        }
+        if report.text != nil {
+            rows.append(PanelRow(id: "xbox-copy", title: TC.text(.reportCopy), symbol: "doc.on.doc",
+                                 kind: .action(destructive: false) { [weak self] in self?.copyXboxReport() }))
+        }
+        return rows
     }
 
     /// The no-space panel: how much the unlock needs and what is free, and the ways out.
@@ -320,8 +353,6 @@ extension AppModel {
             }),
             PanelRow(id: "prepare", title: TPrep.text(.prepareNewGames), detail: TPrep.text(.prepareNewGamesDetail), symbol: "arrow.down.circle",
                      kind: .toggle(preparesNewGames) { [weak self] value in self?.preferences.prepareNewGames = value ? nil : false }),
-            // Emulator games, the library's last row, as on Windows and Linux.
-            retroLibraryRow(),
         ]
 
         // The name and picture are the profile's: Settings → Profiles.
@@ -417,7 +448,7 @@ extension AppModel {
         about.append(PanelRow(id: "checkForUpdates", title: T.text(.checkForUpdatesNow), detail: TU.checkLine(updateState),
                               symbol: "arrow.triangle.2.circlepath", kind: .action(destructive: false) { [weak self] in self?.checkForUpdatesNow() }))
         about += [
-            PanelRow(id: "toolkit", title: T.text(.toolkitVersion), kind: .info(builtInToolkit.map { Toolkit.shortVersion($0.version) } ?? "—")),
+            PanelRow(id: "toolkit", title: T.text(.toolkitVersion), kind: .info(defaultToolkit.map { Toolkit.shortVersion($0.version) } ?? "—")),
             PanelRow(id: "author", title: T.text(.madeBy), kind: .info("Credo")),
             PanelRow(id: "github", title: "GitHub", detail: "github.com/Cr3D0o", symbol: "chevron.left.forwardslash.chevron.right", kind: .action(destructive: false) {
                 NSWorkspace.shared.open(URL(string: "https://github.com/Cr3D0o")!)
@@ -479,18 +510,10 @@ extension AppModel {
             PanelCategory(id: "advanced", title: T.text(.advanced), symbol: "wrench.and.screwdriver", rows: advanced, group: groupSystem),
             PanelCategory(id: "about", title: T.text(.about), symbol: "info.circle", rows: about),
         ]
-        // Settings › Emulators while Emulator games is on, among the play settings.
-        if listsRetroGames {
-            var emulators = standaloneEmulatorSettings()
-            emulators.group = groupPlay
-            categories.insert(emulators, at: categories.firstIndex { $0.id == "appearance" } ?? categories.count)
-        }
         return categories
     }
 
     private func gameRows(_ game: Game) -> [PanelRow] {
-        // A disc has its emulator and its log, nothing of a PS5 game's.
-        if let disc = game.retro { return retroGameRows(game, disc) }
         let settings = settings(for: game)
         // The game playing can be broadcast from here (BroadcastPanel.swift).
         var rows: [PanelRow] = broadcastGameRows(game)
@@ -574,8 +597,8 @@ extension AppModel {
         // or is being unlocked the row says why not.
         rows.append(PanelRow(id: "deleteGame", title: T.text(.deleteGame), detail: deleteBlock(game) ?? T.text(.deleteGameDetail), symbol: "xmark.bin",
                              kind: .action(destructive: true) { [weak self] in self?.askDeleteGame(game) }))
-        // A failed unlock's error first: the end of it, as Update from Git shows its own; all of it
-        // goes to the clipboard, as on Windows and Linux.
+        // A failed unlock's error first: the end of it; all of it goes to the clipboard, as on
+        // Windows and Linux.
         if let failure = failures[game.id] {
             let lines = failure.split(whereSeparator: \.isNewline).suffix(2).map { $0.trimmingCharacters(in: .whitespaces) }
             rows.insert(PanelRow(id: "unlockError", title: TC.text(.unlockError), detail: (lines + [TC.text(.unlockErrorCopy)]).joined(separator: " · "), symbol: "exclamationmark.triangle",
@@ -607,8 +630,7 @@ extension AppModel {
         let changes = settings(for: game).controls ?? [:]
         // The game's own actions, when its files name them, under each button.
         let actions = gameControls[game.id] ?? [:]
-        // A disc in the emulator host has no gyro: its keys only.
-        var rows = game.retro == nil ? gyroRows(game) : []
+        var rows = gyroRows(game)
         rows.append(PanelRow(id: "hint", title: T.text(.controlsHint), detail: actions.isEmpty ? nil : T.text(.controlsFromGame), kind: .info("")))
         for action in PadAction.allCases {
             rows.append(PanelRow(id: action.rawValue, title: action.title, detail: actions[action]?.joined(separator: " · "), symbol: action.symbol,
@@ -1549,7 +1571,7 @@ struct RowView: View {
                     .foregroundStyle(destructive && !focused ? Color(red: 1, green: 0.6, blue: 0.55) : foreground.opacity(row.focusable ? 1 : 0.62))
                     .fixedSize(horizontal: false, vertical: true)
                 if let detail = row.detail {
-                    Text(detail).font(.display(13 * scale)).foregroundStyle(foreground.opacity(0.55)).lineLimit(row.wraps ? nil : 2).truncationMode(.middle)
+                    Text(detail).font(row.monospaced ? .system(size: 12 * scale, design: .monospaced) : .display(13 * scale)).foregroundStyle(foreground.opacity(0.55)).lineLimit(row.wraps ? nil : 2).truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: row.wraps)
                         .fixedSize(horizontal: false, vertical: true)
                 }

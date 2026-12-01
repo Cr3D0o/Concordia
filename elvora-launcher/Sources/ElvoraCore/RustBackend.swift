@@ -56,7 +56,8 @@ public enum RustBackend {
 
     private struct Said {
         let status: Int32
-        let output: String
+        /// Raw stdout: a JSON listing or an entry's extracted bytes.
+        let output: Data
         let error: String
     }
 
@@ -132,7 +133,7 @@ public enum RustBackend {
         let status = process.terminationStatus
         if status == 3 { throw Cancelled() }
         return Said(status: status,
-                    output: String(decoding: data, as: UTF8.self),
+                    output: data,
                     error: said.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
@@ -160,8 +161,7 @@ public enum RustBackend {
         let picture = FileManager.default.fileExists(atPath: icon.path) ? (try? Data(contentsOf: icon)) : nil
         try? FileManager.default.removeItem(at: icon)
         guard said.status == 0 else { throw failed(said) }
-        guard let data = said.output.data(using: .utf8),
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        guard let object = (try? JSONSerialization.jsonObject(with: said.output)) as? [String: Any] else {
             throw Failure("the Rust conversion backend said nothing it could read")
         }
         let size: Int64 = (object["size"] as? NSNumber)?.int64Value ?? 0
@@ -187,8 +187,7 @@ public enum RustBackend {
     public static func applyPatches(_ patches: URL, to eboot: URL) throws -> [(String, String)] {
         let said = try run(["apply-patches", patches.path, eboot.path])
         guard said.status == 0 else { throw failed(said) }
-        guard let data = said.output.data(using: .utf8),
-              let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String]] else {
+        guard let list = (try? JSONSerialization.jsonObject(with: said.output)) as? [[String]] else {
             throw Failure("the Rust conversion backend said nothing it could read")
         }
         return list.compactMap { pair in pair.count == 2 ? (pair[0], pair[1]) : nil }
@@ -198,8 +197,7 @@ public enum RustBackend {
     public static func resolutionOffsets(_ patches: URL, in eboot: URL) throws -> (width: Int, height: Int)? {
         let said = try run(["resolution-offsets", patches.path, eboot.path])
         guard said.status == 0 else { throw failed(said) }
-        guard let data = said.output.data(using: .utf8),
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        guard let object = (try? JSONSerialization.jsonObject(with: said.output)) as? [String: Any],
               let width = (object["width"] as? NSNumber)?.intValue,
               let height = (object["height"] as? NSNumber)?.intValue else {
             return nil
@@ -211,5 +209,20 @@ public enum RustBackend {
     public static func writeResolution(_ resolution: String, patches: URL, to eboot: URL) throws {
         let said = try run(["write-resolution", patches.path, eboot.path, resolution])
         guard said.status == 0 else { throw failed(said) }
+    }
+
+    /// The pak's version, mount point and entry paths, as JSON from `pak-list`.
+    public static func pakList(_ url: URL) throws -> Data {
+        let said = try run(["pak-list", url.path])
+        guard said.status == 0 else { throw failed(said) }
+        return said.output
+    }
+
+    /// One entry's extracted bytes from `pak-read`. The Rust codec bounds the read by the file's
+    /// declared entry size, so a malformed pak cannot make this allocate without limit.
+    public static func pakRead(_ url: URL, path: String) throws -> Data {
+        let said = try run(["pak-read", url.path, "--path", path])
+        guard said.status == 0 else { throw failed(said) }
+        return said.output
     }
 }

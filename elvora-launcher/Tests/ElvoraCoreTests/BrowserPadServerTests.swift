@@ -188,7 +188,9 @@ final class BrowserPadServerTests: XCTestCase {
         let pageLoad = RawBrowser.get(port, "/", headers: ["Cookie": cookie])
         XCTAssertEqual(pageLoad.status, 200)
         XCTAssertEqual(pageLoad.body, page)
-        XCTAssertTrue(pageLoad.headers["content-security-policy"]?.contains("connect-src ws://127.0.0.1:\(port)") ?? false)
+        let csp = try XCTUnwrap(pageLoad.headers["content-security-policy"])
+        XCTAssertTrue(csp.contains("connect-src 'self' ws://127.0.0.1:\(port)"), csp)
+        XCTAssertTrue(csp.contains("wss://127.0.0.1:\(port)"), "a secure reverse proxy can use wss")
         XCTAssertEqual(pageLoad.headers["referrer-policy"], "no-referrer")
 
         let browser = try joined(cookie)
@@ -227,6 +229,19 @@ final class BrowserPadServerTests: XCTestCase {
         XCTAssertEqual(out["big"] as? Int, 180)
         XCTAssertEqual(out["rgb"] as? String, "#0060ff")
 
+        // Quiet page, held keys: at least one keep-alive repeats the pad before it lets go. The
+        // 150 ms tick and 220 ms cadence make the exact count timing-dependent, so require the
+        // guaranteed repeat rather than a particular number of them.
+        var repeats = 0
+        var released = false
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, !released {
+            guard let got = game.receive(), RemotePacket.inputSession(got) != nil else { continue }
+            if got[32] == 0 && got[33] == 0 { released = true } else { repeats += 1 }
+        }
+        XCTAssertGreaterThanOrEqual(repeats, 1)
+        XCTAssertTrue(released, "a page gone quiet lets the buttons go")
+
         // PS and Create are the launcher's, as on the phone app.
         browser.send(#"{"t":"btn","n":"ps"}"#)
         browser.send(#"{"t":"btn","n":"create"}"#)
@@ -237,17 +252,6 @@ final class BrowserPadServerTests: XCTestCase {
         }
         wait(for: [heard], timeout: 3)
         XCTAssertEqual(log.requests, [.home, .command(name: "capture")])
-
-        // Quiet page, held keys: the keep-alive repeats the pad, then lets go.
-        var repeats = 0
-        var released = false
-        let deadline = Date().addingTimeInterval(1.5)
-        while Date() < deadline, !released {
-            guard let got = game.receive(), RemotePacket.inputSession(got) != nil else { continue }
-            if got[32] == 0 && got[33] == 0 { released = true } else { repeats += 1 }
-        }
-        XCTAssertGreaterThanOrEqual(repeats, 2)
-        XCTAssertTrue(released, "a page gone quiet lets the buttons go")
 
         browser.send(#"{"t":"ping","at":123.5}"#)
         XCTAssertEqual(try XCTUnwrap(browser.next("pong"))["at"] as? Double, 123.5)
@@ -395,14 +399,15 @@ final class BrowserPadPageTests: XCTestCase {
     func testThePageSpeaksTheServersProtocol() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../BrowserPad/index.html").standardized
         let page = try String(contentsOf: file, encoding: .utf8)
-        XCTAssertTrue(page.contains(#"<meta name="elvora-browser-pad" content="1">"#))
+        XCTAssertTrue(page.contains(#"<meta name="elvora-browser-pad" content="2">"#))
         for sent in [#"t: "pad""#, #"t: "btn""#, #"t: "ping""#, #"t: "lat""#] { XCTAssertTrue(page.contains(sent), sent) }
         for heard in ["\"wait\"", "\"pairing\"", "\"busy\"", "\"welcome\"", "\"rejected\"", "\"out\"", "\"player\"", "\"look\"", "\"pong\""] {
             XCTAssertTrue(page.contains("case \(heard)"), heard)
         }
-        XCTAssertTrue(page.contains("ws://${location.host}/ws"))
+        XCTAssertTrue(page.contains("new WebSocket(`${scheme}://${location.host}/ws`)"))
+        XCTAssertTrue(page.contains(#"const scheme = location.protocol === "https:" ? "wss" : "ws""#))
         XCTAssertFalse(page.contains("https://"), "no outside requests")
-        XCTAssertLessThan(page.utf8.count, 64 * 1024)
+        XCTAssertLessThan(page.utf8.count, 128 * 1024, "the controller page stays a single self-contained file")
     }
 
     /// Turned to landscape, the page goes full screen with the next finished touch: a browser takes
@@ -410,12 +415,13 @@ final class BrowserPadPageTests: XCTestCase {
     func testLandscapeGoesFullScreenOnTheNextTouch() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../BrowserPad/index.html").standardized
         let page = try String(contentsOf: file, encoding: .utf8)
-        XCTAssertTrue(page.contains(#"stage.addEventListener("pointerup", fullscreenOnTouch)"#))
+        XCTAssertTrue(page.contains(#"pad.addEventListener("pointerup", fullscreenOnTouch)"#))
         let down = try XCTUnwrap(page.range(of: "function down(event)"))
         let move = try XCTUnwrap(page.range(of: "function move(event)"))
         XCTAssertFalse(page[down.lowerBound..<move.lowerBound].contains("ullscreen"), "pointerdown gives no user activation on a touch screen")
         XCTAssertTrue(page.contains(#"matchMedia("(orientation: landscape)")"#))
-        XCTAssertTrue(page.contains("goFullscreen().catch(() => { fullscreenWanted = true; })"))
+        XCTAssertTrue(page.contains("goFullscreen().catch(() => { fullscreenWanted = true; fullscreenTried = false; })"))
+        XCTAssertTrue(page.contains(#"event.pointerType === "mouse""#), "a desktop click does not take the screen")
         XCTAssertFalse(page.contains("Android/i.test"), "any browser that has the Fullscreen API")
     }
 }

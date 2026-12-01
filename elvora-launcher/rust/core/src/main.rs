@@ -10,8 +10,10 @@ mod paths;
 mod pfs;
 mod zipfmt;
 
+use elvora_codecs::pak::Pak;
 use std::env;
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -23,7 +25,9 @@ fn usage() -> ExitCode {
          elvora-backend unpack <archive> <folder>\n       \
          elvora-backend apply-patches <patches.json> <eboot>\n       \
          elvora-backend resolution-offsets <patches.json> <eboot>\n       \
-         elvora-backend write-resolution <patches.json> <eboot> <WIDTHxHEIGHT>"
+         elvora-backend write-resolution <patches.json> <eboot> <WIDTHxHEIGHT>\n       \
+         elvora-backend pak-list <archive.pak>\n       \
+         elvora-backend pak-read <archive.pak> --path <entry> | --suffix <suffix>"
     );
     ExitCode::from(2)
 }
@@ -83,6 +87,57 @@ fn unpack(path: &Path, dest: &Path) -> ExitCode {
     }
 }
 
+/// The archive's version, mount point and paths as one JSON object. Errors go to stderr so a
+/// caller never mistakes a partial listing for a valid one.
+fn pak_list(path: &Path) -> ExitCode {
+    match Pak::open(path).and_then(|pak| {
+        let info = pak.info();
+        serde_json::to_string(&serde_json::json!({
+            "version": info.version,
+            "mount": info.mount,
+            "paths": info.paths,
+        }))
+        .map_err(|error| elvora_codecs::pak::Error::from(io::Error::other(error)))
+    }) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("elvora-backend: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn pak_read(path: &Path, selector: &str, suffix: bool) -> ExitCode {
+    let read = Pak::open(path).and_then(|mut pak| {
+        if suffix {
+            pak.file_ending_with(selector)?.ok_or_else(|| {
+                elvora_codecs::pak::Error::from(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no entry ends with {selector}"),
+                ))
+            })
+        } else {
+            pak.file(selector)
+        }
+    });
+    match read {
+        Ok(bytes) => match io::stdout().write_all(&bytes) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("elvora-backend: cannot write the extracted file: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(error) => {
+            eprintln!("elvora-backend: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
     let at = |index: usize| PathBuf::from(&arguments[index]);
@@ -126,6 +181,13 @@ fn main() -> ExitCode {
         [command, input] if command == "plan" => plan(&at(1), None),
         [command, input, icon] if command == "plan" => plan(&at(1), Some(&at(2))),
         [command, input, dest] if command == "unpack" => unpack(&at(1), &at(2)),
+        [command, input] if command == "pak-list" => pak_list(&at(1)),
+        [command, input, flag, value] if command == "pak-read" && flag == "--path" => {
+            pak_read(&at(1), value, false)
+        }
+        [command, input, flag, value] if command == "pak-read" && flag == "--suffix" => {
+            pak_read(&at(1), value, true)
+        }
         [command, patches, eboot] if command == "apply-patches" => {
             match macho::apply(&at(1), &at(2)) {
                 Ok(results) => {

@@ -9,7 +9,7 @@
 One native macOS launcher, with its clean-room Rust engine and read-only Xbox tools built in.
 
 [![Latest release](https://img.shields.io/github/v/release/Cr3D0o/Elvora?style=flat-square&label=release&color=6D28D9)](https://github.com/Cr3D0o/Elvora/releases/latest)
-[![License](https://img.shields.io/github/license/Cr3D0o/Elvora?style=flat-square&color=2563EB)](LICENSE)
+[![License](https://img.shields.io/badge/license-source--available-2563EB?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-111111?style=flat-square&logo=apple)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-stable-B7410E?style=flat-square&logo=rust&logoColor=white)](elvora-launcher/rust)
@@ -35,9 +35,9 @@ downloads: they are Rust crates in the launcher's workspace, built by the launch
 | --- | --- | --- |
 | 🖥 | **[Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
 | ⚙️ | **ARCANE engine**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. |
-| 🔎 | **Xbox tools**, built in | Read-only identification, decoding and extraction of Xbox files, including a compatibility preflight for Xbox Series dumps. |
+| 🔎 | **Xbox tools**, built in | Read-only identification, decoding and extraction of Xbox files, including the compatibility preflight the launcher runs on an Xbox Series title. |
 
-Everything is native: no Electron, no Windows runtime, no downloaded C++ emulator.
+Everything is native: no Electron, no Windows runtime, and no external runtime downloaded at launch.
 
 ## Current status
 
@@ -45,12 +45,13 @@ Everything is native: no Electron, no Windows runtime, no downloaded C++ emulato
 | --- | --- |
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
 | ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads, a unified guest heap and a growing x86-64 interpreter run under tests. D3D12.X device objects, RDNA decoding, AVX and the full GDK surface are not implemented. |
-| Xbox tools | **Working.** Read-only reports, archive carving, mesh decoding and PE memory plans. They never modify a game file. |
+| Xbox tools | **Working.** Read-only reports, archive carving, mesh decoding and PE memory plans; the launcher runs the compatibility preflight on an Xbox title and shows its report. They never modify a game file. |
 | Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
 
 The launcher's unlock pipeline uses a relinker/kernel toolkit that is not bundled in this
-repository. `Settings → Engine` lists **ARCANE** as the engine; the engine is built and shipped
-with the app, but it is not yet wired into that unlock path.
+repository. `Settings → Engine` lists **ARCANE** as the engine and the unlock toolkit's version,
+or says when the toolkit is missing; there is no engine picker or download. The engine is built
+and shipped with the app, but it is not yet wired into that unlock path.
 
 ## Install
 
@@ -170,7 +171,15 @@ Please report security problems privately, as described in [SECURITY.md](SECURIT
 
 ## License
 
-Elvora is free software under the **GNU General Public License v2.0 only** — see [LICENSE](LICENSE). Vendored dependencies keep their own licenses (WebRTC BSD-3-Clause, LiveKit Apache-2.0, LibAtrac9).
+Elvora is **source-available**, not open source. The proposed **Elvora Source-Available Licence 1.0** is in [LICENSE](LICENSE). It is a draft that has not been reviewed by an Australian intellectual-property lawyer, and it is not OSI-approved.
+
+- **You may** inspect and learn from the source, modify it, build modified versions, and use them privately.
+- **You may not** redistribute the original or a modified version, repackage or republish Elvora under another name, sell or commercially distribute it, or remove copyright and attribution notices without prior written permission.
+- **Attribution** is required for any permitted published derivative: identify Elvora as the original project, preserve notices, identify your changes and do not imply endorsement.
+- **Third-party material** keeps its own licence. See [THIRD_PARTY_NOTICES.md](elvora-launcher/THIRD_PARTY_NOTICES.md) and the licence texts under `elvora-launcher/THIRD_PARTY_LICENSES/`.
+- **Prior releases** distributed under GPL-2.0 remain available under that licence. The new licence does not revoke rights already granted for those releases.
+
+Permission requests go through the project's public repository: [github.com/Cr3D0o/Elvora](https://github.com/Cr3D0o/Elvora). No private contact address is published here. Have the terms reviewed by qualified counsel before relying on them.
 
 ---
 

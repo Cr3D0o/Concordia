@@ -16,4 +16,4 @@
 - [ ] No game dumps, decrypted executables, keys, saves, profiles or `.Elvora` stores are included.
 - [ ] New behaviour has a test that fails without the change.
 - [ ] README or `docs/` updated when behaviour or the compatibility boundary changed.
-- [ ] The change is licensed under GPL-2.0-only, and no incompatible code was copied in.
+- [ ] The change can be licensed under the current Elvora Source-Available Licence, and no incompatible code was copied in.

@@ -4,7 +4,8 @@
 
 `xbox-compat` is a read-only macOS compatibility preflight for an Xbox Series dump. It does not
 launch the title or modify its files. (`--out` writes a separate report at the path you choose.)
-It reports:
+The launcher runs the same preflight from an Xbox Series title's panel and shows the report there;
+the commands below are for scripted runs. It reports:
 
 - every recognised file format and its byte total;
 - each RPF9 archive's generation, version, payload size and header checks;
@@ -50,8 +51,7 @@ layer for an Xbox Series title. Its useful architectural split is:
 | Shader translator | Xbox RDNA shaders to host shaders | Needs an RDNA → Metal path; not a small parser |
 | Input / audio | GameInput and XAudio | GameController and CoreAudio backends |
 
-The upstream project is **GPL-3.0-or-later**. This reader is **GPL-2.0-only**, so no upstream code is
-copied into it. The upstream repository is used only as an architectural reference and a source of
+The upstream project is **GPL-3.0-or-later**. This reader is licensed under the **Elvora Source-Available Licence**, so no upstream code is copied into it. The upstream repository is used only as an architectural reference and a source of
 public facts about the Windows layer. A future runtime must decide its own license boundary before
 linking any GPL-3.0 code.
 

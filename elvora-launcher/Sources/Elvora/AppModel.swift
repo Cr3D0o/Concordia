@@ -109,50 +109,13 @@ struct Preferences: Codable, Equatable {
     /// Settings → Controllers → Assist Player 1 (AssistTarget): nil off, "controllers", or the
     /// device ID of the phone or browser pad that helps.
     var assistPlayerOne: String?
-    /// The engine toolkit that unlocks games without one of their own (EngineChoice: nil is
-    /// the built-in one, "custom" the folder below, else a downloaded version).
+    /// The toolkit that unlocks games without one of their own (EngineChoice: nil is the built-in
+    /// one, "custom" the folder below, else a toolkit an older launcher downloaded).
     var engine: String?
-    /// A toolkit folder the user built (Settings → Engine → Engine Folder), nil for none.
+    /// A toolkit folder an older launcher saved (Settings → Engine → Engine Folder), nil for none.
     var customToolkit: String?
-    /// A git checkout of Elvora-ARM chosen as the engine folder (EngineGitPanel.swift): Update
-    /// from Git pulls and builds it, and the engine made from its build is `customToolkit`.
-    var engineCheckout: String?
-    /// The commit each checkout was last built at by Update from Git.
-    var engineGitBuilt: [String: String]?
-    /// Settings › Engine › Update from Git Before Playing: the checkout's remote asked before each
-    /// game starts; nil is off, as on Windows and Linux.
-    var engineGitBeforePlay: Bool?
     /// Settings → Game Library: new games unlocked in the background (PrepareQueue); nil means on.
     var prepareNewGames: Bool?
-    /// Settings › Library › Emulator games: the games folders' PS1, PS2 and PS3 discs are listed
-    /// too, for the emulators in Settings › Emulators. nil means off, so a PS5-only library is
-    /// scanned as before. The same keys as the original launcher's settings.
-    var retroLibrary: Bool?
-    /// The emulator chosen for each console (ps1, ps2, ps3): the application or program picked,
-    /// by its path; nil for none.
-    var retroEmulators: [String: String]?
-    /// Settings › Emulators › Show as folders: a console's games in one tile on Home; nil means off.
-    var showRetroFolders: Bool?
-    /// Settings › Emulators › Run PS1 games in the separate host: a PS1 disc plays in the
-    /// launcher's window through the emulator host (RetroHostPlay.swift); nil means off. It acts
-    /// only where a host is found.
-    var retroHostPs1: Bool?
-    /// Settings › Emulators › Run PS2 games in the separate host, shown only where the host has
-    /// LRPS2 beside it; nil means off.
-    var retroHostPs2: Bool?
-    /// The emulator host's volume in percent and whether it is muted, as the player last set them
-    /// in the game's menu; nil for 100 and not muted. Every PS1 game in the host starts with them.
-    var retroHostVolume: Int?
-    var retroHostMuted: Bool?
-    /// The SwanStation options the player chose in the game's menu, by key, given to every PS1
-    /// game the host starts (protocol.md "start": `options`).
-    var retroHostOptions: [String: String]?
-    /// The core options the player chose in a game's menu that are kept for that game only
-    /// (`RetroGraphics.perGameKeys`: PS1 widescreen), by the game's title ID, then by key.
-    var retroHostGameOptions: [String: [String: String]]?
-    /// What the Auto Optimizer learned of each PS1 game's internal resolution on this Mac, by the
-    /// game's title ID (`RetroAutoMemory`); nil for nothing yet. Never sent anywhere.
-    var retroHostAuto: RetroAutoMemories?
     /// The window full screen at start (WindowStart): nil the first time, then as it was left.
     var fullScreen: Bool?
     /// Settings → Behaviour → Pause Game When Opening the Menu: nil means on.
@@ -234,14 +197,27 @@ enum GameState: Equatable {
     case installing(step: Installer.Step, fraction: Double)
     case failed(String)
     case installed(outdated: Bool)
-    /// A disc whose console has no emulator chosen yet (Settings › Emulators).
-    case needsEmulator
     /// An Xbox Series title: recognised in the library, which Elvora has no runtime to start.
     case xbox
     case starting
     case running
     /// Stop asked it to close: it may still be saving (GameStop.swift).
     case stopping
+}
+
+/// One run of the bundled Xbox preflight: what it read, or why it could not.
+struct XboxReportState: Equatable {
+    let gameID: String
+    var text: String?
+    var failure: String?
+    /// The report is still being made.
+    var isReading: Bool { text == nil && failure == nil }
+}
+
+/// What the detached preflight came back with; an error's words cross the actor boundary, not the error.
+private enum XboxPreflightOutcome: Sendable {
+    case report(String)
+    case failure(String)
 }
 
 enum HomeFocus: Equatable {
@@ -316,6 +292,8 @@ enum Overlay: Equatable {
     case compat
     /// A game's last start: why it stopped, the report to export and the issue to open.
     case crashReport
+    /// An Xbox Series title's read-only compatibility report, from the bundled preflight.
+    case xboxReport
     /// Find players: the looking-for-group board, the user's posts, Live now and public parties, people.
     case findPlayers
     /// "Find players for <game>": a post being written.
@@ -339,11 +317,6 @@ enum Overlay: Equatable {
     case quickMenu
     /// PS held in a game: "Close <game>?".
     case closeGame
-    /// PS in a PS1 game playing in the emulator host (RetroHostPlay.swift): the game paused under
-    /// Resume, its discs, its options, the volume and Close game.
-    case retroMenu
-    /// Save state in that menu on a slot that holds a state: "Overwrite slot N?", Cancel first.
-    case retroOverwriteState
     /// PS held in the launcher: Switch Profile, Quit Elvora.
     case homeMenu
     /// Esc on the home screen: "Quit Elvora?", Cancel first.
@@ -417,29 +390,15 @@ final class AppModel: ObservableObject {
     /// Zips in the games folders and updates added from a folder (GameFiles.swift).
     @Published var gameFiles = GameFilesState()
     let gameFilesWork = GameFilesWork()
-    /// Settings › Engine › Update from Git (EngineGitPanel.swift).
-    @Published var engineGit = EngineGitState()
-    var engineGitCancel: UnpackCancel?
     /// A game is being unlocked or prepared, or waits to be: the engine it uses must stay as it is.
     var unlockBusy: Bool { installer != nil || !parked.isEmpty || preparer != nil || !queue.isEmpty }
     @Published var selected = 0 {
         didSet {
             if selected != oldValue {
                 selectionMoved(from: oldValue)
-                scheduleRetroHostCheck()
-            }
-            // A game selected from anywhere but Home's rows shows inside its console's folder; a
-            // scan that keeps the selection where it was leaves the folder as it is.
-            if !anchoringHome, selected != oldValue {
-                let folder = showsRetroFolders && games.indices.contains(selected) ? games[selected].retro?.platform : nil
-                if homeRetroFolder != folder { homeRetroFolder = folder }
             }
         }
     }
-    /// The console folder open on Home, its games in the row under it (RetroHomeFolders.swift).
-    @Published var homeRetroFolder: RetroPlatform?
-    /// Home's rows are moving the selection themselves, the folder with it.
-    var anchoringHome = false
     @Published var focus = HomeFocus.tiles
     /// Home's profile picture and the list of the other profiles under it (ProfileSwitcher.swift).
     @Published var profileSwitcher = ProfileSwitcherState()
@@ -463,8 +422,6 @@ final class AppModel: ObservableObject {
             if overlay != nil, starting == nil { dropCover() }
             // The controller test takes the pads' buttons: only PS acts while it is open.
             Input.shared.testing = overlay == .controllerTest
-            // A layer over a PS1 game in the emulator host pauses it; the game back in front resumes it.
-            syncRetroMenu()
         }
     }
     @Published var panelCategory = 0
@@ -565,7 +522,6 @@ final class AppModel: ObservableObject {
     var endGame: (NSRunningApplication) -> Void = { $0.forceTerminate() }
     @Published private(set) var running: (game: Game, app: NSRunningApplication)? {
         didSet {
-            scheduleRetroHostCheck()
             guard (oldValue == nil) != (running == nil) else { return }
             prepareSoon()
             // A game takes the phones' pads alone; without one they move around the launcher.
@@ -576,8 +532,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var starting: Game? {
         didSet {
             if (oldValue == nil) != (starting == nil) { prepareSoon() }
-            // Another game starting lets the kept emulator host go (RetroHostPlay.swift).
-            scheduleRetroHostCheck()
         }
     }
     /// The game whose cover stays up after its window showed, until the window has settled
@@ -603,80 +557,10 @@ final class AppModel: ObservableObject {
     /// The cover over the game's screen, from its window's frame; nil where it cannot be shown.
     var makeCoverSurface: @MainActor (Game, Color, CGRect) -> StartCoverSurface? = { StartCoverPanel.make(game: $0, accent: $1, window: $2) }
 
-    /// The emulator playing a disc (StandaloneEmulators.swift). Apart from `running`, which is a
-    /// PS5 game's own process: what follows that one (Elvora's presence and play sessions,
-    /// Discord, Play Together, Remote Play, broadcasts, share play, clips, trophies, save sync)
-    /// never sees an emulator game.
-    @Published private(set) var emulator: (game: Game, run: EmulatorRun)? {
-        didSet {
-            if (oldValue == nil) != (emulator == nil) { prepareSoon() }
-            scheduleRetroHostCheck()
-        }
-    }
-    /// Counts the emulator starts and the ones given up: a start whose turn has passed is ended
-    /// when its emulator comes up after all.
-    private var emulatorTurn = 0
-    /// Stop ended the emulator: its exit code is not told.
-    var emulatorStopped = false
-    /// Starts an emulator's program with its arguments, its output in the log; replaced in tests.
-    var startEmulator: @Sendable (URL, [String], URL) async throws -> EmulatorRun = { try EmulatorProcess.start(executable: $0, arguments: $1, log: $2) }
-    /// Asks for an emulator's application or program in place of the file panel (the tests);
-    /// nil from it when the choice was given up.
-    var pickEmulator: ((String) throws -> URL?)?
-    /// The program each chosen emulator starts, by the path chosen (StandaloneEmulators.swift).
-    var emulatorPrograms: [String: URL] = [:]
-    /// Where the downloaded emulator host lives (RetroHostDownload.swift); the tests give a folder
-    /// of their own before the download is first used.
-    var retroHostRoot = RetroHostStore.defaultRoot
-    /// The keys a host release must be signed with: the built-in ones; the tests give the fixture's.
-    var retroHostKeys: [ReleaseSigning.Key]?
-    /// Where the host's releases are read: GitHub in the running launcher, nothing in the tests
-    /// unless they give one.
-    var retroHostReleases: (@Sendable () async throws -> [RetroHostUpstreamRelease])?
-    /// How the host's files are fetched; the tests answer them from a fake GitHub.
-    var retroHostSession: URLSessionConfiguration = .default
-    /// The PS1 emulator host as a download in Settings › Emulators, made on first use.
-    lazy var retroHostDownload = RetroHostDownloads(
-        app: self, store: RetroHostStore(root: retroHostRoot, keys: retroHostKeys), releases: retroHostReleases,
-        configuration: retroHostSession)
-    /// The unchecked host of a debug build (`ELVORA_RETRO_HOST`), looked for once, since the
-    /// environment that names it does not change while the launcher runs; always nil in a release.
-    lazy var retroHostUnchecked: RetroHostInstall? = RetroHostLocator.runsUncheckedHosts ? RetroHostInstall.locate() : nil
-    /// A PS1 game playing in the launcher's window through the emulator host (RetroHostPlay.swift).
-    @Published var retroPlay: RetroPlay?
-    /// The emulator host of the last PS1 game, kept for the next one.
-    let retroHostKeeper = RetroHostKeeper()
-    /// How often a PS1 game in the host is asked its `status`; tests ask by hand.
-    var retroStatusEvery: Duration = .milliseconds(500)
-    /// How often the Auto Optimizer judges a PS1 game's last status; tests judge by hand.
-    var retroAutoEvery: Duration = RetroAutoRules.window
-    /// The clock the Auto Optimizer times a PS1 game's play by, from its start; nil for the real
-    /// one, and tests move one by hand.
-    var retroAutoClock: (() -> Duration)?
-    /// The height in pixels of the view a game in the host is shown in, which caps the internal
-    /// resolution the Auto Optimizer chooses (`retroAutoDisplayNeed`); nil for the launcher's window.
-    var retroDisplayHeight: (() -> Double)?
-    /// Starts one emulator host with the player's volume; `checked` is a signed release's check,
-    /// whose files the host holds until it exits. Tests give a fake session.
-    var openRetroHost: (RetroHostInstall, RetroHostChecked?, Double, Bool) async throws -> RetroHostSession = { install, checked, volume, muted in
-        try await RetroHostClientSession.start(command: [install.host], checked: checked, volume: volume, muted: muted)
-    }
-    /// The controllers and motors a PS1 game in the host plays with; nil for the launcher's own
-    /// (Controllers.shared), which the tests replace.
-    var retroPads: RetroPadReader?
-    var retroPadMotors: RetroPadMotors?
-    /// The keys held while a PS1 game in the host is on its own screen, by name (Controls.keyName).
-    var retroKeysHeld: Set<String> = []
-    var retroHostCheckPending = false
-    /// The PS1 BIOS and memory cards, in retro/ of the launcher's own folder; the tests give theirs.
-    var retroFolder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Elvora/retro")
-    /// Opens a folder in Finder; the tests record it instead.
-    var openRetroFolder: ((URL) -> Void)?
-    /// A game or an emulator plays, or one is starting, or a PS1 game plays in the emulator host.
-    var playing: Bool { running != nil || emulator != nil || starting != nil || retroPlay != nil }
-    /// The game playing, a PS5 game, a disc in its emulator, or a PS1 game in the emulator host
-    /// until it is over.
-    var playingGame: Game? { running?.game ?? emulator?.game ?? retroPlay.flatMap { $0.over ? nil : $0.game } }
+    /// A game plays or is starting.
+    var playing: Bool { running != nil || starting != nil }
+    /// The game playing.
+    var playingGame: Game? { running?.game }
 
     /// A game starting or ending: the background preparation stops for it or goes on, once the
     /// change has settled.
@@ -722,6 +606,10 @@ final class AppModel: ObservableObject {
     /// The phones allowed so far, for the settings.
     @Published private(set) var phones: [PairedDevice] = []
     @Published var toast: Toast?
+    /// The Xbox title's preflight report, while its panel is open.
+    @Published var xboxReport: XboxReportState?
+    private var xboxReportTask: Task<Void, Never>?
+    private var xboxReportRun: XboxPreflight.Run?
     /// Settings → Steam (SteamPanel.swift).
     @Published var steam = SteamState()
     /// How this launch came from Steam (set before the app starts, from the arguments).
@@ -729,9 +617,7 @@ final class AppModel: ObservableObject {
     var steamLaunch: SteamLaunch { Self.steamLaunch }
     /// The game a Steam shortcut started: the launcher quits when it ends well, so Steam sees it end.
     var steamQuitAfter: String?
-    @Published var active = true {
-        didSet { if active != oldValue { retroFocusChanged() } }
-    }
+    @Published var active = true
     @Published private(set) var rosettaMissing = false
     @Published private(set) var logText = ""
     @Published var translocated = AppLocation.isTranslocated
@@ -743,19 +629,9 @@ final class AppModel: ObservableObject {
 
     /// The toolkit inside the app (or CONCORDIA_TOOLKIT); the default engine.
     let builtInToolkit = Toolkit.locate()
-    /// Downloaded engine toolkits (Settings → Engine); the previews keep theirs apart.
+    /// Toolkits an older launcher downloaded; the previews keep theirs apart.
     let toolkitStore: ToolkitStore
     @Published var installedToolkits: [InstalledToolkit] = []
-    /// The toolkits on GitHub's releases, as last seen, and when.
-    @Published var engineCatalogue: [EngineCatalogue.Entry] = []
-    @Published var engineChecked: Date?
-    @Published var engineOffline = false
-    @Published var checkingEngines = false
-    /// How far each release's toolkit download is.
-    @Published var engineDownloads: [String: Double] = [:]
-    /// The releases whose last download failed: how far it had come and why, said on the row until
-    /// the next try, which carries on from the part kept.
-    @Published var engineFailures: [String: (fraction: Double, message: String)] = [:]
     /// The custom toolkit folder, when it holds a toolkit.
     @Published var customToolkit: Toolkit?
     /// The Noto fonts inside the app (SystemFontsPanel.swift).
@@ -937,7 +813,6 @@ final class AppModel: ObservableObject {
             // Away from the launcher with no game, the card's words go to Notification Center.
             SystemNotices.shared.start(gamePlaying: { [weak self] in self?.playing ?? false }, opened: { [weak self] in self?.bringLauncherFront() })
         }
-        if persists { retroHostReleases = { try await RetroHostStore.releases() } }
         if persists {
             // Online play's packets ride WebRTC data channels; their signals go out on the socket.
             OnlinePlayHost.configure(transport: { OnlinePeerMesh(context: $0) }, signal: { [weak self] to, device, session, kind, data in
@@ -947,7 +822,7 @@ final class AppModel: ObservableObject {
             AppModel.terminateAsks = { [weak self] in self?.terminateAsks() ?? false }
             AppModel.gameActive = { [weak self] in
                 guard let self else { return false }
-                return self.running != nil || self.starting != nil || self.emulator != nil
+                return self.running != nil || self.starting != nil
             }
             AppModel.beforeQuit = { [weak self] in
                 // A ready update goes in as the launcher quits: the next launch is the new version.
@@ -1048,10 +923,9 @@ final class AppModel: ObservableObject {
             let prefix = folder.standardizedFileURL.path + "/"
             return GameLibrary.FolderStatus(url: folder, connected: there, games: there ? games.filter { $0.folder.standardizedFileURL.path.hasPrefix(prefix) }.count : 0)
         }
-        installedRecords = Dictionary(uniqueKeysWithValues: games.filter { $0.retro == nil }.compactMap { game in Installer.record(of: Installer.bundle(for: game, root: root)).map { (game.id, $0) } })
+        installedRecords = Dictionary(uniqueKeysWithValues: games.compactMap { game in Installer.record(of: Installer.bundle(for: game, root: root)).map { (game.id, $0) } })
         for game in games {
-            sizes[game.id] = game.decoySizeBytes ?? (game.files.map { files in files.reduce(Int64(0)) { $0 + GameLibrary.size(of: $1) } } ?? GameLibrary.size(of: game.folder))
-            guard game.retro == nil else { continue }
+            sizes[game.id] = game.decoySizeBytes ?? GameLibrary.size(of: game.folder)
             trophies[game.id] = Trophies.load(game, bundle: Installer.bundle(for: game, root: root), languages: trophyLanguages(game))
             trophiesRead.insert(game.id)
         }
@@ -1569,14 +1443,13 @@ final class AppModel: ObservableObject {
         if installer == nil && parked.isEmpty && preparer == nil {
             for root in roots where FileManager.default.fileExists(atPath: root.path) { Installer.removeLeftovers(root: root) }
         }
-        // Emulator games turned on or off: a new watch, whose first scan announces no game.
-        if let monitor = libraryMonitor, monitor.roots == roots, monitor.includeRetro == listsRetroGames, monitor.hostPs2 == retroHostListsPs2 {
+        if let monitor = libraryMonitor, monitor.roots == roots {
             monitor.rescan()
             return
         }
         libraryMonitor?.stop()
         let stamp = recordsStamp
-        let monitor = LibraryMonitor(roots: roots, includeRetro: listsRetroGames, hostPs2: retroHostListsPs2) { [weak self] update in
+        let monitor = LibraryMonitor(roots: roots) { [weak self] update in
             // The records are read off the main thread too; each game's is one small file.
             let generation = stamp.withLock { $0 }
             let records = AppModel.records(of: update.games, roots: update.roots)
@@ -1587,7 +1460,7 @@ final class AppModel: ObservableObject {
     }
 
     nonisolated private static func records(of games: [Game], roots: [String: URL]) -> [String: InstallRecord] {
-        Dictionary(games.filter { $0.retro == nil }.compactMap { game in roots[game.id].flatMap { Installer.record(of: Installer.bundle(for: game, root: $0)) }.map { (game.id, $0) } },
+        Dictionary(games.compactMap { game in roots[game.id].flatMap { Installer.record(of: Installer.bundle(for: game, root: $0)) }.map { (game.id, $0) } },
                    uniquingKeysWith: { first, _ in first })
     }
 
@@ -1689,8 +1562,7 @@ final class AppModel: ObservableObject {
         sizes[game.id] = -1
         let measure = folderSize
         Task.detached(priority: .utility) {
-            // A disc beside others counts only its own files.
-            let size = game.files.map { files in files.reduce(Int64(0)) { $0 + measure($1) } } ?? measure(game.folder)
+            let size = measure(game.folder)
             await MainActor.run {
                 self.sizes[game.id] = size
                 self.sizeWalk = nil
@@ -1700,7 +1572,7 @@ final class AppModel: ObservableObject {
     }
 
     private func readSelectedTrophies() {
-        guard let game = selectedGame, game.retro == nil, root(of: game) != nil, !trophiesRead.contains(game.id), trophyRead == nil else { return }
+        guard let game = selectedGame, root(of: game) != nil, !trophiesRead.contains(game.id), trophyRead == nil else { return }
         trophyRead = game.id
         loadTrophies(game) { [weak self] in
             self?.trophyRead = nil
@@ -1737,9 +1609,7 @@ final class AppModel: ObservableObject {
 
     func state(of game: Game) -> GameState {
         if starting?.id == game.id { return .starting }
-        if running?.game.id == game.id || emulator?.game.id == game.id { return stopping ? .stopping : .running }
-        // A disc is ready once its console's emulator is chosen: nothing of it is unlocked.
-        if let disc = game.retro { return retroPlayable(disc.platform) ? .installed(outdated: false) : .needsEmulator }
+        if running?.game.id == game.id { return stopping ? .stopping : .running }
         // An Xbox Series title is shown as what it is: found, identified, not startable yet.
         if game.executable == .xbox { return .xbox }
         if let (step, fraction) = progress[game.id] { return .installing(step: step, fraction: fraction) }
@@ -1763,7 +1633,7 @@ final class AppModel: ObservableObject {
     }
 
     func loadTrophies(_ game: Game, again: Bool = false, then done: (@MainActor () -> Void)? = nil) {
-        guard game.retro == nil, let root = root(of: game), again || !trophiesRead.contains(game.id) else { return }
+        guard let root = root(of: game), again || !trophiesRead.contains(game.id) else { return }
         trophiesRead.insert(game.id)
         let bundle = Installer.bundle(for: game, root: root)
         let languages = trophyLanguages(game)
@@ -1861,7 +1731,7 @@ final class AppModel: ObservableObject {
     // MARK: Unlocking
 
     func unlock(_ game: Game) {
-        guard game.retro == nil, let root = root(of: game) else { return }
+        guard let root = root(of: game) else { return }
         guard let toolkit = toolkit(for: game) else { show(T.text(.noToolkit), symbol: "exclamationmark.triangle"); return }
         // Asked for while it is being prepared: it becomes the user's own and goes on at full speed.
         if prepare.active == game.id { return promotePreparation(game) }
@@ -2610,20 +2480,15 @@ final class AppModel: ObservableObject {
         welcomeSelected = false
         if familyPrimaryAction(game) { return }
         switch state(of: game) {
-        case .needsEmulator:
-            if let platform = game.retro?.platform { chooseStandaloneEmulator(platform) }
-        case .installed where game.retro != nil:
-            play(game)
         case .installed:
             // A copy made by another engine is rebuilt on the way (play); a game someone the
             // user knows already plays asks first whether to join theirs.
             let go: () -> Void = { [weak self] in self?.playOrJoin(game) }
-            // Settings › Engine › Update from Git Before Playing: the checkout's remote first.
-            updatesBeforePlay ? playAfterGitCheck(game, play: go) : go()
+            go()
         // The rebuild of a copy that is still there failed: try again, or play it as it is.
         case .failed where installedRecords[game.id] != nil: open(.updateChoice)
         case .locked, .failed: unlock(game)
-        case .xbox: show(T.text(.xboxNotSupported), symbol: "xbox.logo")
+        case .xbox: openXboxReport(game)
         case .installing where isPreparing(game): promotePreparation(game)
         // An unlock asked for stops without being lost: Pause, then Resume (the small Cancel
         // button beside it drops it); while it is being cancelled, nothing to press.
@@ -2648,11 +2513,8 @@ final class AppModel: ObservableObject {
     /// launchers on the same release always play the same build; `asItIs` starts the copy as it
     /// is (it was just rebuilt, it joins a host on that very engine, or the user chose to).
     func play(_ game: Game, trace: Bool = false, once: [String: String] = [:], asItIs: Bool = false) {
-        // One game at a time: a PS1 game in the emulator host is one too.
-        guard retroPlay == nil else { return }
-        if game.isDecoy { return previewDecoy(game) }
-        if let disc = game.retro { return playsInHost(disc.platform) ? playInHost(game, disc) : playStandalone(game, disc) }
-        guard root(of: game) != nil, starting == nil, running == nil, emulator == nil, syncing == nil, fontWait == nil else { return }
+        guard game.isDecoy == false else { return previewDecoy(game) }
+        guard root(of: game) != nil, starting == nil, running == nil, syncing == nil, fontWait == nil else { return }
         if !asItIs, needsRebuild(game) {
             return rebuildFirst(game) { [weak self] in self?.play(game, trace: trace, once: once, asItIs: true) }
         }
@@ -2664,7 +2526,7 @@ final class AppModel: ObservableObject {
     /// A decoy build has no converted executable. Play shows its cover and says so, rather than
     /// starting a game that is not there.
     private func previewDecoy(_ game: Game) {
-        guard starting == nil, running == nil, emulator == nil else { return }
+        guard starting == nil, running == nil else { return }
         Sounds.shared.play(.select)
         withAnimation(Motion.fade) { starting = game }
         Task { @MainActor in
@@ -2676,7 +2538,7 @@ final class AppModel: ObservableObject {
     }
 
     private func start(_ game: Game, trace: Bool = false, once: [String: String] = [:]) {
-        guard let root = root(of: game), starting == nil, running == nil, emulator == nil else { return }
+        guard let root = root(of: game), starting == nil, running == nil else { return }
         let bundle = Installer.bundle(for: game, root: root)
         if let needed = SystemMinimum.unmet(requiredSystem(of: game, bundle: bundle)) {
             return show(AppModel.gameNewerMacText(game.name, needed), symbol: "exclamationmark.triangle.fill")
@@ -2752,7 +2614,7 @@ final class AppModel: ObservableObject {
     static var beforeQuit: (() -> [Task<Void, Never>])?
     /// Whether quitting asks first (terminateAsks), from the app delegate.
     static var terminateAsks: (() -> Bool)?
-    /// Whether a game is starting, playing or in an emulator: closing the launcher's last window
+    /// Whether a game is starting or playing: closing the launcher's last window
     /// then does not quit the app (applicationShouldTerminateAfterLastWindowClosed).
     static var gameActive: (() -> Bool)?
 
@@ -2805,18 +2667,24 @@ final class AppModel: ObservableObject {
             withAnimation(Motion.focus) { selected = index }
             return
         }
-        let single = GameLibrary.inspect(folder)
-        let root = single != nil ? folder.deletingLastPathComponent() : folder
-        let found = GameLibrary.scan(root)
-        guard !found.isEmpty else { return show(T.text(.folderNoGames), symbol: "questionmark.folder") }
-        let alert = NSAlert()
-        alert.messageText = T.format(.useGamesFolder, root.lastPathComponent)
-        alert.informativeText = T.format(.useGamesFolderDetail, found.count, root.abbreviatedPath)
-        alert.addButton(withTitle: T.text(.useGamesFolderConfirm))
-        alert.addButton(withTitle: T.text(.cancel))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        chooseFolder(root)
-        if let single, let index = games.firstIndex(where: { $0.titleID == single.titleID }) { selected = index }
+        // Reading a folder can launch the Xbox metadata tool; keep that off the main thread.
+        Task.detached(priority: .userInitiated) {
+            let single = GameLibrary.inspect(folder)
+            let root = single != nil ? folder.deletingLastPathComponent() : folder
+            let found = GameLibrary.scan(root)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard !found.isEmpty else { return self.show(T.text(.folderNoGames), symbol: "questionmark.folder") }
+                let alert = NSAlert()
+                alert.messageText = T.format(.useGamesFolder, root.lastPathComponent)
+                alert.informativeText = T.format(.useGamesFolderDetail, found.count, root.abbreviatedPath)
+                alert.addButton(withTitle: T.text(.useGamesFolderConfirm))
+                alert.addButton(withTitle: T.text(.cancel))
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                self.chooseFolder(root)
+                if let single, let index = self.games.firstIndex(where: { $0.titleID == single.titleID }) { self.selected = index }
+            }
+        }
     }
 
     func copyLink(_ game: Game) {
@@ -2977,7 +2845,6 @@ final class AppModel: ObservableObject {
 
     /// Create, ⌥F12 or the phone: the last seconds of the game playing go to the gallery.
     func saveClip() {
-        if noRetroCapture() { return }
         guard let game = running?.game else { return }
         guard familyAllows(.mediaSharing) else { return TrophyBanner.shared.notice(FS.refusal(.mediaSharing), detail: "", symbol: "hand.raised.fill", sounds: preferences.sounds) }
         // With the replay buffer off there is nothing kept: Create takes a screenshot instead.
@@ -3091,108 +2958,17 @@ final class AppModel: ObservableObject {
         guard starting != nil else { return }
         startWatch?.cancel()
         startCover = nil
-        // An emulator still on its way is given up: it is ended when it comes up after all.
-        emulatorTurn += 1
         Sounds.shared.play(.back)
         withAnimation(Motion.overlay) { starting = nil }
         running?.app.forceTerminate()
     }
 
-    // MARK: Emulator games
-
-    /// Starts `game`'s disc in its console's emulator, as on Windows and Linux: the emulator's
-    /// own program with the disc, in a window of its own. Given up while the emulator starts
-    /// (cancelStart), the start lets the slot go at once, and an emulator that starts after all
-    /// is stopped.
-    func playStandalone(_ game: Game, _ disc: RetroDisc) {
-        guard !playing else { return }
-        familyGate(game) { self.startStandalone(game, disc) }
-    }
-
-    private func startStandalone(_ game: Game, _ disc: RetroDisc) {
-        guard !playing else { return }
-        guard let program = standaloneEmulator(disc.platform) else { return chooseStandaloneEmulator(disc.platform) }
-        guard StandaloneEmulator.discThere(disc, folder: game.folder) else { return show(TRetro.text(.retroDiscMoved), symbol: "opticaldisc") }
-        Sounds.shared.play(.select)
-        emulatorTurn += 1
-        let turn = emulatorTurn
-        withAnimation(Motion.overlay) { starting = game }
-        let start = startEmulator
-        let arguments = StandaloneEmulator.arguments(disc.platform, boot: StandaloneEmulator.bootFile(disc, folder: game.folder))
-        let log = AppModel.logFile(for: game)
-        Task { @MainActor in
-            let run: EmulatorRun
-            do {
-                run = try await start(program, arguments, log)
-            } catch {
-                guard turn == self.emulatorTurn else { return }
-                withAnimation(Motion.overlay) { self.starting = nil }
-                NSLog("[elvora-launcher] could not start %@: %@", disc.platform.emulator, String(describing: error))
-                self.show(TRetro.format(.retroEmulatorStartFailed, disc.platform.emulator), symbol: "exclamationmark.triangle.fill")
-                return
-            }
-            guard turn == self.emulatorTurn else {
-                // The emulator of a start given up: asked to end, then ended after the same grace
-                // as Stop. A start begun in the meantime is left alone.
-                let grace = self.gameStopGrace
-                let end = Task {
-                    try? await Task.sleep(for: grace)
-                    if !Task.isCancelled { run.kill() }
-                }
-                if !run.stop() { run.kill() }
-                _ = await run.exitCode()
-                end.cancel()
-                return
-            }
-            withAnimation(Motion.overlay) { self.starting = nil }
-            self.emulator = (game, run)
-            self.emulatorStopped = false
-            self.stopping = false
-            self.preferences.lastPlayed[game.id] = run.started
-            self.sessionStart = run.started
-            self.familyGameStarted()
-            self.bringEmulatorFront(run)
-            let code = await run.exitCode()
-            self.emulatorEnded(game, disc, run, code: code)
-        }
-    }
-
-    /// The emulator closed: the launcher comes back, and an exit code other than zero is told
-    /// unless Stop ended it. Its time counts for the family's play time on this Mac only.
-    private func emulatorEnded(_ game: Game, _ disc: RetroDisc, _ run: EmulatorRun, code: Int32) {
-        guard emulator?.run === run else { return }
-        emulator = nil
-        defer { restartIfWaiting() }
-        gameStopped()
-        if overlay == .quickMenu || overlay == .closeGame { overlay = nil }
-        if let start = sessionStart { familyPlayed(game, from: start, session: nil) }
-        sessionStart = nil
-        familyGameEnded()
-        showWindows()
-        NSApp.activate(ignoringOtherApps: true)
-        if !emulatorStopped, code != 0 { show(TRetro.format(.retroEmulatorExited, disc.platform.emulator, Int(code)), symbol: "exclamationmark.triangle.fill") }
-        if let next = launchAfterExit, let game = games.first(where: { $0.id == next }) {
-            launchAfterExit = nil
-            selected = games.firstIndex(of: game) ?? selected
-            primaryAction(game)
-        }
-    }
-
-    /// The game playing takes the front: the PS5 game's window, or the emulator's.
+    /// The game playing takes the front.
     func giveGameFront() {
         if let running {
             NSApp.yieldActivation(to: running.app)
             running.app.activate()
-        } else if let emulator {
-            bringEmulatorFront(emulator.run)
         }
-    }
-
-    /// The emulator playing is ended at once (the phone asks for another game, the launcher quits).
-    func endEmulatorNow() {
-        guard let emulator else { return }
-        emulatorStopped = true
-        emulator.run.kill()
     }
 
     private func applicationEnded(_ pid: pid_t?) {
@@ -3596,7 +3372,7 @@ final class AppModel: ObservableObject {
     func remoteGame(_ game: Game) -> RemoteGame {
         let state: RemoteGame.State
         switch self.state(of: game) {
-        case .unreadable, .needsEmulator, .xbox: state = .unavailable
+        case .unreadable, .xbox: state = .unavailable
         case .locked, .failed: state = .locked
         // Paused by hand, nothing goes on: as good as locked to the phone, whose Unlock resumes it.
         case .installing where unlockControl(game) == .paused: state = .locked
@@ -3647,24 +3423,19 @@ final class AppModel: ObservableObject {
                 running.app.forceTerminate()
                 return
             }
-            if let emulator, emulator.game.id != id {
-                launchAfterExit = id
-                endEmulatorNow()
-                return
-            }
             welcomeSelected = false
             withAnimation(Motion.overlay) { selected = index }
-            if running != nil || emulator != nil {
+            if running != nil {
                 giveGameFront()
             } else {
                 primaryAction(games[index])
             }
         case .close:
-            if starting != nil { cancelStart() } else if emulator != nil { stopRunningGame() } else { running?.app.forceTerminate() }
+            if starting != nil { cancelStart() } else { running?.app.forceTerminate() }
         case .home:
             // The phone's PS: the quick menu over a game in front, as a controller's does.
             InputModeState.shared.usedPad()
-            if running != nil || emulator != nil, !NSApp.isActive { shortcut(.home, hold: false) } else { bringLauncherFront() }
+            if running != nil, !NSApp.isActive { shortcut(.home, hold: false) } else { bringLauncherFront() }
         case .saveLayout(let id, let layout):
             guard let game = games.first(where: { $0.id == id }) else { return }
             update(game) { $0.phoneLayout = layout }
@@ -3680,7 +3451,7 @@ final class AppModel: ObservableObject {
     /// nothing (macOS tells the launcher it is active a moment after the switch, and the same press
     /// seen again then would switch straight back).
     func togglePlaying() {
-        guard running != nil || emulator != nil, starting == nil else { return bringLauncherFront() }
+        guard running != nil, starting == nil else { return bringLauncherFront() }
         let now = Date()
         if let last = lastToggle, now.timeIntervalSince(last) < Self.toggleDebounce, now >= last { return }
         lastToggle = now
@@ -4068,7 +3839,9 @@ final class AppModel: ObservableObject {
         panelRow = 0
         panelInRows = next == .gameSettings || next == .confirmUninstall || next == .controls || next == .updateChoice || next == .crashReport || next == .noSpace
             || next == .joinBlocked || next == .joinOrHost
-            || next == .updateRequired || next == .gameFiles
+            || next == .updateRequired || next == .gameFiles || next == .xboxReport
+        // The Xbox panel opens on its Copy/Retry, below the report itself.
+        if next == .xboxReport { panelRow = 1 }
         // The controls panel opens on its first key, below the hint.
         if next == .controls {
             panelRow = 1
@@ -4089,10 +3862,6 @@ final class AppModel: ObservableObject {
             loadParty()
             if togetherFriends.isEmpty { refreshFriends() }
         }
-        if next == .settings {
-            refreshEngines()
-            refreshEngineTools()
-        }
         if next == .themes {
             panelRow = themeRows().firstIndex { row in row.id == "design-\(preferences.customTheme ?? "")" || row.id == "builtin-\(preferences.theme.rawValue)" && preferences.customTheme == nil } ?? 1
             loadHub()
@@ -4101,7 +3870,57 @@ final class AppModel: ObservableObject {
         Sounds.shared.play(.select)
     }
 
+    // MARK: Xbox preflight
+
+    /// Opens an Xbox title's panel and runs the preflight built into the app on it.
+    func openXboxReport(_ game: Game) {
+        xboxReport = XboxReportState(gameID: game.id)
+        open(.xboxReport)
+        readXboxReport(game)
+    }
+
+    /// Reads the title with `xbox-compat`, off the main thread; a second run stops the first.
+    func readXboxReport(_ game: Game) {
+        xboxReportTask?.cancel()
+        xboxReportRun?.cancel()
+        xboxReport = XboxReportState(gameID: game.id)
+        let id = game.id
+        let folder = game.folder
+        let run = XboxPreflight.Run()
+        xboxReportRun = run
+        xboxReportTask = Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) { () -> XboxPreflightOutcome in
+                do {
+                    return .report(try XboxPreflight.report(for: folder, run: run))
+                } catch {
+                    return .failure(error.localizedDescription)
+                }
+            }.value
+            guard !Task.isCancelled, let self, self.xboxReport?.gameID == id else { return }
+            if self.xboxReportRun === run { self.xboxReportRun = nil }
+            switch outcome {
+            case .report(let text):
+                self.xboxReport = XboxReportState(gameID: id, text: text)
+            case .failure(let message):
+                self.xboxReport = XboxReportState(gameID: id, failure: message)
+            }
+        }
+    }
+
+    /// Puts the report on the pasteboard, for a bug report or a message.
+    func copyXboxReport() {
+        guard let text = xboxReport?.text else { return }
+        let board = NSPasteboard.general
+        board.clearContents()
+        _ = board.setString(text, forType: .string)
+        show(TC.text(.reportCopied), symbol: "doc.on.doc")
+    }
+
     func closeOverlay() {
+        xboxReportTask?.cancel()
+        xboxReportRun?.cancel()
+        xboxReportRun = nil
+        xboxReport = nil
         galleryFrom = nil
         // A zip's question closed some other way than its rows: Not Now.
         if overlay == .gameFiles, gameFiles.working == nil, let archive = gameFiles.asked?.archive { gameFilesWork.later.insert(archive.url.path) }

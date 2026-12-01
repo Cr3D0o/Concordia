@@ -9,7 +9,7 @@ struct Backdrop: View {
 
     var body: some View {
         let preferences = model.preferences
-        let paused = model.running != nil || model.emulator != nil || model.retroPlay != nil || !model.active || preferences.reducedMotion || model.powerDimmed
+        let paused = model.running != nil || !model.active || preferences.reducedMotion || model.powerDimmed
         ZStack {
             if let design = model.activeDesign, let file = model.themes.file(design.background, of: design) {
                 if design.backgroundIsVideo {
@@ -197,12 +197,6 @@ struct HomeView: View {
             } else {
                 TileRow(intro: intro)
                     .padding(.top, 34 * scale)
-                // A console's folder: its games in a row under Home's (RetroHomeFolders.swift).
-                if model.homeFolderPlatform != nil {
-                    TileRow(folderContents: true, intro: intro)
-                        .padding(.top, 24 * scale)
-                        .transition(.opacity.combined(with: .offset(y: -10 * scale)))
-                }
                 Spacer(minLength: 0)
                 if model.welcomeShowing {
                     WelcomeHero()
@@ -219,7 +213,7 @@ struct HomeView: View {
                 HStack {
                     Spacer()
                     // A folder has no settings of its own: no △ for them on it.
-                    HintBar(options: !model.welcomeShowing && model.selectedHomeFolder == nil)
+                    HintBar(options: !model.welcomeShowing)
                         .introReveal(intro, span: StartupIntro.hints)
                 }
                 .padding(.horizontal, 64 * scale)
@@ -228,7 +222,6 @@ struct HomeView: View {
         }
         .animation(Motion.layout, value: model.homePreviewGame?.id)
         .animation(Motion.layout, value: model.welcomeShowing)
-        .animation(Motion.layout, value: model.homeFolderPlatform)
         // The start animation's curtain, over the whole home screen.
         .overlay { if intro < 1 { IntroCurtain(progress: intro, deep: Color(rgb: (model.activeDesign?.palette ?? model.lookStyle.palette).0)) } }
         // Over the tiles and the game's words, under the top bar's own picture.
@@ -400,33 +393,23 @@ private struct NoticeCapsule: ViewModifier {
 /// game's name beside it, under the next tiles and with the state as a small icon, as on the
 /// console. The tiles are top-aligned and the next ones follow right after the selected one. The
 /// previous game stays visible on the left, cut by the edge (TilePeek), as on Windows and Linux.
-/// With Settings › Emulators › Show as folders, a console's games are one folder tile in it, and
-/// `folderContents` is the row of that folder's games under it: a preview of small tiles until
-/// Down goes into it.
 struct TileRow: View {
-    var folderContents = false
     /// The start animation's progress (StartupIntro): each tile pops in on its turn.
     var intro: Double = 1
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
 
     var body: some View {
-        let rowFocused = folderContents == (model.activeHomeRetroFolder != nil)
-        let preview = folderContents && !rowFocused
-        let small = (folderContents ? 112 : 118) * scale
-        let large = (folderContents ? 148 : 176) * scale
+        let welcome = model.hasWelcomeTile
+        let showing = welcome && model.welcomeShowing
+        let small = 118 * scale
+        let large = 176 * scale
         let gap = 16 * scale
         let label = 300 * scale
         let leading = 64 * scale
-        let tiles = folderContents ? model.homeFolderTiles : model.homeTiles
-        // Home's row starts with the Welcome tile; a folder's row does not.
-        let welcome = !folderContents && model.hasWelcomeTile
         let shift = welcome ? 1 : 0
-        let showing = welcome && model.welcomeShowing
-        let at = preview ? 0 : showing ? 0 : model.homeTileIndex(tiles, folderContents: folderContents) + shift
-        // From the second game on the row moves right, so the previous tile (a little dimmer, at
-        // TilePeek.opacity) stays in view.
-        let peek = !preview && at > 0 ? TilePeek.shift * scale : 0
+        let at = showing ? 0 : model.selected + shift
+        let peek = at > 0 ? TilePeek.shift * scale : 0
         GeometryReader { _ in
             ZStack(alignment: .topLeading) {
                 if welcome {
@@ -445,52 +428,33 @@ struct TileRow: View {
                             .transition(.opacity)
                     }
                 }
-                ForEach(Array(tiles.enumerated()), id: \.element.id) { index, tile in
-                    let game = model.games[tile.gameIndex]
+                ForEach(Array(model.games.enumerated()), id: \.element.id) { index, game in
                     let position = index + shift
                     let selected = position == at
                     let offset = position - at
-                    let x = TileRow.x(index: position, offset: offset, preview: preview, leading: leading + peek, small: small, large: large, gap: gap)
-                    let size = selected && !preview ? large : small
-                    let focused = selected && rowFocused && model.focus == .tiles && model.overlay == nil
-                    Group {
-                        if let console = tile.folder {
-                            RetroFolderTile(console: console, size: size, focused: focused)
-                                // The pointer over a folder shows its games, as on Windows and Linux.
-                                .onHover { inside in
-                                    if inside, !selected, offset >= 0, model.overlay == nil { model.selectHomeTile(index, folderContents: folderContents) }
-                                }
-                                .onTapGesture {
-                                    model.selectHomeTile(index, folderContents: folderContents)
-                                    model.openSelectedHomeFolder()
-                                }
-                        } else {
-                            GameTile(game: game, size: size, focused: focused)
-                                .onTapGesture(count: 2) {
-                                    model.selectHomeTile(index, folderContents: folderContents)
-                                    model.primaryAction(game)
-                                }
-                                .onTapGesture { model.selectHomeTile(index, folderContents: folderContents) }
+                    let x = TileRow.x(index: position, offset: offset, preview: false, leading: leading + peek, small: small, large: large, gap: gap)
+                    let size = selected ? large : small
+                    let focused = selected && model.focus == .tiles && model.overlay == nil
+                    GameTile(game: game, size: size, focused: focused)
+                        .onTapGesture(count: 2) {
+                            model.selectHomeTile(index)
+                            model.primaryAction(game)
                         }
-                    }
-                    .introReveal(intro, span: StartupIntro.tile(index), slide: 0.12, scaleFrom: 0.82)
-                    .offset(x: x, y: 0)
-                    .opacity(preview ? 1 : TileRow.opacity(offset: offset))
-                    .hoverTick("tile-\(tile.id)")
-                    if selected && !preview {
+                        .onTapGesture { model.selectHomeTile(index) }
+                        .introReveal(intro, span: StartupIntro.tile(index), slide: 0.12, scaleFrom: 0.82)
+                        .offset(x: x, y: 0)
+                        .opacity(TileRow.opacity(offset: offset))
+                        .hoverTick("tile-\(game.id)")
+                    if selected {
                         HStack(spacing: 8 * scale) {
-                            Text(tile.folder.map { TRetro.format(.retroGames, $0.label) } ?? game.name)
+                            Text(game.name)
                                 .font(.display(18 * scale, .medium))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
-                            // The state is only an icon here (the hero says it in words). A plain
-                            // locked game shows none, its tile carries the padlock already.
-                            if tile.folder == nil { StateLabel(state: model.state(of: game), game: game, iconOnly: true) }
+                            StateLabel(state: model.state(of: game), game: game, iconOnly: true)
                         }
                         .legible(12)
-                        // Where the next tile starts, and the name's bottom edge on the selected
-                        // tile's, whatever the text's height and the row's tile size.
                         .frame(width: label, height: large, alignment: .bottomLeading)
                         .offset(x: TileRow.labelStart(leading: leading + peek, large: large, gap: gap), y: 0)
                         .transition(.opacity)
@@ -498,7 +462,6 @@ struct TileRow: View {
                 }
             }
             .animation(Motion.layout, value: model.selected)
-            .animation(Motion.layout, value: model.homeRetroFolder)
             .animation(Motion.layout, value: model.welcomeShowing)
         }
         .frame(height: large + 10 * scale)
@@ -540,8 +503,7 @@ struct GameTile: View {
             if let icon = game.icon {
                 ArtworkImage(url: icon, maxPixels: 400)
             } else {
-                // A disc without art: a disc, not a controller.
-                Image(systemName: game.retro == nil ? "gamecontroller.fill" : "opticaldisc").font(.system(size: size * 0.32)).foregroundStyle(.white.opacity(0.5))
+                Image(systemName: "gamecontroller.fill").font(.system(size: size * 0.32)).foregroundStyle(.white.opacity(0.5))
             }
             overlay(for: state)
             if look.glass {
@@ -582,17 +544,6 @@ struct GameTile: View {
                     .background(Circle().fill(Color.black.opacity(0.55)).padding(size * 0.035))
                     .accessibilityLabel(T.text(.xboxTitle))
             }
-        case .needsEmulator:
-            // Emulator required: dimmed, with the settings mark its button opens.
-            ZStack(alignment: .bottomTrailing) {
-                Color.black.opacity(0.42)
-                Image(systemName: "gearshape.fill")
-                    .font(.system(size: size * 0.13, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(size * 0.08)
-                    .background(Circle().fill(Color.black.opacity(0.55)).padding(size * 0.035))
-                    .accessibilityLabel(TRetro.text(.retroEmulatorNeeded))
-            }
         case .installing(let step, let fraction):
             VStack {
                 Spacer()
@@ -631,7 +582,6 @@ struct StateLabel: View {
             case .locked where model.prepare.pending.contains(game?.id ?? ""): return ("clock", TPrep.text(.waitingToPrepare), .white.opacity(0.75))
             case .locked: return ("lock.fill", T.text(.locked), .white.opacity(0.75))
             case .unreadable: return ("xmark.octagon.fill", T.text(.unreadableDump), Color(red: 1, green: 0.6, blue: 0.55))
-            case .needsEmulator: return ("gearshape.fill", TRetro.text(.retroEmulatorNeeded), .white.opacity(0.75))
             case .xbox: return ("xbox.logo", T.text(.xboxTitle), .white.opacity(0.75))
             case .queued: return ("clock", T.text(.queued), .white.opacity(0.75))
             case .installing where game.flatMap(model.unlockControl) == .cancelling: return ("xmark.circle", TUnlock.text(.unlockCancelling), .white.opacity(0.75))
@@ -767,9 +717,8 @@ struct HeroInfo: View {
                 InfoCard(title: T.text(.titleID), symbol: "number") {
                     Text(game.titleID).font(.display(17 * scale, .semibold)).foregroundStyle(.white)
                 }
-                // A disc has no PS5 version, engine or community reports, as on Windows and Linux.
-                if game.retro == nil { versionCard }
-                if game.retro == nil { CommunityCard(game: game) }
+                versionCard
+                CommunityCard(game: game)
                 if !game.addons.isEmpty { AddonsCard(addons: game.addons) }
             }
         }
@@ -796,7 +745,6 @@ struct HeroInfo: View {
     private func primaryTitle(_ state: GameState) -> String {
         switch state {
         case .installed: return T.text(.play)
-        case .needsEmulator: return TRetro.text(.retroChooseEmulator)
         case .xbox: return T.text(.xboxTitle)
         case .locked, .unreadable: return T.text(.unlock)
         case .failed: return T.text(.retry)
@@ -838,7 +786,6 @@ struct HeroInfo: View {
     private func primarySymbol(_ state: GameState) -> String {
         switch state {
         case .installed: return "play.fill"
-        case .needsEmulator: return "gearshape.fill"
         case .xbox: return "xbox.logo"
         case .locked, .unreadable: return "lock.open.fill"
         case .failed: return "arrow.clockwise"
@@ -982,8 +929,7 @@ struct LogView: View {
             HStack(spacing: 14 * scale) {
                 Text(T.text(.logTitle) + (model.selectedGame.map { " · " + $0.name } ?? "")).font(.display(30 * scale, .light)).foregroundStyle(.white)
                 Spacer()
-                // A report is about the engine: an emulator's log has none to make.
-                if let game = model.selectedGame, game.retro == nil {
+                if let game = model.selectedGame {
                     ConsoleButton(title: T.text(.makeReport), symbol: "stethoscope", focused: false) { model.makeReport(game) }
                 }
                 ConsoleButton(title: T.text(.close), symbol: "xmark", focused: true) { model.closeOverlay() }
@@ -1070,9 +1016,6 @@ extension AppModel {
             if command == .back { cancelFontWait() }
             return true
         }
-        // A PS1 game in the emulator host on its own screen, or its menu: the controller is the
-        // game's, PS opens its menu.
-        if retroPlay != nil, overlay == nil || retroMenuShown { return retroCommand(command) }
         if command == .home {
             homeButton(hold: false)
             return true
@@ -1089,7 +1032,7 @@ extension AppModel {
             return true
         }
         switch overlay {
-        case .settings, .gameSettings, .confirmUninstall, .updateChoice, .updateRequired, .noSpace, .joinBlocked, .joinOrHost:
+        case .settings, .gameSettings, .confirmUninstall, .updateChoice, .updateRequired, .noSpace, .joinBlocked, .joinOrHost, .xboxReport:
             return panelCommand(command)
         case .gameFiles:
             if command == .back || command == .options {
@@ -1211,8 +1154,6 @@ extension AppModel {
             return browserPlayCommand(command)
         case .quickMenu, .closeGame, .homeMenu, .profileMenu, .confirmQuit, .launcherReport, .confirmDeleteGame, .confirmCancelUnlock, .confirmQuitUnlocks:
             return gameMenuCommand(command)
-        case .retroMenu, .retroOverwriteState:
-            return retroCommand(command)
         case .profilePicker:
             return pickerCommand(command)
         case .addProfile:
@@ -1275,14 +1216,12 @@ extension AppModel {
             }
         }
         switch (focus, command) {
-        // With console folders: through the row that has the selection, Down or Select into a
-        // folder's games, Up or Back out of them (RetroHomeFolders.swift).
         case (.tiles, .left): moveHomeSelection(-1)
         case (.tiles, .right): moveHomeSelection(1)
-        case (.tiles, .down): if !openSelectedHomeFolder() { moveFocus(.actions(0)) }
-        case (.tiles, .up): if !closeHomeFolder() { moveFocus(.top(1)) }
-        case (.tiles, .back): closeHomeFolder()
-        case (.tiles, .select): if !openSelectedHomeFolder() { primaryAction(game) }
+        case (.tiles, .down): moveFocus(.actions(0))
+        case (.tiles, .up): moveFocus(.top(1))
+        case (.tiles, .back): return true
+        case (.tiles, .select): primaryAction(game)
         case (.top(0), .left) where showsUpdateNotice: moveFocus(.notice(restartAfterGame ? 0 : 1))
         case (.top(let index), .left): moveFocus(.top(max(0, index - 1)))
         case (.notice(let index), .left): moveFocus(.notice(max(0, index - 1)))
@@ -1307,7 +1246,7 @@ extension AppModel {
         case (.actions(let index), .select) where cancelShown && index == cancelAction: askCancelUnlock(game)
         case (.actions(let index), .select) where hasTrophyAction && index == trophiesAction: open(.trophies)
         case (.actions, .select): open(.gameSettings)
-        case (_, .options): if selectedHomeFolder == nil { open(.gameSettings) }
+        case (_, .options): open(.gameSettings)
         default: break
         }
         return true
@@ -1388,4 +1327,41 @@ extension AppModel {
         libraryIndex = next
         Sounds.shared.play(.move)
     }
+}
+
+
+extension AppModel {
+    /// The Welcome tile is the first tile and selected: the hero shows it instead of a game.
+    var welcomeShowing: Bool { hasWelcomeTile && welcomeSelected && overlay == nil }
+
+    /// The game the home screen's backdrop and hero show: none over the Welcome tile.
+    var homePreviewGame: Game? { welcomeShowing ? nil : selectedGame }
+
+    func selectWelcomeTile() {
+        welcomeSelected = true
+        focus = .tiles
+        Sounds.shared.play(.move)
+    }
+
+    func leaveWelcomeTile() {
+        welcomeSelected = false
+    }
+
+    func moveHomeSelection(_ delta: Int) {
+        if delta < 0, hasWelcomeTile, selected == 0 {
+            welcomeSelected = true
+            return
+        }
+        welcomeSelected = false
+        moveSelection(delta)
+    }
+
+    func selectHomeTile(_ index: Int, folderContents: Bool = false) {
+        welcomeSelected = false
+        guard games.indices.contains(index) else { return }
+        if selected != index { selected = index }
+        focus = .tiles
+    }
+
+    func closeHomeFolder() -> Bool { false }
 }

@@ -270,7 +270,7 @@ public final class BrowserPadServer: @unchecked Sendable {
     private func pageHeaders(port: UInt16) -> [(String, String)] {
         [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
          ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"),
-         ("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src ws://\(host):\(port); base-uri 'none'; form-action 'none'; frame-ancestors 'none'")]
+         ("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws://\(host):\(port) wss://\(host):\(port); base-uri 'none'; form-action 'none'; frame-ancestors 'none'")]
     }
 
     private func respond(_ peer: Peer, _ status: Int, _ reason: String, headers: [(String, String)] = [], body: Data? = nil) {
@@ -499,6 +499,9 @@ public final class BrowserPadServer: @unchecked Sendable {
             heardAt = Date()
             switch message {
             case .pad(let pad):
+                // A page may repeat the same pad as a keep-alive: it is heard, but the game
+                // already has it, so only a change goes out at once.
+                guard pad != state else { return }
                 state = pad
                 sendPad(pad)
             case .button(let name):
@@ -513,12 +516,14 @@ public final class BrowserPadServer: @unchecked Sendable {
             }
         }
 
-        /// Every 150 ms: the pad again while the page is there (the engine lets a pad go after
-        /// 500 ms of silence), released once the page has gone quiet; the player now and then.
+        /// Every 150 ms tick: the pad again once 220 ms have passed while the page is there (the
+        /// engine lets a pad go after 500 ms of silence), released once the page has gone quiet;
+        /// the player now and then. A changed pad went out at once; this only keeps the engine's
+        /// copy alive, so it is repeated a little under the engine's timeout rather than every frame.
         func tick(now: Date) {
             guard padSession != nil else { return }
             if let state, now.timeIntervalSince(heardAt) < 0.6 {
-                if now.timeIntervalSince(sentAt) >= 0.14 { sendPad(state) }
+                if now.timeIntervalSince(sentAt) >= 0.22 { sendPad(state) }
             } else if !neutralSent {
                 state = nil
                 sendPad(SharePadState())

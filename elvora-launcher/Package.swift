@@ -18,11 +18,8 @@ let package = Package(
                 cSettings: [.unsafeFlags(["-w"])]),
         // macOS's own libarchive (/usr/lib), for games dumped as a zip (GameArchives.swift).
         .systemLibrary(name: "CArchive", path: "Sources/CArchive"),
-        // What the emulator host's client (ElvoraCore/RetroHost) needs from C: sequentially consistent
-        // atomics on the frame ring's `latest` and `reading`, and the CMSG macros for a ring's descriptor.
-        .target(name: "CRetroHost", path: "Sources/CRetroHost"),
         // Game folders, SELF unwrapping, patches and the conversion into a Mac bundle: no UI.
-        .target(name: "ElvoraCore", dependencies: ["CAtrac9", "CArchive", "CRetroHost"], path: "Sources/ElvoraCore"),
+        .target(name: "ElvoraCore", dependencies: ["CAtrac9", "CArchive"], path: "Sources/ElvoraCore"),
         // Share play's audio device for WebRTC: the game's sound in, the received sound out.
         .target(name: "CShareAudio", dependencies: [.product(name: "WebRTC", package: "WebRTC")], path: "Sources/CShareAudio"),
         // Share play over WebRTC: the host's stream to each viewer and a viewer's side of it.
@@ -36,11 +33,8 @@ let package = Package(
         .executableTarget(name: "Elvora", dependencies: ["ElvoraCore", "ElvoraSharePlay", "ElvoraOnline", "ElvoraMediaServer", .product(name: "WebRTC", package: "WebRTC")], path: "Sources/Elvora"),
         // The same pipeline from the command line, for scripted checks.
         .executableTarget(name: "elvora-tool", dependencies: ["ElvoraCore"], path: "Sources/elvora-tool"),
-        // The emulator host's side of the RetroHost tests, where Swift cannot reach: a ring's shared
-        // memory object (shm_open is variadic) and sendmsg with descriptors (the CMSG macros).
-        .target(name: "CRetroHostTesting", path: "Tests/CRetroHostTesting"),
         // Unit tests of the core, run with `swift test`.
-        .testTarget(name: "ElvoraCoreTests", dependencies: ["ElvoraCore", "CRetroHostTesting"], path: "Tests/ElvoraCoreTests", exclude: ["Fixtures"]),
+        .testTarget(name: "ElvoraCoreTests", dependencies: ["ElvoraCore"], path: "Tests/ElvoraCoreTests", exclude: ["Fixtures"]),
         // Share play's WebRTC wiring end to end in one process, with a synthetic picture.
         .testTarget(name: "ElvoraSharePlayTests", dependencies: ["ElvoraSharePlay"], path: "Tests/ElvoraSharePlayTests"),
         // The media server end to end against a LiveKit dev server, when CONCORDIA_LIVEKIT_URL names one.

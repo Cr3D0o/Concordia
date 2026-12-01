@@ -3,7 +3,7 @@ import XCTest
 
 /// A tester's feedback of 11 November 2026 on the original launcher (Slick Daddy), the parts under the
 /// Mac launcher's screens: what a paired device is, the countries a profile can name, and how to
-/// get the tools Update from Git misses.
+/// get the tools a build misses.
 final class SlickFeedbackCoreTests: XCTestCase {
     func testAPairedDevicesKindIsReadFromItsName() {
         XCTAssertEqual(PhoneLabel("Android · Web").kind, .android)

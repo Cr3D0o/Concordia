@@ -1,937 +1,1743 @@
 <!doctype html>
 <!--
-  Elvora browser pad: a phone with no app scans the launcher's QR code and this page becomes a
-  DualSense. One file, no outside requests; the Mac launcher (tools/macos/launcher) and the
-  Windows/Linux launcher (Elvora-Desktop) serve this same file. Its WebSocket protocol is written
-  down in BrowserPadInput.swift / browser_pad_input.dart.
+  Elvora browser controller: a phone or computer opens the launcher's QR link and this page
+  becomes a controller. One self-contained file, no outside requests. The wire format is the
+  existing BrowserPadInput.swift protocol: pad state, PS/Create, ping/latency and text prompts.
+  A page may use #demo=pad|menu|pair|busy|expired|denied|lost|unavailable|left|type|connecting
+  to render a state without a launcher, for screenshots and visual checks.
 -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#0a0e18" media="(prefers-color-scheme: dark)">
-<meta name="theme-color" content="#eceef3" media="(prefers-color-scheme: light)">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#06080d">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Elvora Pad">
 <meta name="format-detection" content="telephone=no">
-<meta name="elvora-browser-pad" content="1">
+<meta name="elvora-browser-pad" content="2">
 <title>Elvora Pad</title>
 <style>
 :root {
-  --accent: #4f94ff;
-  --deep: #070b16;
-  --middle: #15213d;
-  --shell: #0b0f19;
-  --surface: #191e2b;
-  --surface-hi: #232a3b;
-  --line: rgba(255, 255, 255, 0.09);
-  --ink: #eef2fb;
-  --ink-soft: rgba(238, 242, 251, 0.62);
-  --ink-faint: rgba(238, 242, 251, 0.34);
-  --glyph: rgba(238, 242, 251, 0.82);
-  --shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 10px 24px -10px rgba(0, 0, 0, 0.7);
-  --press: rgba(255, 255, 255, 0.10);
-  --pad-face: #10141f;
-  --texture: 0.075;
-  --green: #4cd97b;
-  --orange: #ff9f33;
-  --t-cross: #7fb0ff;
-  --t-circle: #ff6b7d;
-  --t-square: #f58ad8;
-  --t-triangle: #4fe0b6;
+  --bg: #06080d;
+  --bg-lift: #0a0e16;
+  --panel: #0e131d;
+  --surface: #141b27;
+  --surface-hi: #1b2433;
+  --line: rgba(255, 255, 255, 0.085);
+  --line-hi: rgba(255, 255, 255, 0.16);
+  --ink: #f4f7fc;
+  --ink-soft: #a7b1c2;
+  --ink-faint: #6d788b;
+  --accent: #5b9dff;
+  --accent-2: #8a7dff;
+  --green: #45d99a;
+  --amber: #ffbd5c;
+  --red: #ff7082;
+  --light: var(--accent);
+  --u: 1px;
+  --bar-h: 56px;
+  --radius: 16px;
+  --t-cross: #7eb2ff;
+  --t-circle: #ff7386;
+  --t-square: #f293e2;
+  --t-triangle: #59e2bd;
   color-scheme: dark;
 }
-@media (prefers-color-scheme: light) {
-  /* The white DualSense: a pale shell, white controls, the touchpad's black middle kept. */
-  :root {
-    --deep: #e3e6ee;
-    --middle: #f6f7fa;
-    --shell: #eceef3;
-    --surface: #ffffff;
-    --surface-hi: #f4f6fa;
-    --line: rgba(14, 22, 44, 0.10);
-    --ink: #0f1626;
-    --ink-soft: rgba(15, 22, 38, 0.64);
-    --ink-faint: rgba(15, 22, 38, 0.38);
-    --glyph: rgba(15, 22, 38, 0.78);
-    --shadow: 0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 8px 20px -10px rgba(20, 30, 60, 0.35), 0 1px 2px rgba(20, 30, 60, 0.12);
-    --press: rgba(14, 22, 44, 0.07);
-    --pad-face: #ffffff;
-    --texture: 0.10;
-    --t-cross: #2f6fe0;
-    --t-circle: #e0364c;
-    --t-square: #c63ea3;
-    --t-triangle: #0f9e79;
-    color-scheme: light;
-  }
-}
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
 html, body {
   margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none;
-  background: var(--shell); color: var(--ink);
-  font: 500 15px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Noto Sans", system-ui, sans-serif;
+  background: var(--bg); color: var(--ink);
+  font: 500 15px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Noto Sans", system-ui, sans-serif;
   -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-text-size-adjust: 100%;
   touch-action: none;
 }
 body { position: fixed; inset: 0; }
-#stage {
-  position: fixed; inset: 0; overflow: hidden;
-  background:
-    radial-gradient(120% 90% at 50% -10%, color-mix(in srgb, var(--middle) 85%, var(--accent) 15%) 0%, transparent 60%),
-    radial-gradient(90% 80% at 50% 120%, var(--deep), transparent 70%),
-    var(--shell);
+button { font: inherit; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+#app { position: fixed; inset: 0; overflow: hidden; background:
+  radial-gradient(90% 60% at 50% -12%, rgba(91, 157, 255, 0.10), transparent 70%),
+  var(--bg);
 }
-@media (prefers-color-scheme: light) {
-  #stage { background: radial-gradient(120% 90% at 50% -10%, #ffffff 0%, transparent 60%), radial-gradient(90% 80% at 50% 120%, var(--deep), transparent 70%), var(--shell); }
-}
-/* The DualSense's grips carry a micro-texture of tiny PlayStation shapes; so do these. */
-.grip {
-  position: absolute; bottom: -4%; width: 46%; height: 70%; pointer-events: none; opacity: var(--texture);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='28' fill='none' stroke='%23888' stroke-width='1.1' stroke-linejoin='round'%3E%3Cpath d='M7 2.2 10.4 8H3.6z'/%3E%3Ccircle cx='21' cy='5.4' r='3'/%3E%3Cpath d='M4.4 17.6l5.2 5.2M9.6 17.6l-5.2 5.2'/%3E%3Crect x='18' y='17.2' width='6' height='6'/%3E%3C/svg%3E");
-  background-size: 14px 14px;
-}
-.grip.left { left: -6%; -webkit-mask-image: radial-gradient(70% 70% at 30% 85%, #000 30%, transparent 72%); mask-image: radial-gradient(70% 70% at 30% 85%, #000 30%, transparent 72%); }
-.grip.right { right: -6%; -webkit-mask-image: radial-gradient(70% 70% at 70% 85%, #000 30%, transparent 72%); mask-image: radial-gradient(70% 70% at 70% 85%, #000 30%, transparent 72%); }
+body.gated #app { background: var(--bg); }
 
-.ctl { position: absolute; display: grid; place-items: center; color: var(--glyph); }
-.key {
+/* ---------- Header ---------- */
+.topbar {
+  position: absolute; inset: 0 0 auto 0; z-index: 6;
+  height: calc(var(--bar-h) + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) max(14px, env(safe-area-inset-right)) 0 max(14px, env(safe-area-inset-left));
+  display: flex; align-items: center; gap: 10px;
+  background: linear-gradient(180deg, rgba(6, 8, 13, 0.98), rgba(6, 8, 13, 0.86));
+  border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+  -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
+}
+body.gated .topbar { opacity: 0; pointer-events: none; }
+.brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.brand-mark {
+  width: 25px; height: 25px; flex: none; display: grid; place-items: center;
+  border: 1px solid color-mix(in srgb, var(--accent) 52%, transparent); border-radius: 7px;
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  color: var(--accent); font-size: 11px; font-weight: 800; letter-spacing: -0.03em;
+}
+.brand-name { font-size: 11px; font-weight: 750; letter-spacing: 0.24em; color: var(--ink); white-space: nowrap; }
+.status {
+  position: absolute; left: 50%; transform: translateX(-50%);
+  height: 27px; padding: 0 11px; border-radius: 999px; border: 1px solid var(--line);
+  display: inline-flex; align-items: center; gap: 7px;
+  background: rgba(20, 27, 39, 0.72); color: var(--ink-soft);
+  font-size: 10px; font-weight: 750; letter-spacing: 0.10em; text-transform: uppercase; white-space: nowrap;
+}
+.status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-faint); flex: none; }
+.status[data-state="connected"] .status-dot { background: var(--green); box-shadow: 0 0 9px color-mix(in srgb, var(--green) 65%, transparent); }
+.status[data-state="connecting"] .status-dot,
+.status[data-state="pairing"] .status-dot,
+.status[data-state="busy"] .status-dot,
+.status[data-state="reconnecting"] .status-dot { background: var(--amber); box-shadow: 0 0 9px color-mix(in srgb, var(--amber) 55%, transparent); animation: breathe 1.9s ease-in-out infinite; }
+.status[data-state="offline"] .status-dot,
+.status[data-state="ended"] .status-dot { background: var(--red); }
+.bar-actions { margin-left: auto; display: flex; align-items: center; gap: 7px; }
+.meta-chip {
+  height: 27px; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid var(--line); border-radius: 8px; color: var(--ink-soft);
+  font-size: 11px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.meta-chip[data-quality="good"] { color: color-mix(in srgb, var(--green) 82%, var(--ink)); }
+.meta-chip[data-quality="ok"] { color: var(--ink-soft); }
+.meta-chip[data-quality="slow"] { color: var(--amber); }
+.player-badge { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 30%, transparent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.icon-button {
+  width: 44px; height: 44px; display: grid; place-items: center; padding: 0;
+  border: 1px solid var(--line); border-radius: 11px; background: var(--surface); color: var(--ink-soft);
+  cursor: pointer; transition: color 140ms, border-color 140ms, background-color 140ms, transform 120ms;
+}
+.icon-button svg { width: 19px; height: 19px; fill: currentColor; }
+.icon-button:hover { color: var(--ink); border-color: var(--line-hi); }
+.icon-button:active { transform: scale(0.94); }
+.icon-button:disabled { opacity: 0.4; pointer-events: none; }
+@media (max-width: 520px) {
+  .brand-name { display: none; }
+  .status { font-size: 9px; padding: 0 9px; }
+  .meta-chip { padding: 0 7px; }
+}
+@media (max-width: 380px) {
+  /* The connection card in the menu carries the same reading. */
+  #latency { display: none; }
+}
+@media (max-height: 640px) {
+  /* Short phones: the sheet's actions stay on screen; the verbose hint can go. */
+  .sheet { padding-top: 14px; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+  .sheet-head { margin-bottom: 8px; }
+  .connection-card { padding: 8px 12px; margin-bottom: 8px; }
+  .row { padding: 8px 1px; }
+  .hint { display: none; }
+  .sheet .actions { margin-top: 10px; }
+}
+@media (max-height: 420px) and (orientation: landscape) {
+  :root { --bar-h: 50px; }
+  .topbar { gap: 7px; }
+  .icon-button { width: 44px; height: 44px; }
+}
+
+/* ---------- The pad ---------- */
+#pad { position: absolute; inset: 0; touch-action: none; }
+#pad.disabled { opacity: 0.55; filter: saturate(0.55); }
+#pad.disabled .control, #pad.disabled .stick, #pad.disabled .touchpad { pointer-events: none; }
+.glow { position: absolute; left: 50%; top: 0; width: 70vw; height: 34vh; transform: translateX(-50%); pointer-events: none; opacity: 0.7;
+  background: radial-gradient(50% 50% at 50% 50%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 72%); }
+
+.control {
+  position: absolute; display: grid; place-items: center; padding: 0; margin: 0;
+  border: 1px solid var(--line); border-radius: 13px;
   background: linear-gradient(180deg, var(--surface-hi), var(--surface));
-  box-shadow: var(--shadow); border: 1px solid var(--line);
-  transition: transform 120ms cubic-bezier(.2, .8, .2, 1), background-color 120ms, box-shadow 120ms;
+  color: var(--ink); box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 16px 28px -20px rgba(0, 0, 0, 0.95);
+  font-size: calc(var(--u) * 12px); font-weight: 750; letter-spacing: 0.06em;
+  transition: transform 110ms cubic-bezier(.2,.8,.2,1), border-color 110ms, background-color 110ms, box-shadow 110ms;
+  cursor: pointer; touch-action: none;
 }
-.key.on { transform: scale(0.93); transition-duration: 0ms; box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent), 0 0 22px -4px color-mix(in srgb, var(--accent) 55%, transparent); }
-.key.on::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--press); }
-.pill { border-radius: 999px; }
-.round { border-radius: 50%; }
-.label { font-weight: 700; letter-spacing: 0.02em; font-size: calc(var(--s) * 15px); }
-.label small { font-weight: 600; opacity: 0.6; font-size: 0.72em; margin-left: 0.12em; }
-svg { display: block; overflow: visible; }
-
-.face svg { width: 46%; height: 46%; }
-.face svg * { fill: none; stroke: currentColor; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }
-.face.on { color: var(--hue); box-shadow: 0 0 0 1px color-mix(in srgb, var(--hue) 55%, transparent), 0 0 26px -4px color-mix(in srgb, var(--hue) 70%, transparent); }
-.face.cross { --hue: var(--t-cross); }
-.face.circle { --hue: var(--t-circle); }
-.face.square { --hue: var(--t-square); }
-.face.triangle { --hue: var(--t-triangle); }
-
-.dpad-plate { position: absolute; border-radius: 50%; background: radial-gradient(circle, var(--press), transparent 70%); pointer-events: none; }
-.arrow { border-radius: calc(var(--s) * 12px); }
-.arrow svg { width: 38%; height: 38%; }
-.arrow svg path { fill: currentColor; }
-
-.stick-zone { position: absolute; pointer-events: none; }
-.stick-base {
-  position: absolute; border-radius: 50%;
-  background: radial-gradient(circle at 50% 50%, transparent 52%, var(--press) 53%, transparent 70%), color-mix(in srgb, var(--surface) 55%, transparent);
-  border: 1px solid var(--line);
-  transition: transform 200ms cubic-bezier(.2, .9, .3, 1.15);
+.control .sub { display: block; margin-top: 1px; color: var(--ink-faint); font-size: calc(var(--u) * 8px); font-weight: 650; letter-spacing: 0.1em; }
+.control.pressed {
+  transform: scale(0.945); transition-duration: 0ms;
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 20%, var(--surface-hi)), color-mix(in srgb, var(--accent) 8%, var(--surface)));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent), 0 0 26px -7px color-mix(in srgb, var(--accent) 70%, transparent);
 }
-.stick-base.held { transition: none; }
+.control:focus-visible, .touchpad:focus-visible, .dir:focus-visible, .face-button:focus-visible, .icon-button:focus-visible, .btn:focus-visible, .switch:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 3px;
+}
+.shoulder { font-size: calc(var(--u) * 11px); }
+.trigger { height: 38px; border-radius: 12px; }
+.bumper { height: 34px; border-radius: 12px; }
+.mini { width: 38px; height: 28px; border-radius: 9px; color: var(--ink-soft); }
+.mini svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.system.pressed { color: var(--accent); }
+#psButton { width: 42px; height: 42px; border-radius: 50%; font-size: calc(var(--u) * 10px); letter-spacing: 0.04em; }
+#psButton::after { content: ""; position: absolute; inset: 4px; border-radius: 50%; border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent); pointer-events: none; }
+#psButton.pressed::after { border-color: color-mix(in srgb, var(--accent) 65%, transparent); }
+
+/* Touchpad: dark glass, the light bar under it. */
+.touchpad {
+  position: absolute; display: grid; place-items: center; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 17px 17px 22px 22px;
+  background: linear-gradient(180deg, #0b0f17, #0a0d14 72%, #080b11);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.045) inset, 0 18px 32px -24px #000;
+  color: var(--ink-faint); cursor: pointer; touch-action: none;
+  transition: transform 110ms cubic-bezier(.2,.8,.2,1), border-color 140ms;
+}
+.touchpad.pressed { transform: scale(0.985); border-color: color-mix(in srgb, var(--accent) 34%, transparent); }
+.touchpad-label { font-size: calc(var(--u) * 8px); font-weight: 700; letter-spacing: 0.20em; text-transform: uppercase; opacity: 0.68; transform: translateY(1px); }
+.touchpad-light { position: absolute; left: 13%; right: 13%; bottom: 7px; height: 2px; border-radius: 2px; background: var(--light); box-shadow: 0 0 10px var(--light); opacity: 0.8; transition: background-color 260ms, box-shadow 260ms; }
+body.rumble .touchpad-light { opacity: 1; filter: brightness(1.4); }
+.finger { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--accent) 85%, white); background: color-mix(in srgb, var(--accent) 25%, transparent); pointer-events: none; display: none; }
+
+/* Clusters are square hit areas; their visual buttons are laid out inside. */
+.cluster { position: absolute; border-radius: 50%; touch-action: none; }
+.cluster::before { content: ""; position: absolute; inset: -4%; border-radius: 50%; border: 1px solid rgba(255, 255, 255, 0.045); background: radial-gradient(circle, rgba(255, 255, 255, 0.028), transparent 66%); pointer-events: none; }
+.cluster-center { position: absolute; left: 50%; top: 50%; width: 19%; height: 19%; transform: translate(-50%, -50%); border-radius: 50%; border: 1px solid var(--line); background: var(--panel); pointer-events: none; }
+.dir, .face-button {
+  position: absolute; left: 50%; top: 50%; display: grid; place-items: center; padding: 0; margin: 0;
+  border: 1px solid var(--line); background: linear-gradient(180deg, var(--surface-hi), var(--surface));
+  color: var(--ink-soft); cursor: pointer; touch-action: none;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 10px 20px -16px #000;
+  transition: transform 100ms, color 100ms, border-color 100ms, background-color 100ms, box-shadow 100ms;
+}
+.dir { width: 40%; height: 40%; border-radius: 11px; }
+.dir svg { width: 42%; height: 42%; fill: currentColor; }
+.dir.pressed { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 58%, transparent); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); box-shadow: 0 0 18px -6px var(--accent); }
+.face-button { width: 42%; height: 42%; border-radius: 50%; background: radial-gradient(circle at 50% 34%, var(--surface-hi), var(--surface) 72%); }
+.face-button svg { width: 46%; height: 46%; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.face-button[data-face="triangle"] { color: var(--t-triangle); }
+.face-button[data-face="circle"] { color: var(--t-circle); }
+.face-button[data-face="cross"] { color: var(--t-cross); }
+.face-button[data-face="square"] { color: var(--t-square); }
+.face-button.pressed { color: #fff; border-color: color-mix(in srgb, var(--accent) 65%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent), 0 0 20px -5px currentColor; }
+.face-button.pressed svg { stroke: currentColor; }
+
+/* Sticks */
+.stick {
+  position: absolute; border-radius: 50%; pointer-events: none;
+  background: radial-gradient(circle at 50% 38%, #1b2432, #0c1018 68%);
+  border: 1px solid var(--line); box-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 18px 30px -24px #000;
+}
+.stick::after { content: ""; position: absolute; inset: 11%; border-radius: 50%; border: 1px solid rgba(255, 255, 255, 0.045); }
 .stick-knob {
-  position: absolute; left: 50%; top: 50%; border-radius: 50%;
-  background: radial-gradient(circle at 50% 38%, var(--surface-hi), var(--surface) 70%);
-  box-shadow: var(--shadow), 0 0 0 1px var(--line);
-  transform: translate(-50%, -50%);
-  transition: transform 160ms cubic-bezier(.2, .9, .3, 1.2);
+  position: absolute; left: 50%; top: 50%; width: 58%; height: 58%; border-radius: 50%;
+  transform: translate(-50%, -50%); transition: transform 160ms cubic-bezier(.2,.9,.3,1.15), box-shadow 120ms, border-color 120ms;
+  background: radial-gradient(circle at 50% 32%, #293445, #151c27 68%);
+  border: 1px solid var(--line-hi); box-shadow: 0 1px 0 rgba(255, 255, 255, 0.07) inset, 0 8px 15px -10px #000;
 }
-.stick-knob::before { content: ""; position: absolute; inset: 22%; border-radius: 50%; border: 1px solid var(--line); }
-.stick-base.held .stick-knob { transition: none; box-shadow: var(--shadow), 0 0 0 1.5px color-mix(in srgb, var(--accent) 70%, transparent), 0 0 24px -6px var(--accent); }
-.stick-base.click .stick-knob { background: color-mix(in srgb, var(--accent) 30%, var(--surface)); }
+.stick.held .stick-knob { transition: none; }
+.stick.click .stick-knob { border-color: color-mix(in srgb, var(--accent) 72%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent), 0 0 20px -4px var(--accent); }
+.stick-label { position: absolute; left: 50%; bottom: 7%; transform: translateX(-50%); color: var(--ink-faint); font-size: calc(var(--u) * 8px); font-weight: 750; letter-spacing: 0.08em; pointer-events: none; }
+.stick-zone { position: absolute; pointer-events: none; }
 
-#touchpad {
-  border-radius: calc(var(--s) * 18px) calc(var(--s) * 18px) calc(var(--s) * 30px) calc(var(--s) * 30px);
-  background: linear-gradient(180deg, var(--pad-face), color-mix(in srgb, var(--pad-face) 85%, var(--deep)));
-  box-shadow: var(--shadow); border: 1px solid var(--line); overflow: visible;
+.leds { position: absolute; display: flex; gap: 5px; transform: translateX(-50%); pointer-events: none; }
+.leds i { width: calc(var(--u) * 5px); height: 2px; border-radius: 2px; background: rgba(255, 255, 255, 0.12); transition: background-color 220ms, box-shadow 220ms; }
+.leds i.lit { background: var(--ink); box-shadow: 0 0 7px rgba(255, 255, 255, 0.65); }
+
+/* ---------- Connection gate ---------- */
+.gate {
+  position: fixed; inset: 0; z-index: 20; display: grid; place-items: center;
+  padding: calc(env(safe-area-inset-top) + 22px) 18px calc(env(safe-area-inset-bottom) + 22px);
+  background:
+    radial-gradient(70% 52% at 50% 15%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 72%),
+    var(--bg);
+  overflow: auto;
 }
-#touchpad.on { transform: scale(0.985); }
-#touchpad .hint { font-size: calc(var(--s) * 11px); letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-faint); font-weight: 700; }
-/* The light bar runs along both sides of the touchpad, in the colour the game sets. */
-.lightbar { position: absolute; top: 14%; bottom: 10%; width: calc(var(--s) * 4px); border-radius: 4px; background: var(--light, var(--accent)); box-shadow: 0 0 calc(var(--s) * 14px) calc(var(--s) * 2px) var(--light, var(--accent)); opacity: 0.85; transition: background-color 300ms, box-shadow 300ms, opacity 200ms; }
-.lightbar.l { left: calc(var(--s) * -10px); }
-.lightbar.r { right: calc(var(--s) * -10px); }
-body.rumble .lightbar { opacity: 1; filter: brightness(1.35); }
-.finger { position: absolute; width: calc(var(--s) * 26px); height: calc(var(--s) * 26px); margin: calc(var(--s) * -13px); border-radius: 50%; background: color-mix(in srgb, var(--accent) 30%, transparent); border: 1.5px solid var(--accent); pointer-events: none; }
-
-#leds { position: absolute; display: flex; gap: calc(var(--s) * 9px); pointer-events: none; transform: translateX(-50%); }
-#leds i { width: calc(var(--s) * 7px); height: calc(var(--s) * 3px); border-radius: 2px; background: var(--line); transition: background-color 250ms, box-shadow 250ms; }
-#leds i.lit { background: var(--ink); box-shadow: 0 0 8px rgba(255, 255, 255, 0.55); }
-
-.sys svg { width: 44%; height: 44%; }
-.sys svg * { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
-#ps { color: var(--ink); }
-#ps .label { font-size: calc(var(--s) * 13px); letter-spacing: 0.04em; }
-
-/* The menu: a small round key in the gap between the two sticks' thumb areas, never over them. */
-#chip {
-  position: absolute; width: calc(var(--s) * 38px); height: calc(var(--s) * 38px); border-radius: 50%;
-  background: color-mix(in srgb, var(--surface) 78%, transparent); border: 1px solid var(--line); box-shadow: var(--shadow);
-  color: var(--ink-soft); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); transform: translate(-50%, -50%);
-  transition: transform 140ms cubic-bezier(.2, .8, .2, 1);
+.gate-card {
+  position: relative; width: min(410px, 100%); padding: 27px 27px 22px; text-align: center;
+  border: 1px solid var(--line); border-radius: 24px;
+  background: linear-gradient(180deg, rgba(20, 27, 39, 0.97), rgba(10, 14, 21, 0.99));
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 42px 80px -46px #000;
+  animation: card-in 300ms cubic-bezier(.2,.9,.3,1) both;
 }
-#chip.on { transform: translate(-50%, -50%) scale(0.92); transition-duration: 0ms; }
-.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--orange); box-shadow: 0 0 7px var(--orange); flex: none; }
-.dot.ok, #chip.ok .dot { background: var(--green); box-shadow: 0 0 7px var(--green); }
-#chip .dot { position: absolute; top: 1px; right: 1px; border: 1.5px solid var(--shell); box-sizing: content-box; }
-#chip .ms { position: absolute; top: 100%; left: 50%; transform: translateX(-50%); margin-top: calc(var(--s) * 4px); font-size: max(10px, calc(var(--s) * 11px)); font-weight: 600; color: var(--ink-faint); font-variant-numeric: tabular-nums; white-space: nowrap; pointer-events: none; }
-#chip button { all: unset; position: absolute; inset: 0; display: grid; place-items: center; border-radius: 50%; color: var(--ink); }
-#chip button svg { width: 52%; height: 52%; }
-.card .link { display: flex; align-items: center; justify-content: center; gap: 8px; margin: 0 0 10px; color: var(--ink-soft); font-size: 14px; font-weight: 600; }
-.card .link b { color: var(--ink); font-weight: 600; max-width: 60vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.card .link .ms { font-variant-numeric: tabular-nums; }
-
-/* Cards over the pad: connecting, the pairing code, waiting, refused; the menu. */
-#veil { position: fixed; inset: 0; display: grid; place-items: center; padding: 16px; background: color-mix(in srgb, var(--shell) 55%, transparent); -webkit-backdrop-filter: blur(14px) saturate(1.2); backdrop-filter: blur(14px) saturate(1.2); z-index: 10; opacity: 1; transition: opacity 220ms ease-out; }
-#veil.hidden { opacity: 0; pointer-events: none; }
-.card { width: min(460px, 100%); padding: 26px 28px 24px; border-radius: 28px; text-align: center; background: color-mix(in srgb, var(--surface) 88%, transparent); border: 1px solid var(--line); box-shadow: 0 30px 60px -30px rgba(0, 0, 0, 0.6); animation: rise 380ms cubic-bezier(.2, .9, .25, 1.12) both; }
-@keyframes rise { from { opacity: 0; transform: translateY(14px) scale(0.96); } to { opacity: 1; transform: none; } }
-.card .mark { width: 46px; height: 46px; margin: 0 auto 12px; color: var(--accent); }
-.card .mark svg * { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
-.card h1 { margin: 0 0 6px; font-size: 25px; line-height: 1.08; letter-spacing: -0.02em; font-weight: 700; text-wrap: balance; }
-.card p { margin: 0; color: var(--ink-soft); font-size: 15px; text-wrap: pretty; }
-.code { display: flex; justify-content: center; gap: 10px; margin: 18px 0 14px; }
-.code b { width: 54px; height: 66px; display: grid; place-items: center; border-radius: 16px; font: 700 38px/1 ui-rounded, -apple-system, "SF Pro Rounded", system-ui, sans-serif; font-variant-numeric: tabular-nums; background: var(--surface-hi); border: 1px solid var(--line); box-shadow: var(--shadow); color: var(--ink); animation: rise 420ms cubic-bezier(.2, .9, .25, 1.12) both; }
-.code b:nth-child(2) { animation-delay: 40ms; } .code b:nth-child(3) { animation-delay: 80ms; } .code b:nth-child(4) { animation-delay: 120ms; }
-.spinner { width: 26px; height: 26px; margin: 16px auto 2px; border-radius: 50%; border: 2.5px solid var(--line); border-top-color: var(--accent); animation: spin 900ms linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
-.actions { display: flex; gap: 10px; justify-content: center; margin-top: 18px; flex-wrap: wrap; }
-.btn { all: unset; cursor: pointer; padding: 11px 20px; border-radius: 999px; font-weight: 700; font-size: 15px; background: var(--press); color: var(--ink); border: 1px solid var(--line); transition: transform 120ms cubic-bezier(.2, .8, .2, 1); }
-.btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+.gate-card::before { content: ""; position: absolute; inset: 0 14% auto; height: 1px; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 65%, transparent), transparent); opacity: 0.75; }
+.gate-brand { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 24px; color: var(--ink); }
+.gate-brand .brand-mark { width: 27px; height: 27px; }
+.gate-brand .brand-name { font-size: 10px; }
+.gate-mark {
+  width: 46px; height: 46px; margin: 0 auto 17px; display: grid; place-items: center; border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--accent);
+}
+.gate-mark svg { width: 23px; height: 23px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.gate[data-phase="lost"] .gate-mark,
+.gate[data-phase="unavailable"] .gate-mark,
+.gate[data-phase="denied"] .gate-mark { border-color: color-mix(in srgb, var(--red) 35%, transparent); background: color-mix(in srgb, var(--red) 8%, transparent); color: var(--red); }
+.gate[data-phase="expired"] .gate-mark,
+.gate[data-phase="protocol"] .gate-mark { border-color: color-mix(in srgb, var(--amber) 38%, transparent); background: color-mix(in srgb, var(--amber) 8%, transparent); color: var(--amber); }
+.eyebrow { margin: 0 0 9px; color: var(--accent); font-size: 9px; font-weight: 800; letter-spacing: 0.20em; text-transform: uppercase; }
+.gate h1 { margin: 0 0 8px; font-size: clamp(23px, 5.4vw, 28px); line-height: 1.12; letter-spacing: -0.035em; font-weight: 750; text-wrap: balance; }
+.gate-copy { margin: 0 auto; max-width: 34ch; color: var(--ink-soft); font-size: 14px; line-height: 1.55; text-wrap: pretty; }
+.code { display: flex; justify-content: center; gap: 8px; margin: 20px 0 15px; }
+.code span {
+  width: 48px; height: 56px; display: grid; place-items: center; border-radius: 14px;
+  border: 1px solid var(--line); background: var(--surface-hi); color: var(--ink);
+  font: 750 30px/1 ui-rounded, -apple-system, "SF Pro Rounded", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums; box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+}
+.gate-foot { margin: 17px 0 0; color: var(--ink-faint); font-size: 11px; font-weight: 600; letter-spacing: 0.02em; }
+.gate-actions { display: flex; justify-content: center; gap: 9px; flex-wrap: wrap; margin-top: 20px; }
+.spinner {
+  width: 18px; height: 18px; margin: 14px auto 0; border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.12); border-top-color: var(--accent);
+  animation: spin 850ms linear infinite;
+}
+.spinner.small { width: 13px; height: 13px; margin: 0; border-width: 1.5px; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  min-height: 44px; padding: 0 17px; border: 1px solid var(--line); border-radius: 11px;
+  background: var(--surface); color: var(--ink); font-size: 13px; font-weight: 700; cursor: pointer;
+  transition: transform 120ms, background-color 140ms, border-color 140ms;
+}
+.btn:hover { border-color: var(--line-hi); }
 .btn:active { transform: scale(0.97); }
-.btn:focus-visible, #chip button:focus-visible, .switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 2px; border-top: 1px solid var(--line); text-align: left; }
+.btn.primary { border-color: transparent; background: var(--accent); color: #051022; }
+.btn.quiet { background: transparent; color: var(--ink-soft); }
+.btn.danger { background: transparent; border-color: color-mix(in srgb, var(--red) 28%, transparent); color: var(--red); }
+
+/* Reconnecting is a banner, so a brief drop does not throw the pad away. */
+.banner {
+  position: fixed; z-index: 12; top: calc(var(--bar-h) + env(safe-area-inset-top) + 10px); left: 50%; transform: translateX(-50%);
+  display: inline-flex; align-items: center; gap: 8px; max-width: calc(100vw - 28px);
+  padding: 8px 12px; border: 1px solid var(--line); border-radius: 999px;
+  background: rgba(17, 23, 33, 0.94); color: var(--ink-soft); font-size: 12px; font-weight: 650; white-space: nowrap;
+  box-shadow: 0 12px 30px -20px #000; animation: banner-in 180ms ease-out both;
+}
+.banner .spinner { border-top-color: var(--amber); }
+
+.toast {
+  position: fixed; z-index: 14; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 18px); transform: translateX(-50%);
+  display: inline-flex; align-items: center; gap: 7px; padding: 8px 12px; border: 1px solid var(--line);
+  border-radius: 999px; background: rgba(17, 23, 33, 0.96); color: var(--ink-soft);
+  font-size: 12px; font-weight: 650; white-space: nowrap; box-shadow: 0 14px 30px -20px #000;
+  animation: toast-in 220ms ease-out both;
+}
+.toast b { color: var(--ink); font-weight: 700; }
+.toast .status-dot { background: var(--green); box-shadow: 0 0 8px color-mix(in srgb, var(--green) 65%, transparent); }
+
+/* ---------- Sheets: menu and text prompt ---------- */
+.sheet-layer {
+  position: fixed; inset: 0; z-index: 30; display: flex; align-items: flex-end; justify-content: center;
+  padding: env(safe-area-inset-top) 0 0; background: rgba(3, 5, 9, 0.62);
+  animation: fade-in 160ms ease-out both;
+}
+.sheet {
+  width: min(460px, 100%); max-height: calc(100dvh - env(safe-area-inset-top) - 14px); overflow: auto;
+  padding: 20px 20px calc(18px + env(safe-area-inset-bottom));
+  border: 1px solid var(--line); border-bottom: 0; border-radius: 24px 24px 0 0;
+  background: #111722; color: var(--ink); box-shadow: 0 -20px 60px -20px #000;
+  animation: sheet-up 260ms cubic-bezier(.2,.9,.3,1) both;
+}
+.sheet-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
+.sheet-head h1 { margin: 3px 0 0; font-size: 22px; line-height: 1.12; letter-spacing: -0.03em; font-weight: 750; }
+.sheet-head .icon-button { margin-left: auto; flex: none; }
+.sheet .eyebrow { color: var(--ink-faint); }
+.connection-card {
+  display: flex; align-items: center; gap: 10px; padding: 10px 13px; margin-bottom: 12px;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--panel);
+}
+.connection-card .status-dot { width: 7px; height: 7px; }
+.connection-card .name { flex: 1; min-width: 0; }
+.connection-card .name b { display: block; font-size: 14px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.connection-card .name small { display: block; margin-top: 2px; color: var(--ink-faint); font-size: 11px; }
+.connection-card .quality { color: var(--ink-soft); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 10px 1px; border-top: 1px solid var(--line); }
 .row:first-of-type { border-top: 0; }
-.row span { font-weight: 600; }
-.row small { display: block; color: var(--ink-faint); font-weight: 500; font-size: 13px; }
-.switch { all: unset; flex: none; width: 46px; height: 28px; border-radius: 999px; background: var(--line); position: relative; cursor: pointer; transition: background-color 180ms; }
-.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); transition: transform 220ms cubic-bezier(.2, .9, .3, 1.2); }
-.switch[aria-checked="true"] { background: var(--accent); }
-.switch[aria-checked="true"]::after { transform: translateX(18px); }
+.row .copy span { display: block; font-size: 13px; font-weight: 650; }
+.row .copy small { display: block; margin-top: 2px; color: var(--ink-faint); font-size: 11px; line-height: 1.35; }
+.switch { all: unset; flex: none; box-sizing: border-box; width: 44px; height: 44px; position: relative; cursor: pointer; }
+.switch::before { content: ""; position: absolute; left: 0; top: 9px; width: 44px; height: 26px; border-radius: 999px; background: rgba(255, 255, 255, 0.12); transition: background-color 160ms; }
+.switch::after { content: ""; position: absolute; top: 12px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform 180ms cubic-bezier(.2,.9,.3,1.2); }
+.switch[aria-checked="true"]::before { background: var(--accent); }
+.switch[aria-checked="true"]::after { transform: translateX(17px); }
+.switch:disabled { opacity: 0.4; }
+.sheet .actions { display: flex; gap: 9px; margin-top: 12px; }
+.sheet .actions .btn { flex: 1; }
+.hint { margin: 10px 0 0; color: var(--ink-faint); font-size: 11px; line-height: 1.5; }
+.hint strong { color: var(--ink-soft); font-weight: 650; }
+.type-sheet { padding-bottom: calc(18px + env(safe-area-inset-bottom)); }
+.type-sheet .kicker { display: flex; align-items: center; gap: 7px; margin-bottom: 7px; color: var(--accent); font-size: 10px; font-weight: 750; letter-spacing: 0.14em; text-transform: uppercase; }
+.type-sheet .kicker svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.type-sheet h1 { margin: 0 0 13px; font-size: 22px; letter-spacing: -0.03em; }
+.field input, .field textarea {
+  all: unset; box-sizing: border-box; display: block; width: 100%; padding: 13px 14px; border-radius: 13px;
+  background: var(--panel); border: 1px solid var(--line); color: var(--ink);
+  font: 600 17px/1.35 inherit; -webkit-user-select: text; user-select: text; caret-color: var(--accent);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.field textarea { min-height: 92px; max-height: 34vh; overflow: auto; }
+.field input:focus, .field textarea:focus { border-color: color-mix(in srgb, var(--accent) 58%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.count { margin-top: 6px; text-align: right; color: var(--ink-faint); font-size: 11px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.count.full { color: var(--amber); }
+.type-sheet .actions { justify-content: flex-end; }
 
-/* The game asks for text: a sheet with the phone's own keyboard. */
-.card.type { text-align: left; padding: 22px 22px 18px; }
-.card.type .kicker { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); }
-.card.type .kicker svg { width: 18px; height: 18px; }
-.card.type .kicker svg * { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.card.type h1 { font-size: 23px; margin-bottom: 14px; }
-.field { position: relative; }
-.field input, .field textarea { all: unset; box-sizing: border-box; display: block; width: 100%; padding: 14px 16px; border-radius: 16px; font-family: inherit; font-weight: 600; font-size: 18px; line-height: 1.3;
-  background: var(--surface-hi); border: 1px solid var(--line); color: var(--ink); -webkit-user-select: text; user-select: text; caret-color: var(--accent); white-space: pre-wrap; overflow-wrap: anywhere; }
-.field textarea { min-height: 96px; max-height: 40vh; overflow: auto; }
-.field input::placeholder, .field textarea::placeholder { color: var(--ink-faint); }
-.field input:focus, .field textarea:focus { border-color: color-mix(in srgb, var(--accent) 60%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
-.count { margin-top: 6px; text-align: right; font-size: 12px; font-weight: 600; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
-.count.full { color: var(--orange); }
-.card.type .actions { justify-content: flex-end; margin-top: 12px; }
-body.typing #turn { display: none !important; }
-
-/* Held upright: ask to turn the phone. */
-#turn { position: fixed; inset: 0; z-index: 20; display: none; place-items: center; text-align: center; padding: 24px; background: var(--shell); }
-#turn .phone { width: 44px; height: 76px; margin: 0 auto 18px; border: 2.5px solid var(--ink); border-radius: 10px; position: relative; animation: turn 2.2s cubic-bezier(.6, 0, .2, 1) infinite; }
-#turn .phone::after { content: ""; position: absolute; left: 50%; bottom: 6px; width: 12px; height: 2.5px; margin-left: -6px; border-radius: 2px; background: var(--ink); }
-@keyframes turn { 0%, 20% { transform: rotate(0); } 50%, 80% { transform: rotate(-90deg); } 100% { transform: rotate(0); } }
-#turn h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.02em; }
-#turn p { margin: 0; color: var(--ink-soft); }
-/* Not over a card: a phone held upright while scanning still sees the pairing code. */
-@media (orientation: portrait) { body:not(.veiled) #turn { display: grid; } }
-
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes breathe { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+@keyframes card-in { from { opacity: 0; transform: translateY(10px) scale(0.985); } to { opacity: 1; transform: none; } }
+@keyframes banner-in { from { opacity: 0; transform: translate(-50%, -5px); } to { opacity: 1; transform: translateX(-50%); } }
+@keyframes toast-in { from { opacity: 0; transform: translate(-50%, 6px); } to { opacity: 1; transform: translateX(-50%); } }
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes sheet-up { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
+@media (min-width: 700px) and (min-height: 620px) {
+  .sheet-layer { align-items: center; padding: 24px; }
+  .sheet { border-bottom: 1px solid var(--line); border-radius: 24px; padding-bottom: 18px; }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
-  #turn .phone { transform: rotate(-90deg); }
+  .spinner { animation: none; border-top-color: var(--line-hi); }
 }
 </style>
 </head>
-<body>
-<div id="stage" aria-hidden="false">
-  <div class="grip left"></div><div class="grip right"></div>
+<body class="gated">
+<div id="app">
+  <header class="topbar" id="topbar">
+    <div class="brand" aria-label="Elvora">
+      <span class="brand-mark" aria-hidden="true">E</span>
+      <span class="brand-name">ELVORA</span>
+    </div>
+    <div class="status" id="statusPill" data-state="connecting" role="status" aria-live="polite">
+      <span class="status-dot" aria-hidden="true"></span><span id="statusText">Connecting</span>
+    </div>
+    <div class="bar-actions">
+      <span class="meta-chip" id="latency" hidden data-quality="good">— ms</span>
+      <span class="meta-chip player-badge" id="playerBadge" hidden>P1</span>
+      <button class="icon-button" id="menuButton" type="button" aria-label="Controller menu" aria-haspopup="dialog" aria-expanded="false" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="pad" class="disabled" aria-label="Elvora controller" aria-describedby="padHelp">
+    <div class="glow" aria-hidden="true"></div>
+    <p class="sr-only" id="padHelp">Controller. Buttons are described for screen readers. Open the controller menu for connection details and haptics.</p>
+
+    <div class="shoulder-group">
+      <button class="control shoulder trigger" id="l2" data-control="l2" type="button" aria-label="Left trigger">L2</button>
+      <button class="control shoulder bumper" id="l1" data-control="l1" type="button" aria-label="Left bumper">L1</button>
+    </div>
+    <div class="shoulder-group right">
+      <button class="control shoulder trigger" id="r2" data-control="r2" type="button" aria-label="Right trigger">R2</button>
+      <button class="control shoulder bumper" id="r1" data-control="r1" type="button" aria-label="Right bumper">R1</button>
+    </div>
+
+    <button class="mini control system" id="create" data-control="create" type="button" aria-label="Create">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 4.5v15M12 4.5v15M16.5 4.5v15"/></svg>
+    </button>
+    <button class="mini control system" id="options" data-control="options" type="button" aria-label="Options">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 7.5h15M4.5 12h15M4.5 16.5h15"/></svg>
+    </button>
+
+    <button class="touchpad" id="touchpad" type="button" aria-label="Touchpad. Tap to click, drag to move.">
+      <span class="touchpad-label">Touchpad</span>
+      <span class="touchpad-light" aria-hidden="true"></span>
+      <span class="finger" id="finger0" aria-hidden="true"></span>
+      <span class="finger" id="finger1" aria-hidden="true"></span>
+    </button>
+
+    <div id="dpad" class="cluster" role="group" aria-label="Directional pad">
+      <span class="cluster-center" aria-hidden="true"></span>
+      <button class="dir up" data-dir="up" type="button" aria-label="Up"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5l8 13H4z"/></svg></button>
+      <button class="dir down" data-dir="down" type="button" aria-label="Down"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19L4 6h16z"/></svg></button>
+      <button class="dir left" data-dir="left" type="button" aria-label="Left"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12l13-8v16z"/></svg></button>
+      <button class="dir right" data-dir="right" type="button" aria-label="Right"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12L6 20V4z"/></svg></button>
+    </div>
+
+    <div id="face" class="cluster" role="group" aria-label="Action buttons">
+      <span class="cluster-center" aria-hidden="true"></span>
+      <button class="face-button" data-face="triangle" type="button" aria-label="Triangle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5 20 18.5H4Z"/></svg></button>
+      <button class="face-button" data-face="circle" type="button" aria-label="Circle"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.2"/></svg></button>
+      <button class="face-button" data-face="cross" type="button" aria-label="Cross"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      <button class="face-button" data-face="square" type="button" aria-label="Square"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="0.8"/></svg></button>
+    </div>
+
+    <div class="stick" id="stickL" aria-hidden="true"><div class="stick-knob"></div><span class="stick-label">L3</span></div>
+    <div class="stick" id="stickR" aria-hidden="true"><div class="stick-knob"></div><span class="stick-label">R3</span></div>
+    <div class="stick-zone" id="stickLZone"></div>
+    <div class="stick-zone" id="stickRZone"></div>
+
+    <button class="control system" id="psButton" data-control="ps" type="button" aria-label="PlayStation button">PS</button>
+    <div class="leds" id="leds" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+  </main>
+
+  <div class="banner" id="banner" role="status" aria-live="polite" hidden><span class="spinner small" aria-hidden="true"></span><span id="bannerText">Reconnecting</span></div>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden><span class="status-dot" aria-hidden="true"></span><span id="toastText"></span></div>
+
+  <div class="gate" id="gate" data-phase="connecting" role="dialog" aria-modal="true" aria-labelledby="gateTitle">
+    <section class="gate-card">
+      <div class="gate-brand"><span class="brand-mark" aria-hidden="true">E</span><span class="brand-name">ELVORA</span></div>
+      <div class="gate-mark" id="gateMark" aria-hidden="true"></div>
+      <p class="eyebrow" id="gateEyebrow">Browser controller</p>
+      <h1 id="gateTitle">Connecting to Elvora</h1>
+      <div class="code" id="gateCode" aria-label="Pairing code" hidden></div>
+      <p class="gate-copy" id="gateText">Looking for your Mac on the local network.</p>
+      <div class="spinner" id="gateSpinner" aria-hidden="true"></div>
+      <div class="gate-actions" id="gateActions"></div>
+      <p class="gate-foot" id="gateFoot">Elvora · local connection</p>
+    </section>
+  </div>
+
+  <div class="sheet-layer" id="menuLayer" hidden>
+    <section class="sheet" id="menuSheet" role="dialog" aria-modal="true" aria-labelledby="menuTitle">
+      <div class="sheet-head">
+        <div><p class="eyebrow">Controller</p><h1 id="menuTitle">Elvora Pad</h1></div>
+        <button class="icon-button" id="menuClose" type="button" aria-label="Close menu">
+          <svg viewBox="0 0 24 24" aria-hidden="true" style="fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <div class="connection-card">
+        <span class="status-dot" id="menuDot" aria-hidden="true"></span>
+        <div class="name"><b id="menuHost">Elvora</b><small id="menuState">Connected</small></div>
+        <span class="quality" id="menuQuality">—</span>
+      </div>
+      <div class="row"><div class="copy"><span>Player</span><small>The seat this controller is using</small></div><span class="meta-chip" id="menuPlayer">—</span></div>
+      <div class="row" id="hapticsRow">
+        <div class="copy"><span>Haptics</span><small id="menuVibHint">Buzz on presses and game rumble</small></div>
+        <button class="switch" id="menuVib" type="button" role="switch" aria-checked="true" aria-label="Haptics"></button>
+      </div>
+      <div class="row" id="fullscreenRow">
+        <div class="copy"><span>Full screen</span><small id="fullscreenHint">More room for the controller</small></div>
+        <button class="btn" id="menuFull" type="button">Open</button>
+      </div>
+      <p class="hint"><strong>Touchpad</strong> tap to click, drag to move. <strong>Sticks</strong> double-tap for L3/R3. <strong>Keyboard</strong> arrows, Enter or Space, Q/E, 1/2.</p>
+      <div class="actions">
+        <button class="btn danger" id="menuDisconnect" type="button">Disconnect</button>
+        <button class="btn primary" id="menuDone" type="button">Done</button>
+      </div>
+    </section>
+  </div>
+
+  <div class="sheet-layer" id="typeLayer" hidden>
+    <section class="sheet type-sheet" id="typeSheet" role="dialog" aria-modal="true" aria-labelledby="typeHeading">
+      <div class="kicker">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2.6"/><path d="M6 10h.01M9.3 10h.01M12.6 10h.01M15.9 10h.01M7.5 14h9"/></svg>
+        <span>The game is asking</span>
+      </div>
+      <h1 id="typeHeading">Type here</h1>
+      <div class="field" id="typeField"></div>
+      <div class="count" id="typeCount"></div>
+      <div class="actions">
+        <button class="btn" id="typeCancel" type="button">Cancel</button>
+        <button class="btn primary" id="typeSend" type="button">Send</button>
+      </div>
+    </section>
+  </div>
 </div>
-<div id="veil"><div class="card" id="card"></div></div>
-<div id="turn"><div><div class="phone"></div><h1 data-t="turnTitle"></h1><p data-t="turnText"></p></div></div>
+
 <script>
 "use strict";
 (() => {
   // ---------- Words ----------
   const words = {
     en: {
-      connecting: "Connecting", connectingText: "Reaching Elvora on your computer.",
-      pairTitle: "Allow this phone", pairText: "Your computer is asking too. Check the code matches and choose Allow there.",
-      busyTitle: "Waiting for a seat", busyText: "Another device is being added, or all four players are taken. This page keeps trying.",
-      deniedTitle: "Not allowed", deniedText: "The computer said no. Scan the QR code again to ask once more.",
-      expiredTitle: "Scan the code again", expiredText: "This link is used up or has expired. Open Play from a browser on your computer and scan the new QR code.",
-      lostTitle: "Connection lost", lostText: "Trying again. Keep the phone on the same Wi-Fi as the computer.",
-      waitTitle: "Waiting for Elvora", waitText: "The launcher's phone controller is not answering yet.",
-      protocolTitle: "Update Elvora", protocolText: "This page and the launcher do not speak the same version.",
-      turnTitle: "Turn your phone sideways", turnText: "The pad is laid out for landscape.",
-      leftTitle: "Disconnected", leftText: "Tap Reconnect to come back without scanning. If the computer has closed browser play since, it will ask you to scan the QR code again.",
-      reconnect: "Reconnect",
-      tryAgain: "Try again", menuTitle: "Pad", vibration: "Vibration", vibrationText: "Buzz on presses and when the game rumbles",
-      vibrationNone: "This browser cannot vibrate", fullscreen: "Full screen", homeScreen: "For full screen, add this page to your Home Screen.",
-      disconnect: "Disconnect", done: "Done", player: "Player", touchpad: "Touchpad", ms: "ms",
-      typeKicker: "The game asks", typeTitle: "Type here", send: "Send", cancel: "Cancel",
-      enterSend: "Send", enterSearch: "Search", enterGo: "Go",
+      connecting: "Connecting", pairing: "Pairing", connected: "Connected", reconnecting: "Reconnecting",
+      waiting: "Waiting", offline: "Offline", ended: "Session ended",
+      browserController: "Browser controller",
+      connectingTitle: "Connecting to Elvora", connectingText: "Looking for your Mac on the local network.",
+      pairTitle: "Allow this controller", pairText: "Check the code matches on your Mac, then choose Allow there.",
+      pairFoot: "Waiting for approval on your Mac…",
+      busyTitle: "Every seat is taken", busyText: "Elvora is using all four player slots. This page joins when one is free.",
+      busyFoot: "Waiting for a free seat…",
+      deniedTitle: "Controller not allowed", deniedText: "Elvora declined this controller. Scan a fresh QR code from Browser Play to ask again.",
+      expiredTitle: "Session expired", expiredText: "This controller link is no longer valid. Open Browser Play on your Mac and scan the new QR code.",
+      lostTitle: "Connection lost", lostText: "Elvora stopped responding. Check that this device is on the same Wi-Fi, then try again.",
+      unavailableTitle: "Elvora is unavailable", unavailableText: "The launcher is not answering. Open Elvora, turn on Browser Play, then try again.",
+      protocolTitle: "Update Elvora", protocolText: "This controller and the launcher are not the same version. Update or reload, then scan again.",
+      leftTitle: "Controller disconnected", leftText: "Reconnect without scanning while Browser Play stays on.",
+      unsupportedTitle: "Browser not supported", unsupportedText: "This controller needs a modern browser with WebSocket and pointer support.",
+      reconnect: "Reconnect", tryAgain: "Try again", reload: "Reload", cancel: "Cancel", disconnect: "Disconnect",
+      connectedToast: "Connected to", localFoot: "Elvora · local connection",
+      menu: "Controller menu", menuTitle: "Elvora Pad", close: "Close", done: "Done",
+      player: "Player", haptics: "Haptics", hapticsText: "Buzz on presses and game rumble", hapticsNone: "This browser cannot vibrate",
+      fullscreen: "Full screen", fullscreenText: "More room for the controller",
+      fullscreenHint: "On iPhone, add this page to the Home Screen for full screen.",
+      disconnectedState: "Disconnected", notReady: "Not ready",
+      typeKicker: "The game is asking", typeTitle: "Type here", send: "Send",
+      emptyConnection: "No connection",
     },
     tr: {
-      connecting: "Bağlanıyor", connectingText: "Bilgisayarındaki Elvora'e ulaşılıyor.",
-      pairTitle: "Bu telefona izin ver", pairText: "Bilgisayarın da soruyor. Kodun aynı olduğuna bak ve orada İzin Ver'i seç.",
-      busyTitle: "Yer bekleniyor", busyText: "Başka bir cihaz ekleniyor ya da dört oyuncu da dolu. Bu sayfa denemeye devam ediyor.",
-      deniedTitle: "İzin verilmedi", deniedText: "Bilgisayar hayır dedi. Yeniden sormak için QR kodu tekrar tara.",
-      expiredTitle: "Kodu yeniden tara", expiredText: "Bu bağlantı kullanılmış ya da süresi dolmuş. Bilgisayarda Tarayıcıdan oyna'yı aç ve yeni QR kodu tara.",
-      lostTitle: "Bağlantı koptu", lostText: "Yeniden deneniyor. Telefon bilgisayarla aynı Wi-Fi'da kalsın.",
-      waitTitle: "Elvora bekleniyor", waitText: "Başlatıcının telefon kumandası henüz yanıt vermiyor.",
-      protocolTitle: "Elvora'i güncelle", protocolText: "Bu sayfa ile başlatıcı aynı sürümü konuşmuyor.",
-      turnTitle: "Telefonu yan çevir", turnText: "Kumanda yatay ekran için dizildi.",
-      leftTitle: "Bağlantı kesildi", leftText: "QR kodu taramadan dönmek için Yeniden bağlan'a dokun. Bilgisayar bu arada tarayıcıdan oynamayı kapattıysa kodu yeniden taraman istenir.",
-      reconnect: "Yeniden bağlan",
-      tryAgain: "Yeniden dene", menuTitle: "Kumanda", vibration: "Titreşim", vibrationText: "Basınca ve oyun titreştiğinde titrer",
-      vibrationNone: "Bu tarayıcı titreşemiyor", fullscreen: "Tam ekran", homeScreen: "Tam ekran için bu sayfayı Ana Ekran'a ekle.",
-      disconnect: "Bağlantıyı kes", done: "Tamam", player: "Oyuncu", touchpad: "Dokunmatik yüzey", ms: "ms",
-      typeKicker: "Oyun soruyor", typeTitle: "Buraya yaz", send: "Gönder", cancel: "Vazgeç",
-      enterSend: "Gönder", enterSearch: "Ara", enterGo: "Git",
+      connecting: "Bağlanıyor", pairing: "Eşleşiyor", connected: "Bağlı", reconnecting: "Yeniden bağlanıyor",
+      waiting: "Bekliyor", offline: "Çevrimdışı", ended: "Oturum bitti",
+      browserController: "Tarayıcı kumandası",
+      connectingTitle: "Elvora'ya bağlanılıyor", connectingText: "Yerel ağda Mac'in aranıyor.",
+      pairTitle: "Bu kumandaya izin ver", pairText: "Kodun Mac'inde görünenle aynı olduğuna bak, sonra orada İzin Ver'i seç.",
+      pairFoot: "Mac'inde onay bekleniyor…",
+      busyTitle: "Tüm yerler dolu", busyText: "Elvora dört oyuncu yerini de kullanıyor. Bir yer boşalınca bu sayfa katılır.",
+      busyFoot: "Boş yer bekleniyor…",
+      deniedTitle: "Kumandaya izin verilmedi", deniedText: "Elvora bu kumandayı reddetti. Yeniden sormak için Tarayıcıdan oyna'dan yeni QR kodu tara.",
+      expiredTitle: "Oturumun süresi doldu", expiredText: "Bu kumanda bağlantısı artık geçerli değil. Mac'inde Tarayıcıdan oyna'yı aç ve yeni QR kodu tara.",
+      lostTitle: "Bağlantı koptu", lostText: "Elvora yanıt vermiyor. Bu cihazın aynı Wi-Fi'da olduğuna bak, sonra yeniden dene.",
+      unavailableTitle: "Elvora kullanılamıyor", unavailableText: "Başlatıcı yanıt vermiyor. Elvora'yı aç, Tarayıcıdan oyna'yı aç, sonra yeniden dene.",
+      protocolTitle: "Elvora'yı güncelle", protocolText: "Bu kumanda ile başlatıcı aynı sürümde değil. Güncelle veya yeniden yükle, sonra yeniden tara.",
+      leftTitle: "Kumanda ayrıldı", leftText: "Tarayıcıdan oyna açıkken yeniden taramadan bağlanabilirsin.",
+      unsupportedTitle: "Tarayıcı desteklenmiyor", unsupportedText: "Bu kumanda WebSocket ve işaretçi desteği olan güncel bir tarayıcı gerektirir.",
+      reconnect: "Yeniden bağlan", tryAgain: "Yeniden dene", reload: "Yenile", cancel: "Vazgeç", disconnect: "Bağlantıyı kes",
+      connectedToast: "Bağlandı:", localFoot: "Elvora · yerel bağlantı",
+      menu: "Kumanda menüsü", menuTitle: "Elvora Pad", close: "Kapat", done: "Tamam",
+      player: "Oyuncu", haptics: "Titreşim", hapticsText: "Basınca ve oyun titreştiğinde titrer", hapticsNone: "Bu tarayıcı titreşemiyor",
+      fullscreen: "Tam ekran", fullscreenText: "Kumanda için daha fazla alan",
+      fullscreenHint: "iPhone'da tam ekran için bu sayfayı Ana Ekran'a ekle.",
+      disconnectedState: "Bağlantı kesildi", notReady: "Hazır değil",
+      typeKicker: "Oyun soruyor", typeTitle: "Buraya yaz", send: "Gönder",
+      emptyConnection: "Bağlantı yok",
     },
   };
   const lang = (navigator.languages || [navigator.language || "en"]).some((l) => /^tr\b/i.test(l)) ? "tr" : "en";
-  const t = (key) => words[lang][key] || words.en[key] || key;
+  const t = (key) => (words[lang] && words[lang][key]) || words.en[key] || key;
   document.documentElement.lang = lang;
-  document.querySelectorAll("[data-t]").forEach((el) => { el.textContent = t(el.dataset.t); });
 
-  // ---------- Pad state ----------
-  const B = { l3: 0x2, r3: 0x4, options: 0x8, up: 0x10, right: 0x20, down: 0x40, left: 0x80, l2: 0x100, r2: 0x200, l1: 0x400, r1: 0x800,
-              triangle: 0x1000, circle: 0x2000, cross: 0x4000, square: 0x8000, touch: 0x100000 };
-  const stage = document.getElementById("stage");
-  const prefs = (() => { try { return JSON.parse(localStorage.getItem("elvora-pad") || "{}"); } catch { return {}; } })();
-  const savePrefs = () => { try { localStorage.setItem("elvora-pad", JSON.stringify(prefs)); } catch {} };
+  // ---------- Elements ----------
+  const $ = (id) => document.getElementById(id);
+  const topbar = $("topbar"), pad = $("pad"), gate = $("gate"), gateMark = $("gateMark");
+  const statusPill = $("statusPill"), statusText = $("statusText"), latencyChip = $("latency"), playerBadge = $("playerBadge");
+  const menuButton = $("menuButton"), banner = $("banner"), bannerText = $("bannerText"), toast = $("toast"), toastText = $("toastText");
+  const menuLayer = $("menuLayer"), menuSheet = $("menuSheet"), typeLayer = $("typeLayer"), typeSheet = $("typeSheet");
+  const touchpad = $("touchpad"), dpad = $("dpad"), face = $("face");
+  const stickL = $("stickL"), stickR = $("stickR");
+  const leds = $("leds");
+  const supportsPointer = "PointerEvent" in window;
+  const supportsSocket = "WebSocket" in window;
   const canVibrate = typeof navigator.vibrate === "function";
-  if (prefs.vibration === undefined) prefs.vibration = canVibrate;
+  const reducedMotion = !!(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches);
 
   const svg = (inner, box = "0 0 24 24") => `<svg viewBox="${box}" aria-hidden="true">${inner}</svg>`;
-  const glyph = {
-    triangle: svg('<path d="M12 4.2 20.4 18.6H3.6Z"/>'),
-    circle: svg('<circle cx="12" cy="12" r="7.6"/>'),
-    cross: svg('<path d="M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/>'),
-    square: svg('<rect x="5" y="5" width="14" height="14" rx="0.6"/>'),
-    arrow: svg('<path d="M12 5 20 17H4Z"/>'),
-    create: svg('<path d="M8 4v16M12 4v16M16 4v16"/>'),
-    options: svg('<path d="M4 7h16M4 12h16M4 17h16"/>'),
-    more: svg('<circle cx="6" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="18" cy="12" r="1.3" fill="currentColor"/>'),
+  const marks = {
+    link: svg('<path d="M9.2 14.8 14.8 9.2"/><path d="M7.2 17.8H5.5a3.5 3.5 0 0 1 0-7h3"/><path d="M16.8 6.2h1.7a3.5 3.5 0 0 1 0 7h-3"/>'),
+    phone: svg('<rect x="7" y="2.5" width="10" height="19" rx="2.4"/><path d="M10.5 18.5h3"/><path d="M19.5 7.5a6 6 0 0 1 0 9M21.8 5.2a9.5 9.5 0 0 1 0 13.6"/>'),
+    seat: svg('<circle cx="12" cy="8" r="3.4"/><path d="M5 20c.8-3.6 3.6-5.6 7-5.6s6.2 2 7 5.6"/>'),
+    stop: svg('<circle cx="12" cy="12" r="9"/><path d="M8.5 8.5l7 7M15.5 8.5l-7 7"/>'),
+    qr: svg('<rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1"/><rect x="14" y="3.5" width="6.5" height="6.5" rx="1"/><rect x="3.5" y="14" width="6.5" height="6.5" rx="1"/><path d="M14 14h2.5v2.5H14zM18 18h2.5v2.5H18zM14 18.5v2M18.5 14h2"/>'),
+    wifi: svg('<path d="M2.5 9a14 14 0 0 1 19 0M5.8 12.4a9.2 9.2 0 0 1 12.4 0M9.1 15.8a4.4 4.4 0 0 1 5.8 0"/><circle cx="12" cy="19" r="1.2" fill="currentColor"/>'),
+    unplug: svg('<path d="M9.5 7.5H7.2a4.5 4.5 0 0 0 0 9h2.3M14.5 7.5h2.3a4.5 4.5 0 0 1 0 9h-2.3M8 12h1.5M14.5 12H16M12 3.2v2.3M12 18.5v2.3"/>'),
   };
 
-  const el = (cls, html = "", parent = stage) => {
-    const node = document.createElement("div");
-    node.className = cls;
-    node.innerHTML = html;
-    parent.appendChild(node);
-    return node;
-  };
+  // A small, local preference store: haptics only. No session data is kept.
+  const prefs = (() => {
+    try { return JSON.parse(localStorage.getItem("elvora-pad-v2") || "{}") || {}; } catch { return {}; }
+  })();
+  if (typeof prefs.haptics !== "boolean") prefs.haptics = canVibrate;
+  const savePrefs = () => { try { localStorage.setItem("elvora-pad-v2", JSON.stringify(prefs)); } catch {} };
 
-  // Every control: its element, its kind and, once laid out, its place.
+  // ---------- Pad state ----------
+  const B = {
+    l3: 0x2, r3: 0x4, options: 0x8, up: 0x10, right: 0x20, down: 0x40, left: 0x80,
+    l2: 0x100, r2: 0x200, l1: 0x400, r1: 0x800, triangle: 0x1000, circle: 0x2000,
+    cross: 0x4000, square: 0x8000, touch: 0x100000,
+  };
+  const touchpadBit = B.touch;
+  const touchIds = [0, 1];
+  let nextTouchId = 0;
   const controls = {
-    l2: { el: el("ctl key pill label", 'L2'), kind: "button", bit: B.l2, shape: "rect" },
-    l1: { el: el("ctl key pill label", 'L1'), kind: "button", bit: B.l1, shape: "rect" },
-    r2: { el: el("ctl key pill label", 'R2'), kind: "button", bit: B.r2, shape: "rect" },
-    r1: { el: el("ctl key pill label", 'R1'), kind: "button", bit: B.r1, shape: "rect" },
-    create: { el: el("ctl key pill sys", glyph.create), kind: "system", name: "create", shape: "rect" },
-    options: { el: el("ctl key pill sys", glyph.options), kind: "button", bit: B.options, shape: "rect" },
-    ps: { el: el("ctl key round label", '<span class="label">PS</span>'), kind: "system", name: "ps", shape: "circle" },
-    touchpad: { el: el("ctl", `<div class="lightbar l"></div><div class="lightbar r"></div><span class="hint">${t("touchpad")}</span>`), kind: "touchpad", shape: "rect" },
-    dpad: { kind: "dpad", shape: "circle" },
-    face: { kind: "face", shape: "circle" },
-    lstick: { kind: "stick", side: 0, shape: "zone" },
-    rstick: { kind: "stick", side: 1, shape: "zone" },
+    l2: { el: $("l2"), bit: B.l2 },
+    l1: { el: $("l1"), bit: B.l1 },
+    r2: { el: $("r2"), bit: B.r2 },
+    r1: { el: $("r1"), bit: B.r1 },
+    options: { el: $("options"), bit: B.options },
+    create: { el: $("create"), system: "create" },
+    ps: { el: $("psButton"), system: "ps" },
   };
-  controls.touchpad.el.id = "touchpad";
-  controls.ps.el.id = "ps";
-  const dpadPlate = el("dpad-plate");
-  const arrows = {};
-  for (const [name, turn] of [["up", 0], ["right", 90], ["down", 180], ["left", 270]]) {
-    arrows[name] = el("ctl key arrow", glyph.arrow);
-    arrows[name].firstChild.style.transform = `rotate(${turn}deg)`;
+  const dpadButtons = {
+    up: { el: dpad.querySelector('[data-dir="up"]'), bit: B.up },
+    right: { el: dpad.querySelector('[data-dir="right"]'), bit: B.right },
+    down: { el: dpad.querySelector('[data-dir="down"]'), bit: B.down },
+    left: { el: dpad.querySelector('[data-dir="left"]'), bit: B.left },
+  };
+  const faceButtons = {
+    triangle: { el: face.querySelector('[data-face="triangle"]'), bit: B.triangle },
+    circle: { el: face.querySelector('[data-face="circle"]'), bit: B.circle },
+    cross: { el: face.querySelector('[data-face="cross"]'), bit: B.cross },
+    square: { el: face.querySelector('[data-face="square"]'), bit: B.square },
+  };
+  const allButtons = [...Object.values(controls), ...Object.values(dpadButtons), ...Object.values(faceButtons)];
+
+  let padEnabled = false;
+  let pointerStates = new Map();
+  let keyboardBits = 0;
+  let tapBits = 0, tapUntil = 0;
+  let dirty = true, lastPadText = "", touchPulseUntil = 0;
+  let lastStickTap = [0, 0];
+  let view = { w: 0, h: 0, safe: { l: 0, r: 0, t: 0, b: 0 }, u: 1, portrait: false, dp: null, fc: null, sticks: [], touchpad: null };
+
+  const activeBits = () => keyboardBits | tapBits | (performance.now() < touchPulseUntil ? touchpadBit : 0);
+
+  function buildPad() {
+    let bits = activeBits();
+    const axes = [128, 128, 128, 128];
+    const touches = [];
+    for (const p of pointerStates.values()) {
+      bits |= p.bits || 0;
+      if (p.kind === "stick") {
+        const x = p.axis ? p.axis[0] : 0, y = p.axis ? p.axis[1] : 0;
+        axes[p.side * 2] = clampByte(128 + x * 127);
+        axes[p.side * 2 + 1] = clampByte(128 + y * 127);
+      } else if (p.kind === "touchpad" && touches.length < 2 && view.touchpad) {
+        const r = view.touchpad;
+        touches.push([
+          p.touchId,
+          clamp(Math.round(((p.x - r.x) / r.w) * 1919), 0, 1919),
+          clamp(Math.round(((p.y - r.y) / r.h) * 1079), 0, 1079),
+        ]);
+      }
+    }
+    return {
+      t: "pad", b: bits, s: axes,
+      l2: bits & B.l2 ? 255 : 0,
+      r2: bits & B.r2 ? 255 : 0,
+      tp: touches,
+    };
   }
-  const faces = {};
-  for (const name of ["triangle", "circle", "cross", "square"]) faces[name] = el(`ctl key round face ${name}`, glyph[name]);
-  const sticks = [0, 1].map(() => {
-    const base = el("stick-base", '<div class="stick-knob"></div>');
-    return { base, knob: base.firstChild, home: { x: 0, y: 0 }, at: { x: 0, y: 0 }, r: 1 };
-  });
-  const leds = el("", "<i></i><i></i><i></i><i></i><i></i>");
-  leds.id = "leds";
-  const chip = el("", `<button type="button" aria-label="${t("menuTitle")}">${glyph.more}</button><span class="dot"></span><span class="ms"></span>`);
-  chip.id = "chip";
-  const chipMs = chip.querySelector(".ms");
-  // The chip's button opens the menu from pointerdown: the pad keeps touches from becoming clicks.
-  chip.querySelector("button").addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); showMenu(true); } });
-  const fingerDots = [el("finger", "", controls.touchpad.el), el("finger", "", controls.touchpad.el)];
-  fingerDots.forEach((dot) => { dot.style.display = "none"; });
+
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const clampByte = (v) => clamp(Math.round(v), 0, 255);
+  const now = () => performance.now();
 
   // ---------- Layout ----------
-  // Laid out for an 844 x 390 landscape phone and scaled; the extra width of longer phones
-  // goes between the two halves. Safe areas (the notch) are kept clear.
-  const probe = el("", "");
-  probe.style.cssText = "position:absolute;visibility:hidden;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)";
-  let W = 0, H = 0, s = 1, chipAt = { x: 0, y: 0, r: 0 };
-  const place = (node, x, y, w, h) => {
-    node.style.left = `${x}px`; node.style.top = `${y}px`; node.style.width = `${w}px`; node.style.height = `${h}px`;
-  };
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)";
+  document.body.appendChild(probe);
+
+  function setRect(el, x, y, w, h) {
+    el.style.left = `${x.toFixed(1)}px`;
+    el.style.top = `${y.toFixed(1)}px`;
+    el.style.width = `${w.toFixed(1)}px`;
+    el.style.height = `${h.toFixed(1)}px`;
+  }
+  function rectOf(el) {
+    const r = el.getBoundingClientRect();
+    return { x: r.left, y: r.top, w: r.width, h: r.height, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+  }
   function layout() {
-    W = window.innerWidth; H = window.innerHeight;
-    const pad = getComputedStyle(probe);
-    const inL = parseFloat(pad.paddingLeft) || 0, inR = parseFloat(pad.paddingRight) || 0;
-    const inB = parseFloat(pad.paddingBottom) || 0;
-    s = Math.max(0.6, Math.min(H / 390, (W - inL - inR) / 800, 1.6));
-    document.documentElement.style.setProperty("--s", s.toFixed(3));
-    const L = inL + 16 * s, R = W - inR - 16 * s;
-    const set = (c, x, y, w, h) => { c.x = x; c.y = y; c.w = w; c.h = h; if (c.el) place(c.el, x, y, w, h); };
-    set(controls.l2, L, 12 * s, 128 * s, 40 * s);
-    set(controls.l1, L, 60 * s, 128 * s, 36 * s);
-    set(controls.r2, R - 128 * s, 12 * s, 128 * s, 40 * s);
-    set(controls.r1, R - 128 * s, 60 * s, 128 * s, 36 * s);
-    const padW = Math.min(268 * s, W * 0.34), padH = 118 * s;
-    set(controls.touchpad, W / 2 - padW / 2, 14 * s, padW, padH);
-    set(controls.create, W / 2 - padW / 2 - 58 * s, 26 * s, 44 * s, 30 * s);
-    set(controls.options, W / 2 + padW / 2 + 14 * s, 26 * s, 44 * s, 30 * s);
-    leds.style.left = `${W / 2}px`; leds.style.top = `${14 * s + padH + 12 * s}px`;
-    const psR = 23 * s;
-    set(controls.ps, W / 2 - psR, 14 * s + padH + 34 * s, psR * 2, psR * 2);
-    controls.ps.cx = W / 2; controls.ps.cy = controls.ps.y + psR; controls.ps.r = psR;
+    const W = window.innerWidth, H = window.innerHeight;
+    const bar = topbar.getBoundingClientRect();
+    const safeCSS = getComputedStyle(probe);
+    const safe = {
+      t: parseFloat(safeCSS.paddingTop) || 0, r: parseFloat(safeCSS.paddingRight) || 0,
+      b: parseFloat(safeCSS.paddingBottom) || 0, l: parseFloat(safeCSS.paddingLeft) || 0,
+    };
+    const left = safe.l + 12, right = W - safe.r - 12;
+    const top = bar.bottom + 8;
+    const availW = right - left;
+    const availH = H - top - safe.b;
+    const portrait = H > W * 1.08;
+    const u = portrait
+      ? clamp(Math.min(availW / 390, availH / 760), 0.62, 1.28)
+      : clamp(Math.min(availW / 760, availH / 360), 0.62, 1.45);
+    document.documentElement.style.setProperty("--u", u.toFixed(3));
+    view = { w: W, h: H, safe, u, portrait, left, right, top, availW, availH, dp: null, fc: null, sticks: [], touchpad: null };
 
-    // D-pad and face buttons, high on each side; sticks below and inwards, as on the pad.
-    const clusterY = 182 * s, clusterX = 118 * s;
-    const dp = controls.dpad;
-    dp.cx = L + clusterX - 16 * s; dp.cy = clusterY; dp.r = 70 * s;
-    const arm = 40 * s, size = 44 * s;
-    place(dpadPlate, dp.cx - dp.r, dp.cy - dp.r, dp.r * 2, dp.r * 2);
-    place(arrows.up, dp.cx - size / 2, dp.cy - arm - size / 2, size, size);
-    place(arrows.down, dp.cx - size / 2, dp.cy + arm - size / 2, size, size);
-    place(arrows.left, dp.cx - arm - size / 2, dp.cy - size / 2, size, size);
-    place(arrows.right, dp.cx + arm - size / 2, dp.cy - size / 2, size, size);
-    const fc = controls.face;
-    fc.cx = R - clusterX + 16 * s; fc.cy = clusterY; fc.r = 76 * s;
-    const faceR = 25 * s, spread = 45 * s;
-    fc.buttons = [["triangle", 0, -spread], ["circle", spread, 0], ["cross", 0, spread], ["square", -spread, 0]].map(([name, dx, dy]) => {
-      place(faces[name], fc.cx + dx - faceR, fc.cy + dy - faceR, faceR * 2, faceR * 2);
-      return { name, bit: B[name], x: fc.cx + dx, y: fc.cy + dy, r: faceR };
-    });
-    const stickR = 56 * s, stickY = H - inB - Math.max(70 * s, stickR + 14 * s);
-    [[controls.lstick, L + 236 * s], [controls.rstick, R - 236 * s]].forEach(([c, x], side) => {
-      const stick = sticks[side];
-      stick.r = stickR;
-      stick.home = { x: side ? Math.max(x, W / 2 + stickR + 60 * s) : Math.min(x, W / 2 - stickR - 60 * s), y: stickY };
-      place(stick.base, stick.home.x - stickR, stick.home.y - stickR, stickR * 2, stickR * 2);
-      stick.knob.style.width = stick.knob.style.height = `${stickR * 0.92}px`;
-      if (!stick.pointer) moveBase(stick, stick.home);
-      // A thumb anywhere in the lower half of its side takes the stick.
-      c.zone = side ? { x: W / 2 + 30 * s, y: 112 * s + padH * 0.2, w: W / 2, h: H } : { x: 0, y: 112 * s + padH * 0.2, w: W / 2 - 30 * s, h: H };
-    });
-    // Level with the sticks, inside the 60 px (scaled) gap their thumb areas leave in the middle.
-    chipAt = { x: W / 2, y: stickY, r: 26 * s };
-    chip.style.left = `${chipAt.x}px`;
-    chip.style.top = `${chipAt.y}px`;
+    const shoulderW = Math.min(availW * 0.23, Math.max(82, 114 * u));
+    const shoulderH = Math.max(44, 42 * u);
+    const gap = 6;
+    setRect(controls.l2.el, left, top, shoulderW, shoulderH);
+    setRect(controls.l1.el, left, top + shoulderH + gap, shoulderW, Math.max(44, 40 * u));
+    setRect(controls.r2.el, right - shoulderW, top, shoulderW, shoulderH);
+    setRect(controls.r1.el, right - shoulderW, top + shoulderH + gap, shoulderW, Math.max(44, 40 * u));
+    const shoulderBottom = top + shoulderH * 2 + gap;
+
+    if (portrait) {
+      const padW = Math.min(availW - 16, Math.max(250, 350 * u));
+      const padH = Math.max(86, 108 * u);
+      const padX = (W - padW) / 2, padY = shoulderBottom + 12 * u;
+      setRect(touchpad, padX, padY, padW, padH);
+      view.touchpad = { x: padX, y: padY, w: padW, h: padH };
+      const miniY = padY + padH + 10 * u;
+      const miniW = Math.max(44, 44 * u), miniH = Math.max(44, 40 * u);
+      setRect(controls.create.el, W / 2 - 86 * u, miniY, miniW, miniH);
+      setRect(controls.options.el, W / 2 + 86 * u - miniW, miniY, miniW, miniH);
+      const psW = Math.max(44, 44 * u);
+      setRect(controls.ps.el, W / 2 - psW / 2, miniY - 5 * u, psW, psW);
+      leds.style.left = `${W / 2}px`;
+      leds.style.top = `${miniY + psW + 8 * u}px`;
+
+      const dpR = Math.max(68, 66 * u);
+      const fcR = Math.max(72, 70 * u);
+      // Short phones: keep both clusters below the touchpad, PS row and LEDs,
+      // rather than letting the centred layout collide with them.
+      const clusterMin = miniY + psW + 8 * u + 10 + Math.max(dpR, fcR);
+      const clusterY = Math.max(top + availH * 0.48, clusterMin);
+      const dpX = left + availW * 0.235;
+      const fcX = right - availW * 0.235;
+      setCluster(dpad, dpX, clusterY, dpR);
+      setCluster(face, fcX, clusterY, fcR);
+      view.dp = { x: dpX - dpR, y: clusterY - dpR, w: dpR * 2, h: dpR * 2, cx: dpX, cy: clusterY, r: dpR };
+      view.fc = { x: fcX - fcR, y: clusterY - fcR, w: fcR * 2, h: fcR * 2, cx: fcX, cy: clusterY, r: fcR };
+      const stickRadius = Math.max(42, 50 * u);
+      const stickY = H - safe.b - stickRadius - 14;
+      [[left + availW * 0.235, stickL, "L"], [right - availW * 0.235, stickR, "R"]].forEach(([x, el]) => {
+        const s = { x, y: stickY, r: stickRadius, el };
+        setRect(el, x - stickRadius, stickY - stickRadius, stickRadius * 2, stickRadius * 2);
+        const knob = el.querySelector(".stick-knob");
+        knob.style.width = knob.style.height = `${(stickRadius * 2 * 0.58).toFixed(1)}px`;
+        view.sticks.push(s);
+      });
+    } else {
+      const padW = Math.min(300 * u, availW * 0.38, 300);
+      const padH = Math.max(62, 80 * u);
+      const padX = (W - padW) / 2, padY = top + 4 * u;
+      setRect(touchpad, padX, padY, padW, padH);
+      view.touchpad = { x: padX, y: padY, w: padW, h: padH };
+      const miniW = Math.max(44, 44 * u), miniH = Math.max(44, 40 * u);
+      setRect(controls.create.el, padX - miniW - 9 * u, padY + 4 * u, miniW, miniH);
+      setRect(controls.options.el, padX + padW + 9 * u, padY + 4 * u, miniW, miniH);
+      const psW = Math.max(44, 44 * u);
+      const psY = padY + padH + 9 * u;
+      setRect(controls.ps.el, W / 2 - psW / 2, psY, psW, psW);
+      leds.style.left = `${W / 2}px`;
+      leds.style.top = `${padY + padH + 4 * u}px`;
+
+      const dpR = Math.max(68, 63 * u);
+      const fcR = Math.max(72, 67 * u);
+      const clusterY = top + availH * 0.43;
+      const dpX = left + availW * 0.205;
+      const fcX = right - availW * 0.205;
+      setCluster(dpad, dpX, clusterY, dpR);
+      setCluster(face, fcX, clusterY, fcR);
+      view.dp = { x: dpX - dpR, y: clusterY - dpR, w: dpR * 2, h: dpR * 2, cx: dpX, cy: clusterY, r: dpR };
+      view.fc = { x: fcX - fcR, y: clusterY - fcR, w: fcR * 2, h: fcR * 2, cx: fcX, cy: clusterY, r: fcR };
+      const stickRadius = Math.max(42, 48 * u);
+      const stickY = H - safe.b - stickRadius - 10;
+      [[left + availW * 0.19, stickL], [right - availW * 0.19, stickR]].forEach(([x, el]) => {
+        const s = { x, y: stickY, r: stickRadius, el };
+        setRect(el, x - stickRadius, stickY - stickRadius, stickRadius * 2, stickRadius * 2);
+        const knob = el.querySelector(".stick-knob");
+        knob.style.width = knob.style.height = `${(stickRadius * 2 * 0.58).toFixed(1)}px`;
+        view.sticks.push(s);
+      });
+      // The PS button sits under the touchpad; the LED row between them.
+      leds.style.top = `${padY + padH + 4 * u}px`;
+    }
+
+    // Stick hit zones: the lower part of each side, below the d-pad and face clusters.
+    const stickTop = Math.min(view.dp.y + view.dp.h + 8, (view.sticks[0] ? view.sticks[0].y - view.sticks[0].r - 6 : H));
+    const zoneTop = Math.max(shoulderBottom + 8, stickTop);
+    setRect($("stickLZone"), 0, zoneTop, W / 2 - 8, H - zoneTop);
+    setRect($("stickRZone"), W / 2 + 8, zoneTop, W / 2 - 8, H - zoneTop);
+
+    render();
   }
-  function moveBase(stick, at) {
-    stick.at = at;
-    stick.base.style.transform = `translate(${at.x - stick.home.x}px, ${at.y - stick.home.y}px)`;
+  function setCluster(el, x, y, r) {
+    setRect(el, x - r, y - r, r * 2, r * 2);
+    // The buttons touch at most at their edges; each stays at least 44 CSS px.
+    const size = Math.max(44, r * 0.64), off = size + 2;
+    const spots = {
+      up: [0, -off], down: [0, off], left: [-off, 0], right: [off, 0],
+      triangle: [0, -off], circle: [off, 0], cross: [0, off], square: [-off, 0],
+    };
+    el.querySelectorAll(".dir, .face-button").forEach((b) => {
+      const key = b.dataset.dir || b.dataset.face;
+      const [dx, dy] = spots[key] || [0, 0];
+      b.style.width = `${size.toFixed(1)}px`;
+      b.style.height = `${size.toFixed(1)}px`;
+      b.style.left = `${(r - size / 2 + dx).toFixed(1)}px`;
+      b.style.top = `${(r - size / 2 + dy).toFixed(1)}px`;
+      b.style.transform = "none";
+    });
   }
 
-  // ---------- Touches ----------
-  const pointers = new Map();
-  const inRect = (c, x, y, slop = 0) => x >= c.x - slop && x <= c.x + c.w + slop && y >= c.y - slop && y <= c.y + c.h + slop;
-  const near = (cx, cy, r, x, y) => Math.hypot(x - cx, y - cy) <= r;
+  // ---------- Claiming a touch ----------
+  const inRect = (r, x, y, slop = 0) => r && x >= r.x - slop && x <= r.x + r.w + slop && y >= r.y - slop && y <= r.y + r.h + slop;
+  const near = (r, x, y, slop = 0) => r && Math.hypot(x - r.cx, y - r.cy) <= r.r + slop;
 
-  function claim(x, y) {
-    const slop = 8 * s;
-    for (const name of ["l2", "l1", "r2", "r1", "create", "options"]) if (inRect(controls[name], x, y, slop)) return name;
-    if (near(controls.ps.cx, controls.ps.cy, controls.ps.r + slop, x, y)) return "ps";
-    if (inRect(controls.touchpad, x, y)) return "touchpad";
-    if (near(controls.dpad.cx, controls.dpad.cy, controls.dpad.r, x, y)) return "dpad";
-    if (near(controls.face.cx, controls.face.cy, controls.face.r, x, y)) return "face";
-    if (Math.abs(x - chipAt.x) <= chipAt.r && Math.abs(y - chipAt.y) <= chipAt.r) return "menu";
-    for (const name of ["lstick", "rstick"]) if (inRect(controls[name].zone, x, y)) return name;
+  function controlAt(x, y) {
+    for (const [name, c] of Object.entries(controls)) {
+      if (c.el && inRect(rectOf(c.el), x, y, 5)) return { kind: c.system ? "system" : "button", name, control: c };
+    }
+    if (inRect(view.touchpad, x, y, 4)) return { kind: "touchpad" };
+    if (near(view.dp, x, y, 6)) return { kind: "dpad" };
+    if (near(view.fc, x, y, 6)) return { kind: "face" };
+    if (inRect(view.sticks[0] ? rectOf($("stickLZone")) : null, x, y)) return { kind: "stick", side: 0 };
+    if (inRect(view.sticks[1] ? rectOf($("stickRZone")) : null, x, y)) return { kind: "stick", side: 1 };
     return null;
   }
 
   function dpadBits(x, y) {
-    const c = controls.dpad, dx = x - c.cx, dy = y - c.cy;
-    if (Math.hypot(dx, dy) < c.r * 0.16) return 0;
-    // Eight ways: a diagonal within 22.5 degrees of one.
+    const c = view.dp;
+    if (!c) return 0;
+    const dx = x - c.cx, dy = y - c.cy;
+    if (Math.hypot(dx, dy) < c.r * 0.15) return 0;
     const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
     const sector = Math.round(((angle + 360) % 360) / 45) % 8;
     return [B.right, B.right | B.down, B.down, B.down | B.left, B.left, B.left | B.up, B.up, B.up | B.right][sector];
   }
-
   function faceBits(x, y) {
-    // Every button under the thumb, so one thumb can hold two that touch; the nearest close by.
-    let bits = 0, best = null, bestD = Infinity;
-    for (const b of controls.face.buttons) {
-      const d = Math.hypot(x - b.x, y - b.y);
-      if (d <= b.r * 1.08) bits |= b.bit;
-      if (d < bestD) { bestD = d; best = b; }
+    let bits = 0, best = Infinity;
+    for (const [name, c] of Object.entries(faceButtons)) {
+      const b = rectOf(c.el);
+      const d = Math.hypot(x - b.cx, y - b.cy);
+      if (d <= b.w * 0.58) bits |= c.bit;
+      best = Math.min(best, d);
     }
-    if (!bits && best && bestD <= best.r * 1.6) bits = best.bit;
+    if (!bits) {
+      // No button directly under the thumb: the nearest one, if it is close.
+      let nearest = null, nearestD = Infinity;
+      for (const c of Object.values(faceButtons)) {
+        const b = rectOf(c.el), d = Math.hypot(x - b.cx, y - b.cy);
+        if (d < nearestD) { nearestD = d; nearest = c; }
+      }
+      if (nearest && nearestD <= rectOf(nearest.el).w * 1.3) bits = nearest.bit;
+    }
     return bits;
   }
 
-  const lastStickTap = [0, 0];
+  // ---------- Pointer input ----------
   function down(event) {
+    if (!padEnabled || event.button !== undefined && event.button !== 0) return;
+    if (menuIsOpen() || typing) return;
+    const hit = controlAt(event.clientX, event.clientY);
+    if (!hit) return;
     event.preventDefault();
-    const name = claim(event.clientX, event.clientY);
-    if (name === "menu") return showMenu();
-    if (!name) return;
-    const c = controls[name];
-    const p = { name, c, x: event.clientX, y: event.clientY, bits: 0, start: performance.now(), sx: event.clientX, sy: event.clientY };
-    try { stage.setPointerCapture(event.pointerId); } catch {}
-    if (c.kind === "button") p.bits = c.bit;
-    else if (c.kind === "system") send({ t: "btn", n: c.name });
-    else if (c.kind === "dpad") p.bits = dpadBits(p.x, p.y);
-    else if (c.kind === "face") p.bits = faceBits(p.x, p.y);
-    else if (c.kind === "stick") {
-      const stick = sticks[c.side];
-      if (stick.pointer !== undefined) return;
-      stick.pointer = event.pointerId;
-      // The stick comes to the thumb, kept on screen.
+    try { pad.setPointerCapture(event.pointerId); } catch {}
+    const p = {
+      id: event.pointerId, kind: hit.kind, x: event.clientX, y: event.clientY,
+      start: now(), sx: event.clientX, sy: event.clientY, bits: 0, system: hit.name,
+      side: hit.side, axis: null, click: false,
+    };
+    if (hit.kind === "button") {
+      p.bits = hit.control.bit;
+      p.name = hit.name;
+      if (p.bits === B.l2 || p.bits === B.r2) p.trigger = true;
+    } else if (hit.kind === "system") {
+      send({ t: "btn", n: hit.name });
+      p.system = hit.name;
+    } else if (hit.kind === "dpad") {
+      p.bits = dpadBits(p.x, p.y);
+    } else if (hit.kind === "face") {
+      p.bits = faceBits(p.x, p.y);
+    } else if (hit.kind === "stick") {
+      const stick = view.sticks[hit.side];
+      const existing = [...pointerStates.values()].find((q) => q.kind === "stick" && q.side === hit.side);
+      if (existing) return;
+      p.side = hit.side;
       const r = stick.r;
-      const at = { x: Math.min(Math.max(p.x, r + 4), W - r - 4), y: Math.min(Math.max(p.y, c.zone.y + r * 0.4), H - r - 4) };
-      moveBase(stick, at);
-      stick.base.classList.add("held");
-      // A second tap straight after the first clicks it (L3 / R3) for as long as it is held.
-      const now = performance.now();
-      p.click = now - lastStickTap[c.side] < 300;
-      lastStickTap[c.side] = now;
-      if (p.click) { p.bits = c.side ? B.r3 : B.l3; stick.base.classList.add("click"); }
-    } else if (c.kind === "touchpad") {
-      p.touchId = (nextTouchId = (nextTouchId + 1) & 0x7f);
+      p.home = { x: clamp(event.clientX, r + 4, view.w - r - 4), y: clamp(event.clientY, view.safe.t + r, view.h - r - 4) };
+      stick.el.classList.add("held");
+      const knob = stick.el.querySelector(".stick-knob");
+      const t0 = now();
+      p.click = t0 - lastStickTap[p.side] < 320;
+      lastStickTap[p.side] = t0;
+      if (p.click) { p.bits = p.side ? B.r3 : B.l3; stick.el.classList.add("click"); }
+      p.knob = knob;
+    } else if (hit.kind === "touchpad") {
+      p.touchId = touchIds[(nextTouchId = (nextTouchId + 1) & 1)];
     }
-    pointers.set(event.pointerId, p);
-    move(event);
-    // A press goes out at once, not with the next frame: no waiting, and no tap too short to send.
-    flush();
+    pointerStates.set(event.pointerId, p);
+    touchPulseUntil = 0;
+    buzz(8);
+    render();
+    flush(true);
   }
-  let nextTouchId = 0;
 
   function move(event) {
-    const p = pointers.get(event.pointerId);
+    const p = pointerStates.get(event.pointerId);
     if (!p) return;
     event.preventDefault();
     p.x = event.clientX; p.y = event.clientY;
-    const c = p.c;
-    if (c.kind === "dpad") p.bits = dpadBits(p.x, p.y);
-    else if (c.kind === "face") p.bits = faceBits(p.x, p.y);
-    else if (c.kind === "stick") {
-      const stick = sticks[c.side];
-      let dx = p.x - stick.at.x, dy = p.y - stick.at.y;
-      const d = Math.hypot(dx, dy), max = stick.r * 0.82;
+    if (p.kind === "dpad") p.bits = dpadBits(p.x, p.y);
+    else if (p.kind === "face") p.bits = faceBits(p.x, p.y);
+    else if (p.kind === "stick") {
+      const stick = view.sticks[p.side];
+      let dx = p.x - p.home.x, dy = p.y - p.home.y;
+      const max = stick.r * 0.82, d = Math.hypot(dx, dy);
       if (d > max) { dx *= max / d; dy *= max / d; }
-      stick.knob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
       p.axis = [dx / max, dy / max];
+      p.knob.style.transform = `translate(calc(-50% + ${dx.toFixed(1)}px), calc(-50% + ${dy.toFixed(1)}px))`;
     }
     dirty = true;
+    render();
   }
 
-  function up(event) {
-    const p = pointers.get(event.pointerId);
+  function up(event, cancelled = false) {
+    const p = pointerStates.get(event.pointerId);
     if (!p) return;
-    pointers.delete(event.pointerId);
-    const c = p.c;
-    if (c.kind === "stick") {
-      const stick = sticks[c.side];
-      stick.pointer = undefined;
-      stick.base.classList.remove("held", "click");
-      stick.knob.style.transform = "translate(-50%, -50%)";
-      moveBase(stick, stick.home);
-    } else if (c.kind === "touchpad") {
-      // A quick tap on the touchpad clicks it.
-      if (performance.now() - p.start < 260 && Math.hypot(p.x - p.sx, p.y - p.sy) < 24 * s) {
-        tapUntil = performance.now() + 90;
+    pointerStates.delete(event.pointerId);
+    if (p.kind === "stick") {
+      const stick = view.sticks[p.side];
+      stick.el.classList.remove("held", "click");
+      if (p.knob) p.knob.style.transform = "translate(-50%, -50%)";
+      p.axis = null;
+    } else if (p.kind === "touchpad" && !cancelled) {
+      if (now() - p.start < 280 && Math.hypot(p.x - p.sx, p.y - p.sy) < 26) {
+        touchPulseUntil = now() + 90;
         setTimeout(() => { dirty = true; }, 100);
       }
     }
     dirty = true;
-    flush();
-  }
-  let tapUntil = 0;
-
-  stage.addEventListener("pointerdown", down, { passive: false });
-  stage.addEventListener("pointermove", move, { passive: false });
-  stage.addEventListener("pointerup", up);
-  stage.addEventListener("pointerup", fullscreenOnTouch);
-  stage.addEventListener("pointercancel", up);
-  for (const type of ["touchstart", "touchmove", "touchend", "gesturestart", "gesturechange", "dblclick", "contextmenu"]) {
-    document.addEventListener(type, (event) => { if (event.target.closest && !event.target.closest("#card")) event.preventDefault(); }, { passive: false });
+    render();
+    flush(true);
   }
 
-  // ---------- The state on the wire ----------
-  let dirty = true, lastSent = "", sentAt = 0, lastBits = 0;
-  function current() {
-    let b = 0;
-    const axes = [128, 128, 128, 128];
-    const tp = [];
-    for (const p of pointers.values()) {
-      b |= p.bits;
-      if (p.c.kind === "stick" && p.axis) {
-        axes[p.c.side * 2] = Math.round(128 + p.axis[0] * 127);
-        axes[p.c.side * 2 + 1] = Math.round(128 + p.axis[1] * 127);
-      } else if (p.c.kind === "touchpad" && tp.length < 2) {
-        const c = p.c;
-        tp.push([p.touchId, Math.round(((p.x - c.x) / c.w) * 1919), Math.round(((p.y - c.y) / c.h) * 1079)]);
-      }
+  function releaseAll(sendNeutral) {
+    pointerStates.clear();
+    keyboardBits = 0;
+    tapBits = 0;
+    touchPulseUntil = 0;
+    for (const stick of view.sticks) {
+      stick.el.classList.remove("held", "click");
+      const knob = stick.el.querySelector(".stick-knob");
+      if (knob) knob.style.transform = "translate(-50%, -50%)";
     }
-    if (performance.now() < tapUntil) b |= B.touch;
-    return { t: "pad", b, s: axes.map((v) => Math.max(0, Math.min(255, v))), l2: b & B.l2 ? 255 : 0, r2: b & B.r2 ? 255 : 0, tp };
+    render();
+    if (sendNeutral) {
+      lastPadText = "";
+      flush(true);
+    }
   }
 
-  function paint(state) {
-    const b = state.b;
-    for (const name of ["l2", "l1", "r2", "r1", "options"]) controls[name].el.classList.toggle("on", !!(b & controls[name].bit));
-    for (const name of ["up", "down", "left", "right"]) arrows[name].classList.toggle("on", !!(b & B[name]));
-    for (const name of ["triangle", "circle", "cross", "square"]) faces[name].classList.toggle("on", !!(b & B[name]));
-    let systemHeld = { ps: false, create: false };
-    for (const p of pointers.values()) if (p.c.kind === "system") systemHeld[p.c.name] = true;
-    controls.ps.el.classList.toggle("on", systemHeld.ps);
-    controls.create.el.classList.toggle("on", systemHeld.create);
-    controls.touchpad.el.classList.toggle("on", !!(b & B.touch));
-    state.tp.forEach((point, index) => {
-      fingerDots[index].style.display = "block";
-      fingerDots[index].style.left = `${(point[1] / 1919) * 100}%`;
-      fingerDots[index].style.top = `${(point[2] / 1079) * 100}%`;
+  function currentSystem(name) {
+    for (const p of pointerStates.values()) if (p.kind === "system" && p.system === name) return true;
+    return false;
+  }
+
+  function render() {
+    const bits = activeBits();
+    let all = bits;
+    for (const p of pointerStates.values()) all |= p.bits || 0;
+    for (const c of Object.values(controls)) {
+      if (!c.el) continue;
+      const pressed = c.bit ? !!(all & c.bit) : pSystem(c);
+      c.el.classList.toggle("pressed", pressed);
+    }
+    for (const c of Object.values(dpadButtons)) c.el.classList.toggle("pressed", !!(all & c.bit));
+    for (const c of Object.values(faceButtons)) c.el.classList.toggle("pressed", !!(all & c.bit));
+    touchpad.classList.toggle("pressed", !!(all & touchpadBit));
+    const fingers = [$("finger0"), $("finger1")];
+    let touchCount = 0;
+    for (const p of pointerStates.values()) {
+      if (p.kind !== "touchpad" || !view.touchpad || touchCount >= 2) continue;
+      const r = view.touchpad;
+      const f = fingers[touchCount++];
+      f.style.display = "block";
+      f.style.left = `${clamp(((p.x - r.x) / r.w) * 100, 0, 100)}%`;
+      f.style.top = `${clamp(((p.y - r.y) / r.h) * 100, 0, 100)}%`;
+    }
+    for (let i = touchCount; i < 2; i++) fingers[i].style.display = "none";
+    const heldSticks = new Set([...pointerStates.values()].filter((p) => p.kind === "stick").map((p) => p.side));
+    view.sticks.forEach((s, i) => {
+      s.el.classList.toggle("held", heldSticks.has(i));
+      const click = [...pointerStates.values()].some((p) => p.kind === "stick" && p.side === i && p.click);
+      s.el.classList.toggle("click", click);
     });
-    for (let index = state.tp.length; index < 2; index++) fingerDots[index].style.display = "none";
-    const pressed = b & ~lastBits;
-    if (pressed && prefs.vibration && canVibrate && !rumbling) navigator.vibrate(8);
-    lastBits = b;
+    if (player > 0) {
+      const pattern = { 1: [0, 0, 1, 0, 0], 2: [0, 1, 0, 1, 0], 3: [1, 0, 1, 0, 1], 4: [1, 1, 0, 1, 1] }[player] || [0, 0, 0, 0, 0];
+      [...leds.children].forEach((led, i) => led.classList.toggle("lit", !!pattern[i]));
+    } else {
+      [...leds.children].forEach((led) => led.classList.remove("lit"));
+    }
+  }
+  function pSystem(c) {
+    if (c.system) return currentSystem(c.system);
+    return false;
   }
 
-  function flush() {
+  // One send per frame at most for movement; a press and a release go out immediately.
+  function flush(force = false) {
     dirty = false;
-    const state = current();
-    paint(state);
+    const state = buildPad();
+    render();
+    if (!welcomed || !socket || socket.readyState !== 1) return;
     const text = JSON.stringify(state);
-    if (text !== lastSent && welcomed) { send(state); lastSent = text; sentAt = performance.now(); }
+    if (!force && text === lastPadText) return;
+    if (sendRaw(state)) lastPadText = text;
   }
-  // Moves are sent once a frame, whatever the touch rate.
+  function sendRaw(message) {
+    try {
+      socket.send(JSON.stringify(message));
+      return true;
+    } catch { return false; }
+  }
+  function send(message) { return sendRaw(message); }
+
   function frame() {
-    if (dirty) flush();
+    if (dirty && welcomed) flush(false);
     requestAnimationFrame(frame);
   }
-  requestAnimationFrame(frame);
-  // The same pad again every 200 ms while nothing changes: the launcher lets go of a pad it
-  // has not heard from in a while.
-  setInterval(() => {
-    if (welcomed && performance.now() - sentAt >= 190) { send(current()); sentAt = performance.now(); }
-  }, 200);
 
-  // ---------- The launcher ----------
-  let socket = null, welcomed = false, opened = false, failures = 0, finished = false, hostName = "Elvora";
-  function send(message) {
-    if (socket && socket.readyState === 1) socket.send(JSON.stringify(message));
+  // ---------- Keyboard ----------
+  const keyMap = {
+    ArrowUp: B.up, ArrowRight: B.right, ArrowDown: B.down, ArrowLeft: B.left,
+    KeyI: B.triangle, KeyL: B.square, KeyJ: B.cross, KeyK: B.circle,
+    KeyQ: B.l1, KeyE: B.r1, Digit1: B.l2, Digit2: B.r2,
+    Enter: B.cross, Space: B.cross,
+  };
+  function isTypingTarget(target) {
+    return target instanceof Element && !!target.closest("input, textarea, [contenteditable=true]");
   }
-  function connect() {
-    if (finished) return;
-    const ws = socket = new WebSocket(`ws://${location.host}/ws`);
-    let thisOpened = false;
-    ws.onopen = () => { if (ws === socket) { thisOpened = opened = true; failures = 0; } };
-    ws.onmessage = (event) => {
-      if (ws !== socket) return;
-      let m;
-      try { m = JSON.parse(event.data); } catch { return; }
-      heard(m);
-    };
-    ws.onclose = (event) => {
-      if (ws !== socket) return;
-      welcomed = false;
-      chip.classList.remove("ok");
-      releaseAll();
-      if (finished) return;
-      if (!thisOpened) {
-        // Refused before it opened: no session (a spent or old link, or the computer closed
-        // browser play), after a second try. Only then is the QR code needed again.
-        failures += 1;
-        if (failures >= 2 && !opened) return finish("expired");
-      }
-      if (opened) showCard("lost");
-      setTimeout(connect, Math.min(4000, 600 * Math.max(1, failures)));
-    };
+  function onKeyDown(event) {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (typing) {
+      if (event.key === "Escape") { event.preventDefault(); answerType("cancel"); }
+      return;
+    }
+    if (menuIsOpen()) {
+      if (event.key === "Escape") { event.preventDefault(); closeMenu(); }
+      else if (event.key === "Tab") trapFocus(event, menuSheet);
+      return;
+    }
+    if (!padEnabled || isTypingTarget(event.target)) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      openMenu();
+      return;
+    }
+    if (event.target instanceof Element && event.target.closest("button")) return;
+    const bit = keyMap[event.code];
+    if (!bit) return;
+    event.preventDefault();
+    keyboardBits |= bit;
+    dirty = true;
+    render();
+    flush(true);
   }
-  function heard(m) {
-    switch (m.t) {
-      case "wait": showCard(welcomed ? "lost" : "connecting"); break;
-      case "pairing": showCard("pair", m.code); break;
-      case "busy": welcomed = false; showCard("busy"); break;
-      case "welcome":
-        welcomed = true; hostName = m.host || "Elvora";
-        chip.classList.add("ok");
-        hideCard();
-        dirty = true; lastSent = "";
-        break;
-      case "rejected": finish(m.reason === "denied" ? "denied" : m.reason === "protocol" ? "protocol" : "expired"); break;
-      case "out": output(m); break;
-      case "player": setPlayer(m.n); break;
-      case "look": look(m); break;
-      case "ime": m.id ? showType(m) : closeType(); break;
-      case "pong": {
-        const ms = Math.max(1, Math.round(performance.now() - m.at));
-        chipMs.textContent = `${ms} ${t("ms")}`;
-        const menuMs = document.getElementById("menuMs");
-        if (menuMs) menuMs.textContent = chipMs.textContent;
-        send({ t: "lat", ms });
-        break;
+  function onKeyUp(event) {
+    const bit = keyMap[event.code];
+    if (!bit || typing || menuIsOpen()) return;
+    keyboardBits &= ~bit;
+    dirty = true;
+    render();
+    flush(true);
+  }
+  function trapFocus(event, sheet) {
+    const focusables = [...sheet.querySelectorAll("button:not([disabled]), input, textarea, [tabindex]:not([tabindex='-1'])")].filter((el) => el.offsetParent !== null);
+    if (!focusables.length) return;
+    const first = focusables[0], last = focusables[focusables.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  }
+
+  // A keyboard activation of a focused controller button presses that control for a moment.
+  function tapButton(control) {
+    if (!padEnabled || typing || menuIsOpen()) return;
+    if (control.system) {
+      send({ t: "btn", n: control.system });
+      control.el.classList.add("pressed");
+      setTimeout(() => control.el.classList.remove("pressed"), 140);
+      return;
+    }
+    tapBits |= control.bit;
+    tapUntil = now() + 130;
+    render();
+    flush(true);
+    setTimeout(() => { tapBits &= ~control.bit; dirty = true; render(); flush(true); }, 130);
+  }
+  for (const c of Object.values(controls)) {
+    c.el.addEventListener("click", (event) => { if (event.detail === 0) tapButton(c); });
+  }
+  for (const c of Object.values(dpadButtons)) {
+    c.el.addEventListener("click", (event) => { if (event.detail === 0) tapButton(c); });
+  }
+  for (const c of Object.values(faceButtons)) {
+    c.el.addEventListener("click", (event) => { if (event.detail === 0) tapButton(c); });
+  }
+  touchpad.addEventListener("click", (event) => {
+    if (event.detail !== 0 || !padEnabled) return;
+    touchPulseUntil = now() + 120;
+    render();
+    flush(true);
+    setTimeout(() => { dirty = true; render(); flush(true); }, 130);
+  });
+
+  // ---------- Connection ----------
+  let socket = null, welcomed = false, everConnected = false, finished = false;
+  let failures = 0, retryTimer = null, phase = "connecting", pairCode = "", hostName = "Elvora";
+  let player = 0, lastLatencySent = 0, lastPong = null, pingTimer = null;
+  let typeState = null, typing = false;
+
+  const statusWord = { connecting: "connecting", pairing: "pairing", connected: "connected", reconnecting: "reconnecting",
+    busy: "waiting", lost: "offline", unavailable: "offline", expired: "ended", denied: "ended", protocol: "ended", left: "offline", unsupported: "offline" };
+
+  function setStatus(value) {
+    statusPill.dataset.state = value;
+    statusText.textContent = t(statusWord[value] || "connecting");
+  }
+  function setPhase(next, options = {}) {
+    phase = next;
+    gate.dataset.phase = next;
+    if (options.code !== undefined) pairCode = options.code || "";
+    setStatus(next);
+    const connected = next === "connected";
+    menuButton.disabled = !connected;
+    setPadEnabled(connected);
+    if (!connected) {
+      // The last pong and player seat belong to the link that just ended.
+      latencyChip.hidden = true;
+      playerBadge.hidden = true;
+      lastPong = null;
+    }
+    if (connected) {
+      hideGate(); hideBanner(); hideToastLater();
+      if (options.toast !== false) showToast(`${t("connectedToast")} ${hostName}`);
+      updateMenu();
+      return;
+    }
+    if (next === "reconnecting") {
+      hideGate();
+      showBanner(t("reconnecting"));
+      return;
+    }
+    hideBanner();
+    toast.hidden = true;
+    showGate(next);
+  }
+  function setPadEnabled(on) {
+    padEnabled = on;
+    pad.classList.toggle("disabled", !on);
+    pad.toggleAttribute("inert", !on);
+    if (!on) menuButton.disabled = true;
+  }
+
+  function showGate(state) {
+    gate.hidden = false;
+    document.body.classList.add("gated");
+    gateMark.innerHTML = markFor(state);
+    const spec = gateSpec(state);
+    $("gateEyebrow").textContent = spec.eyebrow;
+    $("gateTitle").textContent = spec.title;
+    $("gateText").textContent = spec.text;
+    $("gateFoot").textContent = spec.foot || t("localFoot");
+    $("gateSpinner").hidden = !spec.spin;
+    const code = $("gateCode");
+    code.hidden = !spec.code;
+    code.replaceChildren();
+    if (spec.code) {
+      for (const digit of String(spec.code)) {
+        const span = document.createElement("span");
+        span.textContent = digit;
+        code.appendChild(span);
       }
     }
+    const actions = $("gateActions");
+    actions.replaceChildren();
+    for (const action of spec.actions || []) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn" + (action.primary ? " primary" : action.danger ? " danger" : action.quiet ? " quiet" : "");
+      button.textContent = t(action.label);
+      button.addEventListener("click", action.run);
+      actions.appendChild(button);
+    }
+    actions.hidden = !(spec.actions && spec.actions.length);
+    if (spec.focus && actions.firstElementChild) setTimeout(() => actions.firstElementChild.focus(), 60);
   }
-  setInterval(() => { if (welcomed) send({ t: "ping", at: performance.now() }); }, 2000);
+  function hideGate() {
+    gate.hidden = true;
+    document.body.classList.remove("gated");
+  }
+  function markFor(state) {
+    if (state === "pairing") return marks.phone;
+    if (state === "busy") return marks.seat;
+    if (state === "expired" || state === "unsupported") return marks.qr;
+    if (state === "denied" || state === "protocol") return marks.stop;
+    if (state === "left") return marks.unplug;
+    if (state === "unavailable" || state === "lost") return marks.wifi;
+    return marks.link;
+  }
+  function gateSpec(state) {
+    switch (state) {
+      case "pairing": return { eyebrow: t("pairing"), title: t("pairTitle"), text: t("pairText"), code: pairCode, foot: t("pairFoot"), spin: false };
+      case "busy": return { eyebrow: t("waiting"), title: t("busyTitle"), text: t("busyText"), foot: t("busyFoot"), spin: true };
+      case "denied": return { focus: true, eyebrow: t("ended"), title: t("deniedTitle"), text: t("deniedText"), spin: false, actions: [{ label: "tryAgain", primary: true, run: retryNow }] };
+      case "expired": return { focus: true, eyebrow: t("ended"), title: t("expiredTitle"), text: t("expiredText"), spin: false, actions: [{ label: "tryAgain", primary: true, run: retryNow }, { label: "disconnect", run: disconnect, quiet: true }] };
+      case "lost": return { focus: true, eyebrow: t("reconnecting"), title: t("lostTitle"), text: t("lostText"), spin: !finished, actions: [{ label: "tryAgain", primary: true, run: retryNow }, { label: "disconnect", run: disconnect, quiet: true }] };
+      case "unavailable": return { focus: true, eyebrow: t("offline"), title: t("unavailableTitle"), text: t("unavailableText"), spin: false, actions: [{ label: "tryAgain", primary: true, run: retryNow }] };
+      case "protocol": return { eyebrow: t("ended"), title: t("protocolTitle"), text: t("protocolText"), spin: false, actions: [{ label: "reload", primary: true, run: () => location.reload() }] };
+      case "left": return { focus: true, eyebrow: t("offline"), title: t("leftTitle"), text: t("leftText"), spin: false, actions: [{ label: "reconnect", primary: true, run: retryNow }] };
+      case "unsupported": return { eyebrow: t("offline"), title: t("unsupportedTitle"), text: t("unsupportedText"), spin: false };
+      default: return { eyebrow: t("browserController"), title: t("connectingTitle"), text: t("connectingText"), spin: true, actions: [{ label: "cancel", quiet: true, run: disconnect }] };
+    }
+  }
 
-  function finish(kind) {
-    finished = true;
-    welcomed = false;
-    showCard(kind);
-    try { socket && socket.close(); } catch {}
+  function connect() {
+    if (finished) return;
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    if (socket && (socket.readyState === 0 || socket.readyState === 1)) return;
+    if (!supportsSocket || !supportsPointer) {
+      finished = true;
+      setPhase("unsupported");
+      return;
+    }
+    if (!welcomed) {
+      if (everConnected) setPhase("reconnecting");
+      else setPhase("connecting");
+    }
+    let ws;
+    try {
+      const scheme = location.protocol === "https:" ? "wss" : "ws";
+      ws = new WebSocket(`${scheme}://${location.host}/ws`);
+    } catch {
+      failures += 1;
+      if (failures >= 2) {
+        probeServer().then((ok) => { if (!finished) { finished = true; setPhase(ok ? "expired" : "unavailable"); } });
+      } else {
+        scheduleRetry();
+      }
+      return;
+    }
+    socket = ws;
+    ws.addEventListener("open", () => {
+      if (socket !== ws) return;
+      failures = 0;
+    });
+    ws.addEventListener("message", (event) => {
+      if (socket !== ws) return;
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (message && typeof message === "object") heard(message);
+    });
+    ws.addEventListener("error", () => { /* close carries the state; no invented error text */ });
+    ws.addEventListener("close", () => {
+      if (socket !== ws) return;
+      socket = null;
+      const wasWelcomed = welcomed;
+      welcomed = false;
+      releaseAll(false);
+      setPadEnabled(false);
+      stopRumble();
+      if (finished) return;
+      failures += 1;
+      if (wasWelcomed || everConnected) {
+        if (failures <= 3) {
+          setPhase("reconnecting");
+          scheduleRetry(failures === 1 ? 600 : failures === 2 ? 1200 : 2500);
+        } else if (failures === 4) {
+          probeServer().then((ok) => {
+            if (finished) return;
+            if (ok) { finished = true; setPhase("expired"); }
+            else { setPhase("lost"); scheduleRetry(8000); }
+          });
+        } else {
+          // One slow retry, then the page waits for the person rather than polling forever.
+          finished = true;
+          setPhase("lost");
+        }
+      } else if (failures === 1) {
+        setPhase("connecting");
+        scheduleRetry(700);
+      } else {
+        probeServer().then((ok) => {
+          if (finished) return;
+          finished = true;
+          setPhase(ok ? "expired" : "unavailable");
+        });
+      }
+    });
   }
-  // The session cookie is still good while the computer keeps browser play on: no new scan.
-  function reconnect() {
-    finished = false; opened = false; failures = 0;
-    showCard("connecting");
+
+  function scheduleRetry(delay = 700) {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => { retryTimer = null; if (!finished && !welcomed) connect(); }, delay);
+  }
+
+  // The page itself is served even without a valid session. If a failed WebSocket can still
+  // fetch the page, the launcher is up and the session is the problem; if it cannot, Elvora is.
+  async function probeServer() {
+    try {
+      const response = await fetch(`/?probe=${Date.now()}`, { cache: "no-store", credentials: "same-origin" });
+      return response.ok || response.status === 429 || response.status === 403;
+    } catch {
+      return false;
+    }
+  }
+
+  function heard(message) {
+    switch (message.t) {
+      case "wait":
+        if (welcomed) setPhase("reconnecting");
+        else if (everConnected) setPhase("reconnecting");
+        else setPhase("connecting");
+        break;
+      case "pairing":
+        setPhase("pairing", { code: String(message.code || "") });
+        break;
+      case "busy":
+        welcomed = false;
+        setPhase("busy");
+        break;
+      case "welcome":
+        welcomed = true;
+        everConnected = true;
+        finished = false;
+        failures = 0;
+        hostName = typeof message.host === "string" && message.host ? message.host : "Elvora";
+        lastPadText = "";
+        setPhase("connected");
+        flush(true);
+        break;
+      case "rejected": {
+        finished = true;
+        clearTimeout(retryTimer);
+        const reason = message.reason === "denied" ? "denied" : message.reason === "protocol" ? "protocol" : "expired";
+        setPhase(reason);
+        try { if (socket) socket.close(1000, "rejected"); } catch {}
+        socket = null;
+        break;
+      }
+      case "out":
+        output(message);
+        break;
+      case "player":
+        setPlayer(Number(message.n) || 0);
+        break;
+      case "look":
+        look(message);
+        break;
+      case "ime":
+        if (message.id) showType(message);
+        else closeType(false);
+        break;
+      case "pong":
+        pong(message);
+        break;
+    }
+  }
+
+  function pong(message) {
+    const at = Number(message.at);
+    if (!Number.isFinite(at)) return;
+    const ms = Math.max(1, Math.round(now() - at));
+    lastPong = ms;
+    latencyChip.hidden = false;
+    latencyChip.textContent = `${ms} ms`;
+    latencyChip.dataset.quality = ms < 80 ? "good" : ms < 160 ? "ok" : "slow";
+    updateMenu();
+    if (now() - lastLatencySent > 2000) {
+      lastLatencySent = now();
+      send({ t: "lat", ms });
+    }
+  }
+
+  // Keep the server's pad session alive with small pings. The server repeats the last pad
+  // itself while it hears from us, so we no longer send identical pad frames five times a second.
+  pingTimer = setInterval(() => {
+    if (!welcomed || document.visibilityState === "hidden") return;
+    send({ t: "ping", at: now() });
+  }, 450);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      releaseAll(true);
+    } else if (welcomed) {
+      lastPadText = "";
+      flush(true);
+    }
+  });
+  window.addEventListener("online", () => {
+    if (!finished && !welcomed && !socket) connect();
+  });
+  window.addEventListener("offline", () => {
+    if (welcomed) {
+      welcomed = false;
+      releaseAll(false);
+      setPadEnabled(false);
+      setPhase("reconnecting");
+      if (socket) { try { socket.close(1000, "offline"); } catch {} socket = null; }
+    }
+  });
+  window.addEventListener("blur", () => {
+    keyboardBits = 0;
+    if (welcomed && !menuIsOpen() && !typing) { releaseAll(true); }
+  });
+
+  function retryNow() {
+    finished = false;
+    failures = 0;
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    if (socket) { try { socket.close(1000, "retry"); } catch {} socket = null; }
+    welcomed = false;
+    setPadEnabled(false);
+    setPhase("connecting");
     connect();
   }
   function disconnect() {
-    releaseAll();
-    send(current());
-    finish("left");
+    finished = true;
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    const wasWelcomed = welcomed;
+    releaseAll(wasWelcomed);
+    welcomed = false;
+    setPadEnabled(false);
+    stopRumble();
+    if (socket) { try { socket.close(1000, "leave"); } catch {} socket = null; }
+    setPhase("left");
   }
 
-  function releaseAll() {
-    for (const [id, p] of pointers) up({ pointerId: id, clientX: p.x, clientY: p.y });
-    pointers.clear();
-    dirty = true;
+  // ---------- Haptics and light ----------
+  function buzz(ms) {
+    if (!prefs.haptics || !canVibrate || document.visibilityState === "hidden") return;
+    try { navigator.vibrate(ms); } catch {}
   }
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) { releaseAll(); send(current()); }
-  });
-
-  // DualSense's player lights: one, two, three or four of five.
-  const ledPattern = { 1: [0, 0, 1, 0, 0], 2: [0, 1, 0, 1, 0], 3: [1, 0, 1, 0, 1], 4: [1, 1, 0, 1, 1] };
-  function setPlayer(n) {
-    const pattern = ledPattern[n] || [0, 0, 0, 0, 0];
-    [...leds.children].forEach((led, index) => led.classList.toggle("lit", !!pattern[index]));
-    leds.title = n ? `${t("player")} ${n}` : "";
-  }
-
-  // The game's light bar, and its rumble as the phone's buzz: a browser cannot vary how strong,
-  // so how much of every 100 ms it buzzes stands for it.
-  let rumbling = false, rumbleLevel = 0, rumbleTimer = null;
-  function output(m) {
-    if (m.rgb) document.documentElement.style.setProperty("--light", m.rgb);
-    rumbleLevel = Math.max(m.big || 0, (m.small || 0) * 0.6) / 255;
+  let rumbleTimer = null, rumbleLevel = 0, rumbling = false;
+  function output(message) {
+    if (typeof message.rgb === "string" && /^#[0-9a-f]{6}$/i.test(message.rgb)) {
+      document.documentElement.style.setProperty("--light", message.rgb);
+    }
+    const big = Number(message.big) || 0, small = Number(message.small) || 0;
+    rumbleLevel = Math.max(big, small * 0.6) / 255;
     document.body.classList.toggle("rumble", rumbleLevel > 0.04);
-    if (rumbleLevel > 0.04 && prefs.vibration && canVibrate) {
-      if (!rumbleTimer) {
-        const pulse = () => {
-          if (rumbleLevel <= 0.04 || !prefs.vibration) { rumbleTimer = null; rumbling = false; navigator.vibrate(0); return; }
-          rumbling = true;
-          navigator.vibrate(Math.max(12, Math.round(100 * rumbleLevel)));
-          rumbleTimer = setTimeout(pulse, 100);
-        };
-        pulse();
-      }
+    if (rumbleLevel > 0.04 && prefs.haptics && canVibrate) startRumble();
+    else stopRumble();
+  }
+  function startRumble() {
+    if (rumbleTimer) return;
+    const pulse = () => {
+      if (rumbleLevel <= 0.04 || !prefs.haptics || !canVibrate) { rumbleTimer = null; rumbling = false; navigator.vibrate(0); return; }
+      rumbling = true;
+      buzz(Math.max(12, Math.round(100 * rumbleLevel)));
+      rumbleTimer = setTimeout(pulse, 100);
+    };
+    pulse();
+  }
+  function stopRumble() {
+    if (rumbleTimer) { clearTimeout(rumbleTimer); rumbleTimer = null; }
+    rumbling = false;
+    if (canVibrate) { try { navigator.vibrate(0); } catch {} }
+  }
+  function look(message) {
+    if (typeof message.accent === "string" && /^#[0-9a-f]{6}$/i.test(message.accent)) {
+      document.documentElement.style.setProperty("--accent", message.accent);
     }
   }
-
-  function look(m) {
-    const hex = (v) => /^#[0-9a-f]{6}$/i.test(v || "");
-    const root = document.documentElement.style;
-    if (hex(m.accent)) root.setProperty("--accent", m.accent);
-    if (!matchMedia("(prefers-color-scheme: light)").matches) {
-      if (hex(m.deep)) root.setProperty("--deep", m.deep);
-      if (hex(m.middle)) root.setProperty("--middle", m.middle);
+  function setPlayer(number) {
+    player = number > 0 ? number : 0;
+    if (player > 0) {
+      playerBadge.hidden = false;
+      playerBadge.textContent = `P${player}`;
+    } else {
+      playerBadge.hidden = true;
     }
+    render();
+    updateMenu();
   }
 
-  // ---------- Typing for the game ----------
-  // The game opened its keyboard: the phone's own keyboard types the text, which replaces the
-  // game's when it is sent ({"t":"type","id":prompt,"text":...,"a":"submit"|"cancel"|"update"}).
-  const keycap = svg('<rect x="2.5" y="6" width="19" height="12" rx="2.6"/><path d="M6 10h.01M9.3 10h.01M12.6 10h.01M15.9 10h.01M7.5 14h9"/>');
-  let typing = null;
-  const utf16 = (text) => [...text].reduce((n, ch) => n + ch.length, 0);
-  // A page message stays well inside one WebSocket frame (4096 bytes).
-  const fitBytes = (text) => { let out = "", bytes = 0; for (const ch of text) { const n = new TextEncoder().encode(ch).length; if (bytes + n > 3500) break; bytes += n; out += ch; } return out; };
-  function showType(m) {
-    if (typing && typing.id === m.id) return;
-    releaseAll();
-    send(current());
-    typing = { id: m.id, max: m.max > 0 ? m.max : 2048 };
-    cardKind = "type";
-    document.body.classList.add("typing");
-    const multi = !!m.multi;
-    const mode = { number: "numeric", url: "url", mail: "email" }[m.kb] || "text";
-    const kind = { number: "text", url: "url", mail: "email" }[m.kb] || "text";
-    const enter = { send: "enterSend", search: "enterSearch", go: "enterGo" }[m.enter];
-    const label = enter ? t(enter) : t("send");
-    const field = multi
-      ? `<textarea id="typed" rows="3" inputmode="${mode}" autocapitalize="sentences" autocomplete="off" spellcheck="true"></textarea>`
-      : `<input id="typed" type="${kind}" inputmode="${mode}" enterkeyhint="${m.enter === "search" ? "search" : m.enter === "go" ? "go" : "send"}" autocomplete="off" autocapitalize="${m.kb === "url" || m.kb === "mail" ? "off" : "sentences"}">`;
-    card.className = "card type";
-    card.innerHTML = `<div class="kicker">${keycap}<span>${t("typeKicker")}</span></div><h1>${escape(m.title || t("typeTitle"))}</h1>
-      <div class="field">${field}</div><div class="count" id="count"></div>
-      <div class="actions"><button class="btn" type="button" id="cancelType">${t("cancel")}</button><button class="btn primary" type="button" id="sendType">${escape(label)}</button></div>`;
-    card.style.animation = "none"; void card.offsetWidth; card.style.animation = "";
-    openVeil();
-    const input = document.getElementById("typed");
-    const count = document.getElementById("count");
-    input.placeholder = m.placeholder || "";
-    input.value = m.text || "";
-    const recount = () => {
-      let value = input.value;
-      if (!multi) value = value.replace(/[\r\n]+/g, " ");
-      while (utf16(value) > typing.max) value = [...value].slice(0, -1).join("");
-      if (value !== input.value) input.value = value;
-      const used = utf16(value);
-      count.textContent = `${used}/${typing.max}`;
-      count.classList.toggle("full", used >= typing.max);
-    };
-    recount();
-    input.addEventListener("input", recount);
-    const answer = (action) => {
-      if (!typing) return;
-      send({ t: "type", id: typing.id, text: fitBytes(input.value), a: action });
-      closeType();
-    };
-    input.addEventListener("keydown", (event) => { if (event.key === "Enter" && !multi) { event.preventDefault(); answer("submit"); } });
-    document.getElementById("sendType").addEventListener("click", () => answer("submit"));
-    document.getElementById("cancelType").addEventListener("click", () => answer("cancel"));
-    setTimeout(() => { input.focus(); try { input.setSelectionRange(input.value.length, input.value.length); } catch {} }, 60);
+  // ---------- Gate / banners / toast ----------
+  function showBanner(text) {
+    bannerText.textContent = text;
+    banner.hidden = false;
   }
-  function closeType() {
-    if (!typing) return;
-    typing = null;
-    document.body.classList.remove("typing");
-    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
-    card.className = "card";
-    if (cardKind === "type") hideCard();
+  function hideBanner() { banner.hidden = true; }
+  let toastTimer = null;
+  function showToast(text) {
+    clearTimeout(toastTimer);
+    toastText.textContent = text;
+    toast.hidden = false;
+    toastTimer = setTimeout(() => { toast.hidden = true; }, 2200);
   }
+  function hideToastLater() { /* the connected toast keeps its own short timer */ }
 
-  // ---------- Cards ----------
-  const veil = document.getElementById("veil"), card = document.getElementById("card");
-  const marks = {
-    phone: svg('<rect x="7" y="2.5" width="10" height="19" rx="2.4"/><path d="M10.5 18.5h3"/><path d="M19.5 7.5a6 6 0 0 1 0 9M21.8 5.2a9.5 9.5 0 0 1 0 13.6" />'),
-    seat: svg('<circle cx="12" cy="8" r="3.4"/><path d="M5 20c.8-3.6 3.6-5.6 7-5.6s6.2 2 7 5.6"/>'),
-    stop: svg('<circle cx="12" cy="12" r="9"/><path d="M8.5 8.5l7 7M15.5 8.5l-7 7"/>'),
-    qr: svg('<rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1"/><rect x="14" y="3.5" width="6.5" height="6.5" rx="1"/><rect x="3.5" y="14" width="6.5" height="6.5" rx="1"/><path d="M14 14h2.5v2.5H14zM18 18h2.5v2.5H18zM14 18.5v2M18.5 14h2"/>'),
-    unplug: svg('<path d="M9.5 7.5H7.2a4.5 4.5 0 0 0 0 9h2.3M14.5 7.5h2.3a4.5 4.5 0 0 1 0 9h-2.3M8 12h1.5M14.5 12H16M12 3.2v2.3M12 18.5v2.3M7.6 4.4l1.2 1.6M16.4 19.6l-1.2-1.6"/>'),
-    wifi: svg('<path d="M2.5 9a14 14 0 0 1 19 0M5.8 12.4a9.2 9.2 0 0 1 12.4 0M9.1 15.8a4.4 4.4 0 0 1 5.8 0"/><circle cx="12" cy="19" r="1.2" fill="currentColor"/>'),
-  };
-  const escape = (text) => String(text).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
-  let cardKind = null;
-  function showCard(kind, code) {
-    const key = kind + (code || "");
-    if (cardKind === key) return;
-    cardKind = key;
-    const spec = {
-      connecting: ["wifi", "connecting", "connectingText", true],
-      pair: ["phone", "pairTitle", "pairText", false],
-      busy: ["seat", "busyTitle", "busyText", true],
-      denied: ["stop", "deniedTitle", "deniedText", false],
-      expired: ["qr", "expiredTitle", "expiredText", false],
-      lost: ["wifi", "lostTitle", "lostText", true],
-      protocol: ["stop", "protocolTitle", "protocolText", false],
-      left: ["unplug", "leftTitle", "leftText", false],
-    }[kind];
-    const [mark, title, text, spin] = spec;
-    typing = null;
-    document.body.classList.remove("typing");
-    card.className = "card";
-    const digits = code ? `<div class="code" aria-label="${escape(code)}">${[...String(code)].map((d) => `<b>${escape(d)}</b>`).join("")}</div>` : "";
-    const again = kind === "left" ? "reconnect" : kind === "expired" ? "tryAgain" : null;
-    const retry = again ? `<div class="actions"><button class="btn${kind === "left" ? " primary" : ""}" type="button" id="again">${t(again)}</button></div>` : "";
-    card.innerHTML = `<div class="mark">${marks[mark]}</div><h1>${t(title)}</h1>${digits}<p>${t(text)}</p>${spin ? '<div class="spinner" role="progressbar"></div>' : ""}${retry}`;
-    card.style.animation = "none"; void card.offsetWidth; card.style.animation = "";
-    const button = document.getElementById("again");
-    if (button) button.addEventListener("click", reconnect);
-    openVeil();
+  // ---------- Menu ----------
+  const menuIsOpen = () => !menuLayer.hidden;
+  let menuReturnFocus = null;
+  function updateMenu() {
+    $("menuHost").textContent = hostName;
+    $("menuState").textContent = welcomed ? t("connected") : t("disconnectedState");
+    $("menuDot").style.background = welcomed ? "var(--green)" : "var(--ink-faint)";
+    $("menuQuality").textContent = lastPong ? `${lastPong} ms` : "—";
+    $("menuPlayer").textContent = player > 0 ? `P${player}` : "—";
+    const vib = $("menuVib");
+    vib.disabled = !canVibrate;
+    vib.setAttribute("aria-checked", String(!!prefs.haptics && canVibrate));
+    vib.setAttribute("aria-disabled", String(!canVibrate));
+    $("menuVibHint").textContent = canVibrate ? t("hapticsText") : t("hapticsNone");
+    const full = $("menuFull");
+    full.hidden = !document.documentElement.requestFullscreen;
+    $("fullscreenHint").textContent = document.documentElement.requestFullscreen ? t("fullscreenText") : t("fullscreenHint");
   }
-  function openVeil() { veil.classList.remove("hidden"); document.body.classList.add("veiled"); }
-  function hideCard() {
-    cardKind = null;
-    veil.classList.add("hidden");
-    document.body.classList.remove("veiled");
-    if (document.activeElement && veil.contains(document.activeElement)) document.activeElement.blur();
+  function openMenu() {
+    if (!welcomed || typing) return;
+    releaseAll(true);
+    updateMenu();
+    menuReturnFocus = document.activeElement;
+    menuLayer.hidden = false;
+    menuButton.setAttribute("aria-expanded", "true");
+    setTimeout(() => $("menuClose").focus(), 50);
   }
-  // A tap beside the menu closes it, and goes no further: it is not a press on the pad.
-  veil.addEventListener("pointerdown", (event) => {
-    if (cardKind !== "menu" || card.contains(event.target)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    hideCard();
+  function closeMenu() {
+    if (!menuIsOpen()) return;
+    menuLayer.hidden = true;
+    menuButton.setAttribute("aria-expanded", "false");
+    if (menuReturnFocus && menuReturnFocus.focus) menuReturnFocus.focus();
+    menuReturnFocus = null;
+    if (welcomed) { lastPadText = ""; flush(true); }
+  }
+  menuButton.addEventListener("click", openMenu);
+  $("menuClose").addEventListener("click", closeMenu);
+  $("menuDone").addEventListener("click", closeMenu);
+  menuLayer.addEventListener("pointerdown", (event) => { if (event.target === menuLayer) closeMenu(); });
+  $("menuDisconnect").addEventListener("click", () => { menuLayer.hidden = true; menuButton.setAttribute("aria-expanded", "false"); disconnect(); });
+  function toggleHaptics() {
+    if (!canVibrate) return;
+    prefs.haptics = !prefs.haptics;
+    savePrefs();
+    updateMenu();
+    if (prefs.haptics) buzz(18);
+  }
+  $("menuVib").addEventListener("click", toggleHaptics);
+  $("hapticsRow").addEventListener("click", (event) => {
+    if (!event.target.closest("#menuVib")) toggleHaptics();
   });
-  document.addEventListener("keydown", (event) => { if (event.key === "Escape" && cardKind === "menu") hideCard(); });
-
-  function showMenu(fromKeyboard) {
-    cardKind = "menu";
-    card.className = "card";
-    const canFull = !!document.documentElement.requestFullscreen;
-    card.innerHTML = `<h1 style="margin-bottom:8px">${t("menuTitle")}</h1>
-      <p class="link"><span class="dot${welcomed ? " ok" : ""}"></span><b>${escape(hostName)}</b><span class="ms" id="menuMs">${escape(chipMs.textContent)}</span></p>
-      <div class="row"><div><span>${t("vibration")}</span><small>${canVibrate ? t("vibrationText") : t("vibrationNone")}</small></div>
-        <button class="switch" type="button" role="switch" id="vib" aria-label="${t("vibration")}" aria-checked="${!!prefs.vibration && canVibrate}" ${canVibrate ? "" : "disabled"}></button></div>
-      ${canFull ? "" : `<div class="row"><div><span>${t("fullscreen")}</span><small>${t("homeScreen")}</small></div></div>`}
-      <div class="actions">${canFull ? `<button class="btn" type="button" id="full">${t("fullscreen")}</button>` : ""}
-        <button class="btn" type="button" id="leave">${t("disconnect")}</button><button class="btn primary" type="button" id="done">${t("done")}</button></div>`;
-    card.style.animation = "none"; void card.offsetWidth; card.style.animation = "";
-    openVeil();
-    const vib = document.getElementById("vib");
-    vib.addEventListener("click", () => {
-      prefs.vibration = !prefs.vibration; savePrefs();
-      vib.setAttribute("aria-checked", String(prefs.vibration));
-      if (prefs.vibration) navigator.vibrate(20);
-    });
-    document.getElementById("done").addEventListener("click", hideCard);
-    document.getElementById("leave").addEventListener("click", disconnect);
-    if (fromKeyboard) document.getElementById("done").focus();
-    const full = document.getElementById("full");
-    if (full) full.addEventListener("click", () => { goFullscreen().catch(() => {}); hideCard(); });
-  }
-
-  // Full screen and landscape where the browser allows it (Android, iPad); iPhones need the Home Screen.
+  $("menuFull").addEventListener("click", () => {
+    goFullscreen().catch(() => {});
+    closeMenu();
+  });
+  let fullscreenWanted = false, fullscreenTried = false;
   function goFullscreen() {
     const root = document.documentElement;
     if (!root.requestFullscreen || document.fullscreenElement) return Promise.resolve();
     return root.requestFullscreen({ navigationUI: "hide" }).then(() => {
-      if (screen.orientation && screen.orientation.lock) screen.orientation.lock("landscape").catch(() => {});
+      if (screen.orientation && screen.orientation.lock) return screen.orientation.lock("landscape").catch(() => {});
     });
   }
-  // Turned to landscape, the pad goes full screen with the next touch on it. A browser takes full
-  // screen only from a finished touch (pointerup), never from pointerdown. Left with the browser's
-  // back gesture, it comes again once the phone is turned again.
-  let fullscreenWanted = true;
-  const touchScreen = window.matchMedia && matchMedia("(pointer: coarse)").matches;
-  const landscapeQuery = window.matchMedia ? matchMedia("(orientation: landscape)") : null;
+  // A touch screen only grants full screen from a finished touch, never from pointerdown.
   function fullscreenOnTouch(event) {
-    if (!fullscreenWanted || !touchScreen || !welcomed || cardKind || event.pointerType === "mouse") return;
-    if (!document.documentElement.requestFullscreen || document.fullscreenElement) return;
-    if (landscapeQuery && !landscapeQuery.matches) return;
-    fullscreenWanted = false;
-    // Refused (no touch the browser counts): the next touch tries again.
-    goFullscreen().catch(() => { fullscreenWanted = true; });
-  }
-  if (landscapeQuery) {
-    const turned = () => { if (landscapeQuery.matches) fullscreenWanted = true; };
-    if (landscapeQuery.addEventListener) landscapeQuery.addEventListener("change", turned);
-    else if (landscapeQuery.addListener) landscapeQuery.addListener(turned);
+    if (event.pointerType === "mouse" || fullscreenTried || document.fullscreenElement) return;
+    if (!matchMedia("(orientation: landscape)").matches) return;
+    fullscreenTried = true;
+    goFullscreen().catch(() => { fullscreenWanted = true; fullscreenTried = false; });
   }
 
-  window.addEventListener("resize", () => { layout(); dirty = true; });
-  window.addEventListener("orientationchange", () => setTimeout(layout, 120));
+  // ---------- Typing for the game ----------
+  const utf16Length = (text) => [...text].reduce((n, ch) => n + ch.length, 0);
+  const fitBytes = (text) => {
+    let out = "", bytes = 0;
+    for (const ch of text) {
+      const n = new TextEncoder().encode(ch).length;
+      if (bytes + n > 3500) break;
+      bytes += n; out += ch;
+    }
+    return out;
+  };
+  function showType(message) {
+    closeMenu();
+    releaseAll(true);
+    typeState = { id: message.id, max: Number(message.max) > 0 ? Number(message.max) : 2048 };
+    const multi = !!message.multi;
+    const mode = { number: "numeric", url: "url", mail: "email" }[message.kb] || "text";
+    const kind = { url: "url", mail: "email" }[message.kb] || "text";
+    const enter = { send: "enterSend", search: "enterSearch", go: "enterGo" }[message.enter];
+    $("typeHeading").textContent = message.title || t("typeTitle");
+    const field = $("typeField");
+    field.replaceChildren();
+    let input;
+    if (multi) {
+      input = document.createElement("textarea");
+      input.rows = 3;
+      input.setAttribute("inputmode", mode);
+      input.setAttribute("autocapitalize", "sentences");
+    } else {
+      input = document.createElement("input");
+      input.type = kind;
+      input.setAttribute("inputmode", mode);
+      input.setAttribute("autocapitalize", message.kb === "url" || message.kb === "mail" ? "off" : "sentences");
+      input.setAttribute("enterkeyhint", message.enter === "search" ? "search" : message.enter === "go" ? "go" : "send");
+    }
+    input.id = "typeInput";
+    input.autocomplete = "off";
+    input.spellcheck = true;
+    input.setAttribute("aria-label", message.title || t("typeTitle"));
+    input.value = message.text || "";
+    input.placeholder = message.placeholder || "";
+    field.appendChild(input);
+    const sendLabel = enter ? t(enter) : t("send");
+    $("typeSend").textContent = sendLabel;
+    $("typeCancel").textContent = t("cancel");
+    const count = $("typeCount");
+    const recount = () => {
+      let value = input.value;
+      if (!multi) value = value.replace(/[\r\n]+/g, " ");
+      while (utf16Length(value) > typeState.max) value = [...value].slice(0, -1).join("");
+      if (value !== input.value) input.value = value;
+      const used = utf16Length(value);
+      count.textContent = `${used}/${typeState.max}`;
+      count.classList.toggle("full", used >= typeState.max);
+    };
+    recount();
+    input.addEventListener("input", recount);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && (!multi || event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        answerType("submit");
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        answerType("cancel");
+      }
+    });
+    typing = true;
+    document.body.classList.add("typing");
+    typeLayer.hidden = false;
+    setTimeout(() => { input.focus(); try { input.setSelectionRange(input.value.length, input.value.length); } catch {} }, 60);
+  }
+  function answerType(action) {
+    if (!typeState) return;
+    const input = $("typeInput");
+    const text = fitBytes(input ? input.value : "");
+    send({ t: "type", id: typeState.id, text, a: action });
+    closeType(false);
+  }
+  function closeType(sendCancel) {
+    if (!typeState) return;
+    if (sendCancel) send({ t: "type", id: typeState.id, text: "", a: "cancel" });
+    typeState = null;
+    typing = false;
+    typeLayer.hidden = true;
+    document.body.classList.remove("typing");
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    if (welcomed) { lastPadText = ""; flush(true); }
+  }
+  $("typeSend").addEventListener("click", () => answerType("submit"));
+  $("typeCancel").addEventListener("click", () => answerType("cancel"));
+
+  // ---------- Input listeners ----------
+  pad.addEventListener("pointerdown", down, { passive: false });
+  pad.addEventListener("pointermove", move, { passive: false });
+  pad.addEventListener("pointerup", (event) => up(event));
+  pad.addEventListener("pointerup", fullscreenOnTouch);
+  pad.addEventListener("pointercancel", (event) => up(event, true));
+  pad.addEventListener("lostpointercapture", (event) => up(event, true));
+  pad.addEventListener("contextmenu", (event) => event.preventDefault());
+  document.addEventListener("keydown", onKeyDown);
+  document.addEventListener("keyup", onKeyUp);
+  for (const type of ["touchstart", "touchmove", "gesturestart", "gesturechange", "dblclick"]) {
+    document.addEventListener(type, (event) => {
+      if (event.target instanceof Element && event.target.closest(".sheet, .gate")) return;
+      event.preventDefault();
+    }, { passive: false });
+  }
+  window.addEventListener("resize", layout);
+  window.addEventListener("orientationchange", () => setTimeout(layout, 150));
+  if (window.visualViewport) window.visualViewport.addEventListener("resize", layout);
+
+  // ---------- Demo and start ----------
+  function startDemo(name) {
+    finished = true;
+    if (name === "pad" || name === "menu" || name === "type") {
+      welcomed = true; everConnected = true; hostName = "Elvora Demo"; player = 2;
+      setPhase("connected", { toast: false });
+      setPlayer(2);
+      latencyChip.hidden = false; latencyChip.textContent = "9 ms"; latencyChip.dataset.quality = "good";
+      lastPong = 9;
+      if (name === "menu") openMenu();
+      if (name === "type") showType({ id: 3, title: "Name your save", placeholder: "Save 1", text: "Kral", max: 16, kb: "text", enter: "default" });
+    } else if (name === "pair") {
+      setPhase("pairing", { code: "4821" });
+    } else if (name === "connecting" || name === "busy" || name === "expired" || name === "denied" || name === "lost" || name === "unavailable" || name === "left") {
+      setPhase(name);
+    } else {
+      setPhase("connecting");
+    }
+    window.elvoraPad = { heard, current: buildPad, phase: () => phase, layout };
+  }
+
   layout();
   setPlayer(0);
-  showCard("connecting");
-  // Screenshots and checks can drive the page without a launcher: #demo=pad|menu|pair|busy|expired|left|type.
-  const demo = new URLSearchParams(location.hash.slice(1)).get("demo");
-  if (demo) {
-    finished = demo !== "pad" && demo !== "type" && demo !== "menu";
-    if (demo === "pad" || demo === "menu") { heard({ t: "welcome", host: "Elvora Demo" }); setPlayer(2); chipMs.textContent = "9 ms"; if (demo === "menu") showMenu(); }
-    else if (demo === "pair") showCard("pair", "4821");
-    else if (demo === "type") { heard({ t: "welcome", host: "Elvora Demo" }); heard({ t: "ime", id: 3, title: "Name your save", placeholder: "Save 1", text: "Kral", max: 16, kb: "text", enter: "default" }); }
-    else showCard(demo);
-    window.elvoraPad = { heard, current: () => current() };
+  requestAnimationFrame(frame);
+  const localPreview = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+  const demoName = localPreview ? new URLSearchParams(location.hash.slice(1)).get("demo") : null;
+  if (demoName) {
+    startDemo(demoName);
   } else {
+    setPhase("connecting");
     connect();
   }
 })();

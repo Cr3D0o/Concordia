@@ -103,8 +103,38 @@ final class DesktopParityTests: XCTestCase {
 
     func testSettingsOffersArcaneAsTheOnlyEngine() throws {
         let engine = try rows(try LauncherFixture.model(), "engine")
-        XCTAssertEqual(engine.map(\.id), ["engineArcane"])
+        XCTAssertEqual(engine.map(\.id), ["engineArcane", "engineToolkit"])
         XCTAssertEqual(try row(engine, "engineArcane").title, "ARCANE")
         XCTAssertEqual(try row(engine, "engineArcane").detail, "The native Rust engine.")
+        XCTAssertEqual(try row(engine, "engineToolkit").title, "Toolkit")
+    }
+
+    func testTheEngineScreenShowsALegacyToolkitAsInUse() throws {
+        let model = try LauncherFixture.model()
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Elvora-toolkit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try "0.2.14-arm-legacy\n".write(to: folder.appendingPathComponent("version.txt"), atomically: true, encoding: .utf8)
+        model.previewEngines(custom: Toolkit(root: folder))
+        let engine = try rows(model, "engine")
+        let toolkit = try row(engine, "engineToolkit")
+        guard case .info(let value) = toolkit.kind else { return XCTFail("not a version") }
+        XCTAssertEqual(value, Toolkit.shortVersion("0.2.14-arm-legacy"))
+        XCTAssertNil(toolkit.detail, "a toolkit in use needs no warning")
+        XCTAssertFalse(model.needsToolkit)
+    }
+
+    func testTheXboxPanelKeepsRetryAboveCopy() throws {
+        let model = try LauncherFixture.model()
+        let game = try XCTUnwrap(model.games.first)
+        model.selected = 0
+        model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
+        let rows = model.xboxReportRows()
+        XCTAssertEqual(rows.map(\.id), ["xbox-report", "xbox-retry", "xbox-copy"])
+        XCTAssertEqual(rows.first?.title, T.text(.xboxTitle))
+        XCTAssertTrue(try XCTUnwrap(rows.first?.detail).hasPrefix(T.text(.xboxNotSupported)))
+        guard case .action = rows[1].kind else { return XCTFail("Retry is an action") }
+        guard case .action = rows[2].kind else { return XCTFail("Copy is an action") }
     }
 }

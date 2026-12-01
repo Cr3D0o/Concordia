@@ -1,0 +1,13 @@
+[package]
+name = "elvora-codecs"
+description = "Read-only game archive codecs for the launcher backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[lints.rust]
+unsafe_code = "forbid"

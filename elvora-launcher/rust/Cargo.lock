@@ -229,9 +229,17 @@ dependencies = [
 name = "elvora-backend"
 version = "0.1.0"
 dependencies = [
+ "elvora-codecs",
  "elvora-self",
  "serde_json",
  "zip",
+]
+
+[[package]]
+name = "elvora-codecs"
+version = "0.1.0"
+dependencies = [
+ "flate2",
 ]
 
 [[package]]
@@ -534,6 +542,8 @@ version = "0.1.0"
 dependencies = [
  "binary-reader",
  "flate2",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

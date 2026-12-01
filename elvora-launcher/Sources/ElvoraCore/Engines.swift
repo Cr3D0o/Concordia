@@ -251,8 +251,8 @@ public enum EngineCatalogue {
         return text.count <= 140 ? text : String(text.prefix(139)).trimmingCharacters(in: .whitespaces) + "…"
     }
 
-    /// The toolkits the engine picker offers on an update channel: nightly toolkits (those of
-    /// pre-releases) only on Nightly.
+    /// The toolkits an update channel offers: nightly toolkits (those of pre-releases) only on
+    /// Nightly.
     public static func offered(_ entries: [Entry], channel: Updates.Channel) -> [Entry] {
         channel == .nightly ? entries : entries.filter { !$0.prerelease }
     }

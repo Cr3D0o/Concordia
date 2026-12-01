@@ -83,7 +83,7 @@ public enum Controls {
     public static let unbound = "KEY:F24"
 
     /// Left hand on WASD for the left stick, right hand on JKLI for the face buttons, as console
-    /// emulators lay them out; the mouse keeps its clicks.
+    /// controllers lay them out; the mouse keeps its clicks.
     public static let layout: [PadAction: [String]] = [
         .cross: ["KEY:K", "KEY:Space", "KEY:Return"],
         .circle: ["KEY:L"],

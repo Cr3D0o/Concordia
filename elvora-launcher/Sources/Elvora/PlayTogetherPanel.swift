@@ -13,7 +13,7 @@ extension AppModel {
 
     /// This Mac's copies of every game, for the join check.
     func togetherCopies() -> [PlayTogetherCheck.Copy] {
-        games.filter { $0.retro == nil }.map { game in
+        games.map { game in
             let unlocked = installedRecords[game.id] != nil
             let current = engineBuild(for: game)
             let next = engineVersion(for: game).map(TogetherGameSession.engineBuild)
@@ -36,7 +36,7 @@ extension AppModel {
     /// A copy made by another engine than the one at hand is rebuilt first, so the session
     /// carries the build the party's up-to-date launchers have.
     func startPlayTogether(_ game: Game) {
-        guard togetherUser != nil, party != nil, game.retro == nil else { return }
+        guard togetherUser != nil, party != nil else { return }
         if let playing = playingGame { return show(PT.format(.closeFirst, playing.name), symbol: "xmark.app") }
         guard case .installed = state(of: game) else { return show(T.format(.gameUnlockFirst, game.name), symbol: "lock.fill") }
         rebuildFirst(game) { [weak self] in self?.hostPlayTogether(game) }
@@ -258,7 +258,7 @@ extension AppModel {
         // A party is not a game session: said once, over whatever Play Together shows.
         let about = PanelRow(id: "together-about", title: PT.text(.pickGame), detail: PT.text(.about), symbol: "info.circle", kind: .info(""), wraps: true)
         guard let together = party.together else {
-            guard let game = selectedPS5Game, running == nil, emulator == nil else {
+            guard let game = selectedGame, running == nil else {
                 return [PanelRow(id: "together-pick", title: PT.text(.pickGame), detail: PT.text(.about) + "\n" + PT.text(.pickGameDetail), symbol: "person.2.wave.2", kind: .info(""), wraps: true)]
             }
             return [about, PanelRow(id: "together-start", title: PT.format(.start, game.name), detail: PT.text(.startDetail), symbol: "person.2.wave.2.fill",

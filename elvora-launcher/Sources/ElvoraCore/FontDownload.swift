@@ -205,8 +205,8 @@ final class ResumableDownload: NSObject, URLSessionDataDelegate, @unchecked Send
     private var failure: Error?
     private var continuation: CheckedContinuation<Void, Error>?
 
-    /// A redirect from https to anything else is refused (the emulator host's download, as on
-    /// Windows and Linux): a file asked for over https is never fetched in the clear.
+    /// A redirect from https to anything else is refused: a file asked for over https is never
+    /// fetched in the clear.
     let httpsOnly: Bool
     private var task: URLSessionDataTask?
     private var cancelled = false

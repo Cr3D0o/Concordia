@@ -1,6 +1,6 @@
 import Foundation
 
-/// The texts of the engine picker (Settings → Engine and a game's engine), from the language files (l10n);
+/// The texts of Settings → Engine and a game's engine, from the language files (l10n);
 /// kept apart from `T` like `TS`. `TE.text(.key)` reads the launcher's current language.
 enum TE {
     static func text(_ key: Key) -> String { T.string(key.rawValue) }

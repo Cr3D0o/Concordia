@@ -22,8 +22,8 @@ struct WelcomeTile: View {
     }
 }
 
-/// What shows where a game's details do while the Welcome tile is selected. A Mac without an
-/// engine is pointed at the engine picker before it tries to unlock anything.
+/// What shows where a game's details do while the Welcome tile is selected. A Mac without a
+/// toolkit is pointed at Settings → Engine before it tries to unlock anything.
 struct WelcomeHero: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
@@ -39,14 +39,13 @@ struct WelcomeHero: View {
                 .font(.display(21 * scale))
                 .foregroundStyle(.white.opacity(0.7))
                 .padding(.top, 14 * scale)
-            if model.needsEngine {
+            if model.needsToolkit {
                 VStack(alignment: .leading, spacing: 12 * scale) {
                     Label(T.text(.noToolkit), systemImage: "exclamationmark.triangle")
                         .font(.display(15 * scale, .medium))
                         .foregroundStyle(.white.opacity(0.72))
-                    ConsoleButton(title: TE.text(.engineRefresh), symbol: "arrow.down.circle", focused: false, minWidth: 220) {
+                    ConsoleButton(title: T.text(.settings), symbol: "gearshape", focused: false, minWidth: 220) {
                         model.open(.settings)
-                        model.refreshEngines(told: true)
                     }
                 }
                 .padding(.top, 24 * scale)

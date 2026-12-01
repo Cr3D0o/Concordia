@@ -22,16 +22,12 @@ extension AppModel {
     /// nothing open, "Quit Elvora?" with Cancel first; on that question, Cancel. False everywhere
     /// else, where Esc is Back as before.
     func escape() -> Bool {
-        // Over a PS1 game in the emulator host Esc is Back: its error screen goes back to the library.
-        if retroPlay != nil, overlay == nil { return false }
         if overlay == .confirmQuit || overlay == .confirmQuitUnlocks || overlay == .confirmCancelUnlock { return gameMenuCommand(.back) }
         // The list under the profile picture is open: Esc closes it before it asks anything.
         if profileSwitcherShown {
             closeProfileSwitcher()
             return true
         }
-        // A console's folder open on Home closes first.
-        if preferences.onboarded, overlay == nil, focus == .tiles, pairing == nil, ringing == nil, starting == nil, closeHomeFolder() { return true }
         guard preferences.onboarded, overlay == nil, focus == .tiles, pairing == nil, ringing == nil, starting == nil, fontWait == nil, shareWatch == nil else { return false }
         forwardStep = nil
         menuIndex = 0
@@ -41,8 +37,6 @@ extension AppModel {
 
     /// The mouse's Back button: Circle.
     func mouseBack() {
-        // Over a PS1 game in the emulator host the Back button opens its menu.
-        if retroPointerBack() { return }
         forwardStep = nil
         let from = overlay, game = selected
         _ = handle(.back)

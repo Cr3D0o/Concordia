@@ -80,7 +80,7 @@ functions fail; no silent success stub is permitted in a compatibility path.
 
 ### Licensing and clean room
 
-GPL-2.0-only. Dependencies are license-audited. No copied NID tables, emulator source, SDK
+The Elvora Source-Available Licence (see the root `LICENSE`). Dependencies are licence-audited. No copied NID tables, compatibility-runtime source, SDK
 headers, firmware, decrypted executables or game data. Public behavior claims are recorded with
 sources; unknown behavior remains unknown.
 

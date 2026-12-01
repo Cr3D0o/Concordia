@@ -3,10 +3,10 @@ import ElvoraCore
 import AppKit
 import XCTest
 
-/// A tester's feedback of 11 November 2026 on the original launcher (Slick Daddy), on the Mac: Update
-/// from Git says how to get what it misses, Home's profile picture opens the other profiles, the
-/// country is picked from a list by name, a server's refusal is said in the launcher's language,
-/// and a paired device wears a sign of what it is.
+/// A tester's feedback of 11 November 2026 on the original launcher (Slick Daddy), on the Mac:
+/// Home's profile picture opens the other profiles, the country is picked from a list by name,
+/// a server's refusal is said in the launcher's language, and a paired device wears a sign of
+/// what it is.
 @MainActor
 final class SlickFeedbackTests: XCTestCase {
     private var saved = Language.english
@@ -17,52 +17,6 @@ final class SlickFeedbackTests: XCTestCase {
 
     override func tearDown() async throws {
         T.language = saved
-    }
-
-    // MARK: Update from Git
-
-    func testMissingToolsGetACommandToCopyAnInstallAndCheckAgain() throws {
-        let model = try LauncherFixture.model()
-        T.language = .english
-        let missing = DevTools()
-        XCTAssertEqual(model.engineToolFixRows(missing).map(\.id), ["engineGitFixCopy-xcode", "engineGitFixLink-homebrew", "engineGitFixCopy-brew", "engineGitRecheck"],
-                       "no Homebrew: its site, the commands to copy, nothing to run")
-        model.engineGit.homebrew = URL(fileURLWithPath: "/opt/homebrew/bin/brew")
-        let rows = model.engineToolFixRows(missing)
-        XCTAssertEqual(rows.map(\.id), ["engineGitFixCopy-xcode", "engineGitFixCopy-brew", "engineGitFixRun-brew", "engineGitRecheck"])
-        XCTAssertEqual(rows[0].detail, "xcode-select --install")
-        XCTAssertEqual(rows[1].detail, "brew install cmake ninja")
-        XCTAssertEqual(rows[1].title, "Copy the install command for CMake and Ninja")
-        XCTAssertEqual(rows[2].title, "Install CMake and Ninja now")
-        XCTAssertEqual(rows[3].title, "Check again")
-        // Copy puts the command on the pasteboard and says so.
-        guard case .action(_, let copy) = rows[1].kind else { return XCTFail("the command's row copies it") }
-        copy()
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "brew install cmake ninja")
-        XCTAssertEqual(model.toast?.text, "Command copied. Paste it into a terminal.")
-    }
-
-    func testCheckAgainSaysWhatIsThereNowAndClearsAStoppedUpdate() throws {
-        let model = try LauncherFixture.model()
-        T.language = .turkish
-        model.engineGit.failure = GitUpdateFailure(.missingTools(["Ninja"]))
-        let developer = URL(fileURLWithPath: "/Library/Developer/CommandLineTools")
-        model.engineToolsFound(DevTools(developer: developer, git: URL(fileURLWithPath: "/g"), cmake: URL(fileURLWithPath: "/c")), homebrew: nil, announce: true)
-        XCTAssertEqual(model.toast?.text, "Hâlâ eksik: Ninja")
-        XCTAssertNotNil(model.engineGit.failure)
-        model.engineToolsFound(DevTools(developer: developer, git: URL(fileURLWithPath: "/g"), cmake: URL(fileURLWithPath: "/c"), ninja: URL(fileURLWithPath: "/n")), homebrew: nil, announce: true)
-        XCTAssertEqual(model.toast?.text, "Git'ten güncellemenin gerektirdiği her şey kurulu")
-        XCTAssertNil(model.engineGit.failure, "the tool it stopped for is there now")
-        XCTAssertEqual(model.engineGit.tools?.missing, [])
-    }
-
-    func testAnInstallThatFailedSaysToRunTheCommandInATerminal() throws {
-        let model = try LauncherFixture.model()
-        T.language = .english
-        model.engineGit.installing = ["CMake", "Ninja"]
-        model.engineToolsInstalled("CMake and Ninja", worked: false, stopped: false)
-        XCTAssertNil(model.engineGit.installing)
-        XCTAssertEqual(model.toast?.text, "Couldn't install CMake and Ninja. Copy the command and run it in a terminal.")
     }
 
     // MARK: Home's profile picture

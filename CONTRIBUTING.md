@@ -53,4 +53,12 @@ If a check cannot run on your machine, say so in the pull request rather than sk
 
 ## Licensing
 
-Elvora is licensed under the GNU General Public License v2.0 only. By contributing, you agree that your work is released under the same license. Do not paste code from projects with an incompatible license.
+Elvora is source-available under the proposed **Elvora Source-Available Licence 1.0** in [LICENSE](LICENSE); it is not open source and has not had legal review. By contributing, you:
+
+- keep copyright in your contribution;
+- grant the project copyright holder a perpetual, irrevocable, worldwide, royalty-free licence to use, modify, publish, sublicense and relicense your contribution, including under a future version of the Elvora licence; and
+- confirm you have the right to grant that licence.
+
+Do not paste code from another project unless its licence allows this use and you preserve its notices. Third-party material stays under its own licence; see [elvora-launcher/THIRD_PARTY_NOTICES.md](elvora-launcher/THIRD_PARTY_NOTICES.md).
+
+This contribution grant is intended to keep the project's licensing coherent. It is not a copyright assignment. Have a lawyer review it before relying on it for material contributions.

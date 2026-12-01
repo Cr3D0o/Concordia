@@ -355,13 +355,13 @@ pub fn functions_path(path: &std::path::Path) -> Result<Option<Vec<ModuleFunctio
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
 
     /// A minimal x86-64 PE: one `.idata` section, one import per module name, one function per
     /// module plus an ordinal entry for the first module.
-    pub fn synthetic_pe(imports: &[&str]) -> Vec<u8> {
+    pub(crate) fn synthetic_pe(imports: &[&str]) -> Vec<u8> {
         let mut bytes = vec![0u8; 0x1000];
         bytes[0..2].copy_from_slice(b"MZ");
         bytes[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());

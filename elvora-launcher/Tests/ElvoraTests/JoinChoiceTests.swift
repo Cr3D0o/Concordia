@@ -33,7 +33,7 @@ final class JoinChoiceTests: XCTestCase {
         if let current {
             let engine = fm.temporaryDirectory.appendingPathComponent("Elvora-tests-engine-\(UUID().uuidString)")
             try write(current, to: engine.appendingPathComponent("version.txt"))
-            model.previewEngines(installed: [], catalogue: [], checked: nil, custom: Toolkit(root: engine))
+            model.previewEngines(custom: Toolkit(root: engine))
         }
         return (model, game)
     }

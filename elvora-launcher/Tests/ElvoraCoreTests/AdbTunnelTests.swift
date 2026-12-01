@@ -22,7 +22,7 @@ final class AdbTunnelTests: XCTestCase {
         #!/bin/sh
         echo "$@" >> "\(folder.path)/calls"
         case "$*" in
-          devices) printf 'List of devices attached\\nR5CXC3L8NNK\\tdevice\\nEMULATOR1\\tunauthorized\\n\\n' ;;
+          devices) printf 'List of devices attached\\nR5CXC3L8NNK\\tdevice\\nTABLET1\\tunauthorized\\n\\n' ;;
           "-s R5CXC3L8NNK forward tcp:0 tcp:47702") echo \(phone) ;;
         esac
         """.write(to: adb, atomically: true, encoding: .utf8)
@@ -31,7 +31,7 @@ final class AdbTunnelTests: XCTestCase {
     }
 
     func testDevicesAreReadFromAdb() {
-        let listed = AdbTunnel.devices(in: "List of devices attached\nR5CXC3L8NNK\tdevice\nEMULATOR1\tunauthorized\n* daemon started\n\n")
+        let listed = AdbTunnel.devices(in: "List of devices attached\nR5CXC3L8NNK\tdevice\nTABLET1\tunauthorized\n* daemon started\n\n")
         XCTAssertEqual(listed, ["R5CXC3L8NNK"])
     }
 

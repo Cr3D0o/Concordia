@@ -5,7 +5,7 @@
 //! eight digest bytes read as a little-endian 64-bit value and then byte-swapped.
 //!
 //! This is a clean-room implementation of the public algorithm. It contains no symbol table
-//! copied from a SDK or an emulator.
+//! copied from an SDK or a compatibility runtime.
 
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;

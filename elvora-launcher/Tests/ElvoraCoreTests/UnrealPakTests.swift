@@ -49,7 +49,8 @@ struct PakWriter {
             let stored = file.zlib ? Self.zlib(file.data) : file.data
             let method: UInt32 = file.zlib ? 1 : 0
             let headerLength = Int64(entry(offset: 0, size: 0, uncompressed: 0, method: method, blocks: file.zlib ? [(0, 0)] : []).count)
-            let blocks: [(Int64, Int64)] = file.zlib ? [(headerLength, headerLength + Int64(stored.count))] : []
+            let base = version < 5 ? offset : 0
+            let blocks: [(Int64, Int64)] = file.zlib ? [(base + headerLength, base + headerLength + Int64(stored.count))] : []
             pak += entry(offset: offset, size: Int64(stored.count), uncompressed: Int64(file.data.count), method: method, blocks: blocks)
             pak += stored
             located.append((file.path, offset, Int64(stored.count), Int64(file.data.count), method, blocks))
@@ -88,6 +89,7 @@ struct PakWriter {
         if version >= 7 { pak += Data(repeating: 0, count: 16) }
         pak += Data([encryptedIndex ? 1 : 0])
         pak += Self.le(UnrealPak.magic) + Self.le(UInt32(version)) + Self.le(indexOffset) + Self.le(Int64(index.count)) + Data(repeating: 0, count: 20)
+        if version == 9 { pak += Data([0]) }
         if version >= 8 {
             for name in ["Zlib", "", "", "", ""] { pak += Data(name.utf8) + Data(repeating: 0, count: 32 - name.utf8.count) }
         }
@@ -129,6 +131,26 @@ final class UnrealPakTests: XCTestCase {
         XCTAssertEqual(pak.version, 8)
         XCTAssertEqual(pak.file(endingWith: "DefaultInput.ini"), files()[0].data)
         XCTAssertEqual(pak.file(endingWith: "DefaultGame.ini"), files()[1].data)
+    }
+
+    func testEverySupportedPakVersion() throws {
+        for version in 3 ... 11 {
+            let url = folder.appendingPathComponent("v\(version).pak")
+            try PakWriter(version: version, files: files()).write(to: url)
+            let pak = try UnrealPak(url: url)
+            XCTAssertEqual(pak.version, version)
+            XCTAssertEqual(pak.file(endingWith: "DefaultInput.ini"), files()[0].data, "v\(version)")
+            XCTAssertEqual(pak.file(endingWith: "DefaultGame.ini"), files()[1].data, "v\(version) zlib")
+            XCTAssertEqual(try pak.file("Engine/Config/BaseInput.ini"), Data("engine".utf8), "v\(version) stored")
+        }
+    }
+
+    func testAMissingEntryIsAnError() throws {
+        let url = folder.appendingPathComponent("missing.pak")
+        try PakWriter(version: 11, files: files()).write(to: url)
+        let pak = try UnrealPak(url: url)
+        XCTAssertThrowsError(try pak.file("Stray/Config/Absent.ini"))
+        XCTAssertNil(pak.file(endingWith: "Absent.ini"))
     }
 
     func testAnEncryptedIndexIsSaidSo() throws {

@@ -32,7 +32,7 @@ reads as `.crashed("SIGBUS at address 0x86c0811fe0, instruction 0x14173a4ee (ebo
 ## 2. The launcher stays open while a game starts or plays
 
 With "Hide the launcher while a game runs" on and the launcher full screen, hiding its window counted as the last window closing,
-`applicationShouldTerminateAfterLastWindowClosed` returned `true`, and the quit closed the game. `Sources/Elvora/AppModel.swift`:
+`applicationShouldTerminateAfterLastWindowClosed` returned `true`, and the quit closed the game. `Sources/Elvora/AppModel.swift` (the branch this upstream version carried has since been removed):
 
 ```swift
 static var gameActive: (() -> Bool)?
@@ -43,7 +43,7 @@ set next to `AppModel.terminateAsks = ...`:
 ```swift
 AppModel.gameActive = { [weak self] in
     guard let self else { return false }
-    return self.running != nil || self.starting != nil || self.emulator != nil
+    return self.running != nil || self.starting != nil
 }
 ```
 

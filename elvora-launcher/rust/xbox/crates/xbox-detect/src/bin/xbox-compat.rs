@@ -8,15 +8,17 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use xbox_detect::compat::{self, clean};
+use xbox_detect::metadata;
 
-const USAGE: &str = "usage: xbox-compat <dump-or-file> [--out FILE [--force]]
+const USAGE: &str = "usage: xbox-compat <dump-or-file> [--json] [--out FILE [--force]]
+  --json      print the launcher's title metadata JSON (object, or null when there is no title)
   --out FILE  write the same report to FILE (stdout is always written)
   --force     replace an existing report file; never a file inside the dump
   --help      show this help
 
-The dump is read-only. `--out` must point outside the scanned dump; an existing report is not
-replaced unless `--force` is given. The report never maps, relocates, patches or executes a game
-image.";
+The dump is read-only. With `--json`, `--out` and `--force` do not apply. `--out` must point
+outside the scanned dump; an existing report is not replaced unless `--force` is given. The report
+never maps, relocates, patches or executes a game image.";
 
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
@@ -126,6 +128,7 @@ fn main() -> ExitCode {
     let mut root: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
     let mut force = false;
+    let mut json = false;
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
         if argument == "--help" || argument == "-h" {
@@ -134,6 +137,8 @@ fn main() -> ExitCode {
         }
         if argument == "--force" {
             force = true;
+        } else if argument == "--json" {
+            json = true;
         } else if argument == "--out" {
             match arguments.next() {
                 Some(path) => out = Some(PathBuf::from(path)),
@@ -148,6 +153,30 @@ fn main() -> ExitCode {
     let Some(root) = root else {
         return usage();
     };
+    if json {
+        if out.is_some() || force {
+            return usage();
+        }
+        match metadata::title_in(&root) {
+            Ok(Some(title)) => match serde_json::to_string(&title) {
+                Ok(text) => println!("{text}"),
+                Err(error) => {
+                    eprintln!("{}: {error}", clean(&root.display().to_string()));
+                    return ExitCode::FAILURE;
+                }
+            },
+            Ok(None) => println!("null"),
+            Err(error) => {
+                eprintln!(
+                    "{}: {}",
+                    clean(&root.display().to_string()),
+                    clean(&error.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     let report = match compat::analyze(&root) {
         Ok(report) => report,
         Err(error) => {

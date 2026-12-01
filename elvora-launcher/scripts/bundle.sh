@@ -61,6 +61,9 @@ cp -R "$root/Fonts" "$app/Contents/Resources/fonts"
 cp -R "$root/l10n" "$app/Contents/Resources/l10n"
 mkdir -p "$app/Contents/Resources/browser-pad"
 cp "$root/BrowserPad/index.html" "$app/Contents/Resources/browser-pad/index.html"
+cp "$root/../LICENSE" "$app/Contents/Resources/LICENSE"
+cp "$root/THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
+cp -R "$root/THIRD_PARTY_LICENSES" "$app/Contents/Resources/THIRD_PARTY_LICENSES"
 
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
@@ -95,7 +98,7 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>CFBundleVersion</key><string>$version</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
-    <key>NSHumanReadableCopyright</key><string>© 2026 Credo. GPL-2.0.</string>
+    <key>NSHumanReadableCopyright</key><string>© 2026 Credo. All rights reserved. Source-available; see LICENSE.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
     <key>GCSupportsControllerUserInteraction</key><true/>

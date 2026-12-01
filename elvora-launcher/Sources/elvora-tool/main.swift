@@ -6,8 +6,8 @@ import Foundation
 // elvora-tool install <game folder> <games folder>    (CONCORDIA_TOOLKIT names the toolkit)
 // elvora-tool theme <snd0.at9> <out.wav>   (a game's theme song, decoded)
 // elvora-tool toolkit-check <Elvora-toolkit-macos-….zip> [<store folder>]   (unpacks and verifies it as the
-//   launcher's engine picker does, into a temporary store unless one is named; prints its version)
-// elvora-tool engines   (the toolkits on GitHub's releases, as the engine picker lists them)
+//   launcher does, into a temporary store unless one is named; prints its version)
+// elvora-tool engines   (the toolkits on GitHub's releases, as the release list shows them)
 // elvora-tool remote [--allow-all] [--devices <file>] [--port <control port>] [--games <folder> [--language en|tr]] [--hidden]
 //   (the phone server, until killed; with --games it shows that library and plays games only pretend;
 //   --hidden leaves it out of Bonjour, so only a phone given its address finds it)

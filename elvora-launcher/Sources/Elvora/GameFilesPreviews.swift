@@ -2,9 +2,8 @@ import ElvoraCore
 import AppKit
 import SwiftUI
 
-/// The files panel (a zip to unpack, Add Update) and Settings › Engine with a git checkout, drawn
-/// offscreen for `--render-preview`. The zips and the checkout are made up; the checkout is a few
-/// empty files in a temporary folder.
+/// The files panel (a zip to unpack, Add Update), drawn offscreen for `--render-preview`.
+/// The zips are made up.
 @MainActor
 enum GameFilesPreviews {
     static func run(_ preferences: Preferences, _ found: [Game], _ root: URL, _ still: NSImage?, _ output: URL) {
@@ -44,33 +43,5 @@ enum GameFilesPreviews {
             model.panelRow = model.panelCategories().first?.rows.firstIndex { $0.id == "addUpdate" } ?? 0
         }
 
-        // Settings › Engine with a checkout of Elvora-ARM as the engine folder.
-        let checkout = FileManager.default.temporaryDirectory.appendingPathComponent("Elvora-preview-checkout-\(UUID().uuidString)/Elvora-ARM")
-        defer { try? FileManager.default.removeItem(at: checkout.deletingLastPathComponent()) }
-        for part in ["core/relinker", "core/libs", "tools/macos/patches", "build-mac", ".git"] {
-            try? FileManager.default.createDirectory(at: checkout.appendingPathComponent(part), withIntermediateDirectories: true)
-        }
-        try? Data().write(to: checkout.appendingPathComponent("CMakeLists.txt"))
-        try? Data("CMAKE_GENERATOR:INTERNAL=Ninja\n".utf8).write(to: checkout.appendingPathComponent("build-mac/CMakeCache.txt"))
-        var withCheckout = preferences
-        withCheckout.engineCheckout = checkout.path
-        let tools = DevTools(developer: URL(fileURLWithPath: "/Library/Developer/CommandLineTools"), git: URL(fileURLWithPath: "/usr/bin/git"),
-                             cmake: URL(fileURLWithPath: "/opt/homebrew/bin/cmake"), ninja: URL(fileURLWithPath: "/opt/homebrew/bin/ninja"))
-        let states: [(String, EngineGitState)] = [
-            ("engine-git", EngineGitState(tools: tools)),
-            ("engine-git-building", EngineGitState(step: .building, lines: ["[812/1406] Building CXX object core/libs/CMakeFiles/libSceGnmDriver.dir/gnm.cpp.o",
-                                                                             "[813/1406] Building CXX object core/libs/CMakeFiles/libSceAgc.dir/agc.cpp.o"], tools: tools)),
-            ("engine-git-failed", EngineGitState(failure: GitUpdateFailure(.pull, ["hint: Diverging branches can't be fast-forwarded.", "fatal: Not possible to fast-forward, aborting."]), tools: tools)),
-            ("engine-git-missing", EngineGitState(tools: DevTools(developer: tools.developer, git: tools.git))),
-        ]
-        for (name, state) in states {
-            render(name, withCheckout) { model in
-                model.engineGit = state
-                model.overlay = .settings
-                model.panelCategory = model.panelCategories().firstIndex { $0.id == "engine" } ?? 0
-                model.panelInRows = true
-                model.panelRow = model.panelCategories()[model.panelCategory].rows.firstIndex { $0.id == "engineGitUpdate" || $0.id == "engineGitFailed" } ?? 0
-            }
-        }
     }
 }

@@ -4,7 +4,8 @@ Reads and identifies Xbox-related files on macOS. They never run, modify, decryp
 
 **Status: Phase 4 (decoding and extraction).** Two Rust crates and six command-line tools, built by
 the launcher from its Rust workspace. There is no separate app: `Elvora.app` carries the preflight
-in `Contents/Resources/xbox-compat`, and the other tools build alongside it.
+in `Contents/Resources/xbox-compat` and runs it from an Xbox title's panel, and the other tools
+build alongside it.
 
 ## Build and run
 
@@ -14,6 +15,7 @@ From the launcher's Rust workspace (`elvora-launcher/rust`):
     cargo build --release -p xbox-detect
     ./target/release/xbox-inspect path/to/file ...
     ./target/release/xbox-compat path/to/gta6-dump [--out report.txt]
+    ./target/release/xbox-compat --json path/to/gta6-dump-or-executable
     ./target/release/xbox-scan [--files] [--archives] [--carve BYTES] [--index PATH] path ...
     ./target/release/xbox-stream archive.rpf [--index FILE] [--limit BYTES]
                                              [--first mesh|rbf0|psin] [--mesh N] [--offset HEX] [--xml FILE]
@@ -36,6 +38,29 @@ pure-Rust backend, for reading zlib payload streams.
   that already work, and the runtime layers (PE loader, HLE, Metal, shaders, audio, input) that are
   still missing. It never maps or runs the title. See
   [docs/macos-compatibility.md](docs/macos-compatibility.md).
+- `xbox-compat --json` is the launcher's small metadata interface. For a dump folder it picks the
+  title executable the same way the launcher always did: the known `game_scarlett_master.exe`
+  first, else the first x86-64 PE32+ executable that imports a GDK module. It prints one JSON
+  object, or `null` when the folder has no Xbox title. The object is:
+
+  ```json
+  {
+    "identifier": "XBX73854",
+    "titleName": "GTA VI",
+    "executable": "game_scarlett_master.exe",
+    "path": "/games/GTA6/game_scarlett_master.exe",
+    "imageBase": 5368709120,
+    "entryRva": 4096,
+    "imageSize": 12288,
+    "modules": ["xgameruntime.dll"]
+  }
+  ```
+
+  `identifier` is the existing FNV-1a hash over the 64-bit image base, 32-bit entry RVA and
+  32-bit image size (each as eight little-endian bytes, fields in that order), keeping its low 20
+  bits as `XBX` plus five uppercase hex digits. `titleName` is the known mapping for
+  `game_scarlett_master.exe` (`GTA VI`), else the executable's file stem. A missing path or a PE
+  read error exits 1 with a message on stderr; `null` is a valid answer, not a failure.
 - For a Windows executable, reads its import table and says which imported modules only a console
   provides, which the build ships itself (found in the executable's folder or one level below it),
   and which are missing.

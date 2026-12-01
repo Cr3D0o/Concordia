@@ -69,7 +69,7 @@ final class SavesSurviveModelTests: XCTestCase {
         try fm.createSymbolicLink(atPath: bundle.appendingPathComponent("Contents/Resources/game").path, withDestinationPath: folder.path)
         for (relative, text) in played { try write(text, to: folder.appendingPathComponent(relative)) }
         model.preview(games: model.games, root: root)
-        model.previewEngines(installed: [], catalogue: [], checked: nil, custom: try engine(version: version))
+        model.previewEngines(custom: try engine(version: version))
         model.selected = 0
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         return (model, game, folder)
