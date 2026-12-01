@@ -198,6 +198,24 @@ impl Memory for ThreadMemory {
             })?
     }
 
+    fn fetch(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
+        let length = out.len();
+        self.0
+            .with(|space| {
+                space
+                    .fetch(address, length)
+                    .map_err(|_| CpuError::Memory {
+                        rip: address,
+                        length,
+                    })
+                    .map(|bytes| out.copy_from_slice(bytes))
+            })
+            .map_err(|_| CpuError::Memory {
+                rip: address,
+                length,
+            })?
+    }
+
     fn shared_space(&self) -> Option<Arc<SharedSpace>> {
         Some(Arc::clone(&self.0))
     }

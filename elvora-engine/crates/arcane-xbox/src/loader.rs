@@ -275,9 +275,21 @@ impl LoadedXbox {
         let _ = self.space.with(|space| space.unmap(address));
     }
 
-    /// Every import resolved to a host implementation.
+    /// Whether the interpreter can start: the entry lies in a guest-executable region and every
+    /// import has a host implementation. This is distinct from `execute_available`, which says
+    /// whether the *host* granted PROT_EXEC for a future JIT. The interpreter reads guest code
+    /// through `Memory::fetch`, so it can run a code region whose host page had to stay writable
+    /// for a data neighbour; a JIT cannot.
     pub fn startable(&self) -> bool {
-        self.execute_available && self.imports.all_resolved()
+        self.entry_executable() && self.imports.all_resolved()
+    }
+
+    /// Whether the entry address is inside a region the guest may fetch instructions from.
+    pub fn entry_executable(&self) -> bool {
+        self.sections
+            .iter()
+            .find(|region| region.contains(self.entry))
+            .is_some_and(|region| region.protection == Protection::ReadExecute)
     }
 
     pub fn render(&self) -> String {
@@ -364,6 +376,23 @@ impl Memory for LoadedXbox {
         let written = self.space.with(|space| space.write(address, bytes));
         match written {
             Ok(Ok(())) => Ok(()),
+            _ => Err(CpuError::Memory {
+                rip: address,
+                length,
+            }),
+        }
+    }
+
+    fn fetch(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
+        let length = out.len();
+        let bytes = self
+            .space
+            .with(|space| space.fetch(address, length).map(<[u8]>::to_vec));
+        match bytes {
+            Ok(Ok(bytes)) => {
+                out.copy_from_slice(&bytes);
+                Ok(())
+            }
             _ => Err(CpuError::Memory {
                 rip: address,
                 length,
@@ -722,8 +751,10 @@ pub(crate) mod tests {
         );
         assert!(loaded.imports.all_resolved(), "every import is bound");
         // On a host whose pages are larger than guest pages, .text and .data can share a page and
-        // execution is reported unavailable; startable is exactly execute availability here.
-        assert_eq!(loaded.startable(), loaded.execute_available);
+        // host execution can be unavailable; the interpreter can still start because the guest
+        // entry is in an RX region and every import is bound.
+        assert!(loaded.entry_executable());
+        assert!(loaded.startable());
         assert!(loaded.render().contains("imports: 3 bound, 0 unresolved"));
         std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
     }

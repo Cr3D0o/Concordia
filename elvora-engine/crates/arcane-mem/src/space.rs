@@ -257,7 +257,10 @@ impl GuestSpace {
             }
         }
         let previous_free = self.free.clone();
-        self.take_free(start, len)?;
+        if let Err(error) = self.take_free(start, len) {
+            self.free = previous_free;
+            return Err(error);
+        }
         let region = Region {
             label: label.to_owned(),
             start,
@@ -416,6 +419,16 @@ impl GuestSpace {
     /// Reads guest memory, enforcing every region the range touches.
     pub fn read(&self, address: u64, len: usize) -> Result<&[u8], SpaceError> {
         self.check(address, len as u64, Protection::Read)?;
+        self.arena
+            .read(offset_of(self.base, address)?, len)
+            .map_err(Into::into)
+    }
+
+    /// Reads instruction bytes from an executable region. This is deliberately separate from
+    /// [`Self::read`]: heap, stack and data regions are readable but must not become code merely
+    /// because the interpreter can fetch bytes through the same host mapping.
+    pub fn fetch(&self, address: u64, len: usize) -> Result<&[u8], SpaceError> {
+        self.check(address, len as u64, Protection::ReadExecute)?;
         self.arena
             .read(offset_of(self.base, address)?, len)
             .map_err(Into::into)
@@ -908,6 +921,37 @@ mod tests {
                 .map(|region| region.protection),
             Some(Protection::ReadWrite)
         );
+    }
+
+    #[test]
+    fn fetch_requires_execute_permission_but_read_does_not() {
+        let mut space = space();
+        let code = space
+            .map(
+                BASE,
+                0x1000,
+                Protection::ReadExecute,
+                RegionKind::Image,
+                "code",
+                Some(&[0xf4]),
+            )
+            .expect("code");
+        let data = space
+            .map(
+                BASE + 0x1000,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Image,
+                "data",
+                Some(b"data"),
+            )
+            .expect("data");
+        assert_eq!(space.fetch(code.start, 1).expect("code fetch"), &[0xf4]);
+        assert!(matches!(
+            space.fetch(data.start, 1),
+            Err(SpaceError::NotExecutable)
+        ));
+        assert_eq!(space.read(data.start, 4).expect("data read"), b"data");
     }
 
     #[test]

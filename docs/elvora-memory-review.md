@@ -45,7 +45,7 @@ here without introducing a second memory model.
 | Severity | Finding | Disposition |
 | --- | --- | --- |
 | High | GDK heap was bump-only. `XMemVirtualFree` marked a block freed but never reused it, so a title that alloc/free cycles eventually got `OutOfMemory` while `free` reported space. `largest_free` was just `total - bump`, not the largest contiguous hole. | Fixed: coalescing first-fit free list, fixed-address reuse, coherent `HeapStats`, zeroing, peak/request/failure/fragment counters. |
-| High | `GuestSpace::map` pushed a region and consumed free runs before the host accepted the mapping. A failed `mprotect`/byte install could leave bookkeeping and host protections inconsistent. | Fixed: mapping is rolled back on failure, including a best-effort protection restore for neighbours. |
+| High | `GuestSpace::map` pushed a region and consumed free runs before the host accepted the mapping. A failed `mprotect`/byte install could leave bookkeeping and host protections inconsistent. | Fixed for validation/bookkeeping failures: mapping and free runs roll back, and neighbours are restored best-effort. A host that also fails the restoring `mprotect` cannot be made atomic. |
 | Medium | `GuestSpace::protect` changed earlier full regions before discovering a later partial overlap, then returned an error. | Fixed: validate every overlap first, mutate only after validation, restore old protections if the host call fails. |
 | Medium | No allocator diagnostics: no free fragment count, largest hole, fragmentation estimate, peak GDK usage or failure count. | Fixed: `GuestSpace::diagnostics` and extended `HeapStats`; `xbox-load` prints a memory summary. |
 | Medium | The GDK heap was allocated at 4 KiB alignment, so returned pointers were not necessarily 64 KiB-aligned even though allocations were 64 KiB-granular. | Fixed: loader reserves the heap at `ALLOCATION_GRANULARITY`; test asserts the base. |
@@ -67,9 +67,10 @@ here without introducing a second memory model.
   no Metal resource allocated by the engine yet, so adding a unified CPU/GPU allocator now would be
   an unexercised abstraction.
 - A 4 KiB guest protection granule cannot always be represented independently on a 16 KiB host
-  page. The existing union/conflict rule is the correct conservative response; the current CPU
-  path can still fetch bytes from a page that was kept writable because it reads through `Memory`,
-  so execution must remain disabled/reported when a W^X conflict exists.
+  page. The existing union/conflict rule is the correct conservative response. The interpreter
+  now checks guest execute permission on fetch, so a data/heap/stack region cannot be executed;
+  a code region on a host page kept writable for a data neighbour can still be interpreted
+  through `Memory::fetch`, while host/JIT execution stays reported unavailable.
 
 Sources: [Microsoft GDK memory manager](https://docs.xbox.com/build/console-features/memory/system-memory-working),
 [XMemMapPhysicalPages](https://docs.xbox.com/reference/system/xmem/functions/xmemmapphysicalpages),
@@ -108,8 +109,9 @@ retail workload. They are deliberately below 9.5 where the GPU/runtime gaps rema
 - `cargo test --workspace` and
   `cargo clippy --workspace --all-targets -- -D warnings` pass.
 - New tests cover: 64 KiB-aligned heap reservation; free-block reuse; zeroing on reuse; free-run
-  coalescing; peak/request/failure/fragment stats; transactional protection rollback; allocator
-  diagnostics; `OutOfMemory` for an exhausted heap.
+  coalescing; fixed-address allocation and conflict rejection; peak/request/failure/fragment stats;
+  transactional protection rollback; guest fetch permission; allocator diagnostics; `OutOfMemory`
+  for an exhausted heap.
 - The thread test exercises a guest allocation store, a real host thread and a join; the earlier
   `GuestArena::decommit` regression test guards shared host pages.
 - No retail title, Metal device or profiler is available, so no frame-time, GPU-bandwidth or

@@ -174,10 +174,12 @@ and kind (image, heap, stack, TLS, stub). The space owns a first-fit allocator, 
 addresses to arena offsets, refuses overlapping mappings and re-applies protections per **host**
 page: a 16 KiB page that would need to be writable and executable stays writable, and the conflict
 is recorded instead of silently executed. `SharedSpace` wraps it in a mutex for guest threads.
-Mapping and protection changes are transactional: a host `mprotect` failure rolls back the
-region/free-run bookkeeping instead of leaving a half-mapped space. `GuestSpace::diagnostics`
+Mapping and protection changes are transactional for validation and bookkeeping: a failed host
+`mprotect` rolls back the region/free-run state and restores neighbour protections best-effort,
+but a host that fails the restoring call as well cannot be made atomic. `GuestSpace::diagnostics`
 reports region count, free runs, largest hole, fragmentation and W^X conflicts without adding
-work to individual guest reads.
+work to individual guest reads. Instruction fetch uses `Memory::fetch`, which requires the guest
+region to be RX; data/heap/stack bytes remain readable but cannot be executed by the interpreter.
 
 ### IAT binding (`elvora-xbox::imports`)
 
@@ -301,6 +303,10 @@ generally.
   directory loads completely, runs its TLS callbacks, dispatches its imports, allocates from its
   own guest heap and can start guest threads — until it needs an unimplemented instruction, the
   GPU, or an export outside the covered surface.
+* `startable` now means the interpreter can enter: the entry is in a guest RX region and every
+  import is bound. `execute_available` separately reports whether the host granted `PROT_EXEC`
+  for a future JIT. On a 16 KiB host page shared by code and data the interpreter can still run
+  through `Memory::fetch`; a JIT would not be able to.
 * The guest heap, thread stacks and the stub page are all regions of the same guest space, so a
   pointer from one subsystem is valid in another and protections apply uniformly.
 * D3D12.X and RDNA remain unimplemented (below).

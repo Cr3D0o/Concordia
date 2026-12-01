@@ -783,6 +783,46 @@ mod tests {
     }
 
     #[test]
+    fn fixed_address_allocations_use_free_runs_and_reject_conflicts() {
+        let mut gdk = Gdk::new(1, HEAP_GUEST_BASE, 0x3_0000);
+        let mut image = Image::new(0x100, 0x3_0000);
+        let first = gdk
+            .call(&mut image, "xmem", "XMemVirtualAlloc", &[0, 0x100, 0, 0])
+            .expect("alloc")
+            .value;
+        gdk.call(&mut image, "xmem", "XMemVirtualFree", &[first, 0, 0])
+            .expect("free");
+        let hinted = gdk
+            .call(
+                &mut image,
+                "xmem",
+                "XMemVirtualAlloc",
+                &[first, 0x100, 0, 0],
+            )
+            .expect("fixed alloc");
+        assert_eq!(hinted.value, first);
+        assert!(hinted.status.is_success());
+        let conflict = gdk
+            .call(
+                &mut image,
+                "xmem",
+                "XMemVirtualAlloc",
+                &[first, 0x100, 0, 0],
+            )
+            .expect("conflict");
+        assert_eq!(conflict.status, GdkStatus::InvalidParameter);
+        let outside = gdk
+            .call(
+                &mut image,
+                "xmem",
+                "XMemVirtualAlloc",
+                &[HEAP_GUEST_BASE + 0x10_0000, 0x100, 0, 0],
+            )
+            .expect("outside");
+        assert!(matches!(outside.status, GdkStatus::NotSupported(_)));
+    }
+
+    #[test]
     fn failed_allocations_are_counted_and_invalid_frees_do_not_corrupt_stats() {
         let mut gdk = Gdk::new(1, HEAP_GUEST_BASE, ALLOCATION_GRANULARITY as usize);
         let mut image = Image::new(0x10, ALLOCATION_GRANULARITY as usize);

@@ -254,6 +254,14 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
         .with_stack_top(stack);
     let installed = dispatch.install(&loaded, &mut interpreter);
     print!("{}", installed.render());
+    if !loaded.startable() {
+        println!(
+            "execute: image is not startable (entry_executable={}, imports_resolved={})",
+            loaded.entry_executable(),
+            loaded.imports.all_resolved()
+        );
+        return ExitCode::FAILURE;
+    }
     match loaded.run_tls_callbacks(&mut interpreter, stack) {
         Ok(runs) => {
             for run in runs {
@@ -291,6 +299,19 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                     }
                 );
             }
+            if let Ok(gdk) = dispatch.gdk().lock() {
+                let stats = gdk.heap_stats();
+                println!(
+                    "gdk heap: used={} free={} largest_free={} fragments={} peak={} requests={} failures={}",
+                    stats.used,
+                    stats.free,
+                    stats.largest_free,
+                    stats.free_fragments,
+                    stats.peak_used,
+                    stats.allocation_requests,
+                    stats.allocation_failures
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -307,6 +328,19 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                     } else {
                         format!(" ({reason})")
                     }
+                );
+            }
+            if let Ok(gdk) = dispatch.gdk().lock() {
+                let stats = gdk.heap_stats();
+                println!(
+                    "gdk heap: used={} free={} largest_free={} fragments={} peak={} requests={} failures={}",
+                    stats.used,
+                    stats.free,
+                    stats.largest_free,
+                    stats.free_fragments,
+                    stats.peak_used,
+                    stats.allocation_requests,
+                    stats.allocation_failures
                 );
             }
             ExitCode::SUCCESS

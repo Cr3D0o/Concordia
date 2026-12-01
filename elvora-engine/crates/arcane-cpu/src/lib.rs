@@ -88,6 +88,12 @@ pub trait Memory {
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError>;
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError>;
 
+    /// Reads instruction bytes. Implementations with an execute permission override this; the
+    /// default keeps data-only test memories usable as instruction sources.
+    fn fetch(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
+        self.read(address, out)
+    }
+
     /// The shared guest space behind this memory, when there is one. A host call that creates a
     /// guest thread uses it to allocate the thread's stack and to share the same mapping with the
     /// new thread instead of opening a second address model.
@@ -288,7 +294,7 @@ impl Interpreter {
         let mut override_prefix = None;
         let mut lock_prefix = false;
         let opcode = loop {
-            let byte = cursor.u8(memory)?;
+            let byte = cursor.fetch_u8(memory)?;
             match byte {
                 0x66 => operand_override = true,
                 0x40..=0x4f => {
@@ -1052,6 +1058,15 @@ impl Cursor {
 
     fn u8(&mut self, memory: &dyn Memory) -> Result<u8, CpuError> {
         Ok(self.bytes::<1>(memory)?[0])
+    }
+
+    /// Reads one instruction-stream byte, enforcing execute permission where the memory model
+    /// distinguishes fetch from an ordinary data read.
+    fn fetch_u8(&mut self, memory: &dyn Memory) -> Result<u8, CpuError> {
+        let mut byte = [0_u8; 1];
+        memory.fetch(self.address, &mut byte)?;
+        self.address = self.address.wrapping_add(1);
+        Ok(byte[0])
     }
 
     fn u32(&mut self, memory: &dyn Memory) -> Result<u32, CpuError> {
