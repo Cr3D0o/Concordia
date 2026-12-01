@@ -150,6 +150,105 @@ library instead of being skipped:
 Recognising a dump is not running it. Everything in “What still blocks a GTA VI boot” below stays
 true; the library entry is the honest surface for that gap until those gates are met.
 
+## Loader, unified memory, threads and the wider decoder
+
+### One guest address space (`elvora-mem::GuestSpace`)
+
+Every subsystem now maps into one reserved guest space. Regions carry a label, length, protection
+and kind (image, heap, stack, TLS, stub). The space owns a first-fit allocator, translates guest
+addresses to arena offsets, refuses overlapping mappings and re-applies protections per **host**
+page: a 16 KiB page that would need to be writable and executable stays writable, and the conflict
+is recorded instead of silently executed. `SharedSpace` wraps it in a mutex for guest threads.
+
+### IAT binding (`elvora-xbox::imports`)
+
+Import descriptors, lookup thunks and IAT slots are parsed with every read bounded by the file.
+Each import gets one 16-byte stub token in a read-only page and an 8-byte IAT slot:
+
+* a GDK export this runtime implements → the slot holds the token address;
+* a GDK export it does not implement → the slot holds zero and the report says
+  `unresolved` with the reason;
+* a module that is not part of the GDK surface → `missing-module`;
+* an ordinal import → `unresolved`: the GDK is matched by name, not by an ordinal table.
+
+No unresolved slot is pointed at a different function. The interpreter dispatches a call by
+seeing guest `rip` reach a registered token, so a zero slot faults in the guest.
+
+### Base relocations (`elvora-xbox::relocations`)
+
+| type | name | implemented |
+| --- | --- | --- |
+| 0 | `IMAGE_REL_BASED_ABSOLUTE` | yes (padding) |
+| 3 | `IMAGE_REL_BASED_HIGHLOW` | yes (32-bit add of the delta) |
+| 10 | `IMAGE_REL_BASED_DIR64` | yes (64-bit add of the delta) |
+| any other | — | refused by default, listed with kind and guest address; `--allow-unsupported-relocations` keeps the image and reports it |
+
+The delta is `actual_base - preferred_base`; a test maps the image a 64 KiB slot higher and
+checks both widths. Malformed blocks, overflows and truncated directories are errors.
+
+### TLS (`elvora-xbox::tls`)
+
+The PE32+ TLS directory is read (template range, index address, callbacks, zero fill). The template
+is copied into the guest space, the shared index is written to 1, and callbacks are translated to
+guest addresses. `TlsLayout::new_thread_block` gives every guest thread its own copy initialised
+from the template; joining a thread releases it. The block address is passed to the thread start
+routine — the guest's TEB is not modelled.
+
+### Threads (`elvora-xbox::threads`)
+
+A guest thread is a host thread running its own interpreter over `SharedSpace`. It has its own
+stack, optional TLS block, instruction budget and exit result (`rax` at `hlt`). A failure is
+recorded as `failed` with the interpreter's message. Mutexes, manual and auto-reset events and
+semaphores block the calling host thread on a condition variable with a deadline; priority is
+recorded but not applied, because the guest classes do not map one-to-one and no title has yet
+shown it depends on them.
+
+### Verified loader output
+
+```sh
+cd elvora-engine
+cargo run -q -p elvora-engine-driver -- xbox-load /tmp/elvora-xbox-fixture/GTA6 --execute 8
+```
+
+```text
+image: /tmp/elvora-xbox-fixture/GTA6/game_scarlett_master.exe
+loaded image: base 0x140000000 (preferred 0x140000000), entry 0x140001000, image 0x8000
+mapped 1280 section byte(s) into a 196608 byte space
+  headers 0x140000000-0x140001000 R
+  .text 0x140001000-0x140002000 RX
+  .data 0x140004000-0x140005000 RW
+relocations: 0 applied (0 HIGHLOW, 0 DIR64), 0 absolute, delta +0
+imports: 0 bound, 0 unresolved, 0 module(s)
+tls: none
+host execution: granted
+startable: yes
+execute: entry=0x140001000 rip=0x140001008 rax=0x31 instructions=3
+```
+
+The fixture has no imports or TLS directory. The loader's unit tests build a full PE with three
+imports (two GDK exports and `kernel32!Sleep`), a DIR64 entry and a TLS template, and check the
+bound tokens, the zero unbound slot, the relocated pointer, the TLS index and block, the applied
+`RX`/`RW` protections, and execution from the entry.
+
+### Instruction coverage after this pass
+
+The interpreter now also decodes `CMOVcc`, `SETcc`, `SHLD`/`SHRD` (immediate and `CL`) and
+`BSWAP`, with tests for both condition outcomes and both shift directions. 16-bit forms of these
+instructions are explicit `Unsupported` errors, not mis-decoded as 32-bit. Still absent: SSE/AVX,
+string operations, `CPUID`, `RDTSC`, `SYSCALL`, x87 and 16-bit operand-size semantics generally.
+
+### What this can and cannot do
+
+* A PE that imports only implemented GDK exports, has supported relocations and a TLS directory
+  loads completely and executes until it needs hardware or the GPU.
+* **Import tokens are not dispatched to the GDK yet**: the driver does not register host handlers
+  for them, so a title that calls an import reaches a token with no host and stops. The binding
+  itself (slot, token, report) is real; the host wiring is the next gate.
+* TLS callbacks are discovered, not invoked before entry.
+* Guest code has no `CreateThread`/`WaitForSingleObject` exports; the scheduler is the runtime side
+  of that boundary only.
+* D3D12.X and RDNA remain unimplemented (below).
+
 ## What still blocks a GTA VI boot
 
 1. PE imports are parsed but the title's IAT is not patched yet, so no GDK call is reached from
