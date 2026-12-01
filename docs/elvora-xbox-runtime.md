@@ -174,6 +174,16 @@ Each import gets one 16-byte stub token in a read-only page and an 8-byte IAT sl
 No unresolved slot is pointed at a different function. The interpreter dispatches a call by
 seeing guest `rip` reach a registered token, so a zero slot faults in the guest.
 
+### Host dispatch (`elvora-xbox::dispatch`)
+
+Every token the loader bound is registered with the interpreter as a host call. A handler gets the
+guest register file and the same `Memory` the CPU is executing against, reads arguments with the
+Microsoft x64 convention (`RCX`, `RDX`, `R8`, `R9`, then the stack behind the 32-byte shadow
+space), calls the GDK layer and writes the result to `RAX`. An invalid guest pointer is an error
+naming the address; a bound export with no implementation (`D3D12X*`) stops the run with its
+reason instead of returning zero. The full coverage matrix is in
+[`xbox-import-dispatch.md`](xbox-import-dispatch.md).
+
 ### Base relocations (`elvora-xbox::relocations`)
 
 | type | name | implemented |
@@ -193,6 +203,12 @@ is copied into the guest space, the shared index is written to 1, and callbacks 
 guest addresses. `TlsLayout::new_thread_block` gives every guest thread its own copy initialised
 from the template; joining a thread releases it. The block address is passed to the thread start
 routine — the guest's TEB is not modelled.
+
+`LoadedXbox::run_tls_callbacks` runs the callbacks in table order before the entry point, with
+`DLL_PROCESS_ATTACH` (1): `RCX` is the image base, `RDX` the reason, `R8` zero, on a 16-byte
+aligned stack with shadow space. A one-instruction `hlt` page stands in for the return address, so
+a callback's `ret` ends it; a callback that faults stops the run with its address. Callbacks are
+run once per load, and the driver prints each one (`tls callback: 0x… rax=… instructions=…`).
 
 ### Threads (`elvora-xbox::threads`)
 

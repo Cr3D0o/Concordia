@@ -39,7 +39,10 @@ pub mod flags {
 impl GuestState {
     pub const RSP: usize = 4;
     pub const RAX: usize = 0;
+    pub const RCX: usize = 1;
     pub const RDX: usize = 2;
+    pub const R8: usize = 8;
+    pub const R9: usize = 9;
 
     pub fn at(rip: u64) -> Self {
         Self {
@@ -87,6 +90,19 @@ pub trait CpuBackend {
 /// malformed import is a controlled error, never a jump into host code.
 pub trait HostCall: Send {
     fn call(&mut self, token: u64, state: &mut GuestState) -> Result<(), CpuError>;
+
+    /// The call with the guest memory the instruction is running against.
+    ///
+    /// Handlers that read or write guest buffers override this. The default keeps handlers that
+    /// only touch registers working unchanged, and never sees a host pointer.
+    fn call_with_memory(
+        &mut self,
+        token: u64,
+        state: &mut GuestState,
+        _memory: &mut dyn Memory,
+    ) -> Result<(), CpuError> {
+        self.call(token, state)
+    }
 }
 
 /// Adapts the ELF loader's arena to [`Memory`]; guest addresses are arena offsets.
@@ -175,6 +191,16 @@ impl Interpreter {
         if let Some(stack_top) = self.stack_top {
             state.registers[GuestState::RSP] = stack_top;
         }
+        self.execute_state(memory, state)
+    }
+
+    /// Executes from a caller-supplied guest state, for an entry that carries arguments in
+    /// registers (a TLS callback) or resumes after a host call.
+    pub fn execute_state(
+        &mut self,
+        memory: &mut dyn Memory,
+        mut state: GuestState,
+    ) -> Result<RunResult, CpuError> {
         let mut executed = 0_u64;
         loop {
             if let Some(limit) = self.max_instructions {
@@ -187,7 +213,7 @@ impl Interpreter {
             if let Some(host) = self.hosts.get_mut(&state.rip) {
                 let token = state.rip;
                 state.rip = pop_u64(memory, &mut state)?;
-                host.call(token, &mut state)?;
+                host.call_with_memory(token, &mut state, memory)?;
                 executed += 1;
                 continue;
             }

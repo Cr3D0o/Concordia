@@ -10,7 +10,7 @@ use crate::imports::{self, ImportError, ImportReport};
 use crate::pe_view::PeView;
 use crate::relocations::{self, RelocationError, RelocationOptions, RelocationReport};
 use crate::tls::{self, TlsError, TlsLayout};
-use arcane_cpu::{CpuError, Memory};
+use arcane_cpu::{CpuError, GuestState, Interpreter, Memory};
 use arcane_mem::{GuestSpace, Protection, Region, RegionKind, SharedPage, SpaceError};
 use std::fmt;
 use std::path::Path;
@@ -34,12 +34,13 @@ pub enum LoadError {
     Import(ImportError),
     Tls(TlsError),
     Plan(String),
+    Execution(String),
 }
 
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(message) | Self::Plan(message) => f.write_str(message),
+            Self::Io(message) |             Self::Plan(message) | Self::Execution(message) => f.write_str(message),
             Self::Space(error) => write!(f, "memory: {error}"),
             Self::Relocation(error) => write!(f, "relocations: {error}"),
             Self::Import(error) => write!(f, "imports: {error}"),
@@ -78,6 +79,18 @@ impl From<TlsError> for LoadError {
     fn from(error: TlsError) -> Self {
         Self::Tls(error)
     }
+}
+
+/// `DLL_PROCESS_ATTACH`: the reason a thread's first TLS callback receives.
+pub const DLL_PROCESS_ATTACH: u32 = 1;
+
+/// What one TLS callback did when the loader ran it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsCallbackRun {
+    pub address: u64,
+    pub instructions: u64,
+    /// The callback's return value, which Windows ignores.
+    pub rax: u64,
 }
 
 /// A loaded Xbox image, with every subsystem's report.
@@ -124,6 +137,85 @@ impl LoadedXbox {
             "stack",
         )?;
         Ok(region.start + region.len - 16)
+    }
+
+    /// Runs the image's TLS callbacks with `DLL_PROCESS_ATTACH`, before the title's entry point.
+    ///
+    /// Each callback is entered as Microsoft x64 code with `RCX` the image base, `RDX` the
+    /// reason and `R8` zero, on a 16-byte aligned stack with the shadow space available. A
+    /// one-instruction `hlt` page stands in for the return address, so a callback's `ret` ends it
+    /// instead of running into whatever follows the stack. Host imports bound by [`Self::imports`]
+    /// must already be registered with `interpreter` or a callback that calls one stops with the
+    /// usual unbound-token fault.
+    pub fn run_tls_callbacks(
+        &mut self,
+        interpreter: &mut Interpreter,
+        stack_top: u64,
+    ) -> Result<Vec<TlsCallbackRun>, LoadError> {
+        let callbacks = self
+            .tls
+            .as_ref()
+            .map(|tls| tls.callbacks.clone())
+            .unwrap_or_default();
+        if callbacks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sentinel = self.space.allocate(
+            arcane_mem::GUEST_PAGE,
+            arcane_mem::GUEST_PAGE,
+            Protection::ReadWrite,
+            RegionKind::Stub,
+            "tls callback return",
+        )?;
+        self.space.write(sentinel.start, &[0xf4])?;
+        if let Err(error) = self
+            .space
+            .protect(sentinel.start, sentinel.len, Protection::ReadExecute)
+        {
+            let _ = self.space.unmap(sentinel.start);
+            return Err(LoadError::Execution(format!(
+                "the host refused an executable page for TLS callbacks: {error}"
+            )));
+        }
+        let mut runs = Vec::with_capacity(callbacks.len());
+        for address in callbacks {
+            let entry_rsp = match (stack_top & !0xf)
+                .checked_sub(0x40)
+                .and_then(|value| value.checked_sub(8))
+            {
+                Some(rsp) => rsp,
+                None => {
+                    let _ = self.space.unmap(sentinel.start);
+                    return Err(LoadError::Execution(
+                        "the TLS callback stack overflows".to_owned(),
+                    ));
+                }
+            };
+            if let Err(error) = self.space.write(entry_rsp, &sentinel.start.to_le_bytes()) {
+                let _ = self.space.unmap(sentinel.start);
+                return Err(LoadError::Space(error));
+            }
+            let mut state = GuestState::at(address);
+            state.registers[GuestState::RCX] = self.image_base;
+            state.registers[GuestState::RDX] = u64::from(DLL_PROCESS_ATTACH);
+            state.registers[GuestState::R8] = 0;
+            state.registers[GuestState::RSP] = entry_rsp;
+            match interpreter.execute_state(self, state) {
+                Ok(run) => runs.push(TlsCallbackRun {
+                    address,
+                    instructions: run.instructions,
+                    rax: run.state.rax(),
+                }),
+                Err(error) => {
+                    let _ = self.space.unmap(sentinel.start);
+                    return Err(LoadError::Execution(format!(
+                        "TLS callback 0x{address:x} stopped: {error}"
+                    )));
+                }
+            }
+        }
+        let _ = self.space.unmap(sentinel.start);
+        Ok(runs)
     }
 
     /// Every import resolved to a host implementation.
@@ -346,9 +438,20 @@ pub fn load(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use arcane_cpu::Interpreter;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Tests map images at the same fixed guest base; two at once would race for the address
+    /// range, so they take this lock. A panicking test must not poison it for the others.
+    pub(crate) static SPACE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn space_guard() -> MutexGuard<'static, ()> {
+        SPACE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     const BASE: u64 = 0x1_4000_0000;
 
@@ -370,7 +473,7 @@ mod tests {
 
     /// A complete PE32+ fixture: `.text`, `.data` with an IAT, imports, a DIR64 relocation and a
     /// TLS directory, laid out the way a real image lays them out.
-    fn fixture() -> Vec<u8> {
+    pub(crate) fn fixture() -> Vec<u8> {
         let mut bytes = vec![0_u8; 0x1600];
         put(&mut bytes, 0, b"MZ");
         put32(&mut bytes, 0x3C, 0x80);
@@ -465,6 +568,7 @@ mod tests {
 
     #[test]
     fn loads_relocates_binds_and_installs_tls() {
+        let _guard = space_guard();
         let (path, _bytes) = write_fixture();
         let loaded = load_path(&path, LoadOptions::default()).expect("load");
         assert_eq!(loaded.image_base, BASE);
@@ -500,6 +604,7 @@ mod tests {
 
     #[test]
     fn the_loaded_entry_runs_in_the_unified_space() {
+        let _guard = space_guard();
         let (path, bytes) = write_fixture();
         let image = xbox_detect::pe::read_path(&path).expect("pe").expect("image");
         let plan = xbox_detect::memory::plan(&image).expect("plan");
@@ -515,6 +620,7 @@ mod tests {
 
     #[test]
     fn images_with_imports_only_still_load() {
+        let _guard = space_guard();
         let (path, bytes) = write_fixture();
         let image = xbox_detect::pe::read_path(&path).expect("pe").expect("image");
         let plan = xbox_detect::memory::plan(&image).expect("plan");
@@ -537,5 +643,49 @@ mod tests {
         assert_eq!(tokens.len(), 2);
         assert_ne!(tokens[0], tokens[1]);
         std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn tls_callbacks_run_before_entry_with_the_image_base_and_attach_reason() {
+        let _guard = space_guard();
+        let mut bytes = fixture();
+        // One callback: at RVA 0x1010, `mov rax, rcx; add rax, rdx; hlt`, so the result proves
+        // both the image base argument and DLL_PROCESS_ATTACH.
+        put(&mut bytes, 0x210, &[0x48, 0x89, 0xc8, 0x48, 0x01, 0xd0, 0xf4]);
+        // The callback table at RVA 0x2520 (raw 0x920) holds that callback, then its terminator.
+        put64(&mut bytes, 0x718, BASE + 0x2520);
+        put64(&mut bytes, 0x920, BASE + 0x1010);
+        put64(&mut bytes, 0x928, 0);
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("arcane-tls-callback-{stamp}"));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let path = folder.join("game_scarlett_master.exe");
+        std::fs::write(&path, &bytes).expect("write");
+        let mut loaded = load_path(&path, LoadOptions::default()).expect("load");
+        let tls = loaded.tls.as_ref().expect("tls");
+        assert_eq!(tls.callbacks, vec![BASE + 0x1010]);
+
+        let stack = loaded.allocate_stack(16).expect("stack");
+        let mut interpreter = Interpreter::new();
+        let runs = loaded
+            .run_tls_callbacks(&mut interpreter, stack)
+            .expect("callbacks");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].address, BASE + 0x1010);
+        assert_eq!(runs[0].rax, BASE + u64::from(DLL_PROCESS_ATTACH));
+        assert_eq!(runs[0].instructions, 3);
+
+        // The title's own entry still runs afterwards.
+        let entry = loaded.entry;
+        let run = Interpreter::new()
+            .with_stack_top(stack)
+            .execute(&mut loaded, entry)
+            .expect("entry");
+        assert_eq!(run.state.rax(), 9);
+        std::fs::remove_dir_all(&folder).expect("cleanup");
     }
 }

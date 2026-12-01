@@ -229,19 +229,63 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let gdk = match arcane_xbox::gdk::Gdk::new(0, 8 * 1024 * 1024) {
+        Ok(gdk) => gdk,
+        Err(error) => {
+            println!("execute: cannot reserve the GDK heap: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
     let mut interpreter = Interpreter::new()
         .with_instruction_limit(limit)
         .with_stack_top(stack);
+    let installed = dispatch.install(&loaded, &mut interpreter);
+    print!("{}", installed.render());
+    match loaded.run_tls_callbacks(&mut interpreter, stack) {
+        Ok(runs) => {
+            for run in runs {
+                println!(
+                    "tls callback: 0x{:x} rax=0x{:x} instructions={}",
+                    run.address, run.rax, run.instructions
+                );
+            }
+        }
+        Err(error) => {
+            println!("tls callbacks: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     match interpreter.execute(&mut loaded, entry) {
         Ok(run) => {
             println!(
                 "execute: entry=0x{:x} rip=0x{:x} rax=0x{:x} instructions={}",
                 entry, run.state.rip, run.state.rax(), run.instructions
             );
+            for call in dispatch.calls() {
+                let reason = call.status.reason().unwrap_or("");
+                println!(
+                    "gdk: {}!{} -> {}{}",
+                    call.module,
+                    call.function,
+                    call.status.label(),
+                    if reason.is_empty() { String::new() } else { format!(" ({reason})") }
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
             println!("execute: stopped at entry=0x{entry:x}: {error}");
+            for call in dispatch.calls() {
+                let reason = call.status.reason().unwrap_or("");
+                println!(
+                    "gdk: {}!{} -> {}{}",
+                    call.module,
+                    call.function,
+                    call.status.label(),
+                    if reason.is_empty() { String::new() } else { format!(" ({reason})") }
+                );
+            }
             ExitCode::SUCCESS
         }
     }

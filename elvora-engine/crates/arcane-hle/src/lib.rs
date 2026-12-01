@@ -81,6 +81,19 @@ impl HostCall for SharedHost {
             .map_err(|_| CpuError::Host(format!("handler for token {token:#x} is poisoned")))?;
         host.call(token, state)
     }
+
+    fn call_with_memory(
+        &mut self,
+        token: u64,
+        state: &mut GuestState,
+        memory: &mut dyn arcane_cpu::Memory,
+    ) -> Result<(), CpuError> {
+        let mut host = self
+            .0
+            .lock()
+            .map_err(|_| CpuError::Host(format!("handler for token {token:#x} is poisoned")))?;
+        host.call_with_memory(token, state, memory)
+    }
 }
 
 /// A registry of native implementations available to guest imports.

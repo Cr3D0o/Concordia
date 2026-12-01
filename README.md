@@ -40,7 +40,7 @@ Everything is native: no Electron, no Windows runtime, no downloaded C++ emulato
 | Area | State |
 | --- | --- |
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
-| ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, TLS, guest threads and a growing x86-64 interpreter run under tests. D3D12.X, RDNA decoding and the full GDK surface are not implemented. |
+| ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch, TLS lifecycle, guest threads and a growing x86-64 interpreter run under tests. D3D12.X device objects, RDNA decoding and the full GDK surface are not implemented. |
 | Xbox reader | **Working.** Read-only reports, archive carving, mesh decoding and PE memory plans. It never modifies a game file. |
 | Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
 
@@ -107,10 +107,12 @@ Implemented and tested:
 
 - Guest memory: one reserved space, labelled regions, `map`/`unmap`/`protect`, guest↔host translation, per-host-page protection union with W^X conflicts recorded.
 - Loader: sections, BSS zero-fill, HIGHLOW and DIR64 relocations, IAT binding with resolved/unresolved reasons, TLS template and index.
+- Host dispatch: every bound import token reaches a registered GDK handler with guest memory access and the Microsoft x64 calling convention ([coverage matrix](docs/xbox-import-dispatch.md)).
+- TLS: callbacks run in order before entry with `DLL_PROCESS_ATTACH`; each guest thread gets its own block from the template.
 - Threads: host threads over the shared space with join, TLS cleanup and mutex/event/semaphore waits.
 - CPU: CMOVcc, SETcc, SHLD/SHRD, BSWAP and the earlier interpreter subset.
 
-Not implemented yet: GDK dispatch for bound import tokens, TLS callback invocation, guest-side thread creation, a D3D12.X device, RDNA decoding, SSE/AVX, and the Metal presenter. See [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) for the exact boundary.
+Not implemented yet: guest-side thread creation and wait exports, a D3D12.X device, RDNA decoding, SSE/AVX, and the Metal presenter. See [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) for the exact boundary.
 
 ## Architecture
 
@@ -144,6 +146,7 @@ docs/                   design notes, runtime boundaries and investigations
 | Document | Contents |
 | --- | --- |
 | [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) | Host mapper, interpreter subset, GDK modules, D3D12.X lowering, shaders and the remaining gaps |
+| [docs/xbox-import-dispatch.md](docs/xbox-import-dispatch.md) | Import token → host handler pipeline, coverage matrix and dispatch invariants |
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |

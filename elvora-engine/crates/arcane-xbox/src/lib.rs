@@ -7,6 +7,7 @@
 //!   BSS and applies host-page protections. [`gdk`] provides the first GDK host modules and
 //!   [`graphics`] lowers translated command lists and emits Metal shader source.
 
+pub mod dispatch;
 pub mod gdk;
 pub mod graphics;
 pub mod imports;
