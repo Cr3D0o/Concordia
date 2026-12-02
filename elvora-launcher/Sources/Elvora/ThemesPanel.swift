@@ -20,6 +20,180 @@ extension AppModel {
         Sounds.shared.play(.select)
     }
 
+    /// Try a built-in or installed theme without changing the saved choice.
+    func previewTheme(_ theme: Theme) {
+        withAnimation(Motion.fade) { themePreview = .builtin(theme) }
+        Sounds.shared.play(.move)
+    }
+
+    func previewTheme(_ design: ThemeDesign) {
+        withAnimation(Motion.fade) { themePreview = .design(design) }
+        Sounds.shared.play(.move)
+    }
+
+    /// Commit the gallery's trial and leave the gallery open, so the user sees the selection.
+    func applyThemePreview() {
+        guard let themePreview else { return }
+        switch themePreview {
+        case .builtin(let theme):
+            withAnimation(Motion.fade) { preferences.theme = theme; preferences.customTheme = nil }
+        case .design(let design):
+            guard designs.contains(where: { $0.id == design.id }) else {
+                // A Hub card can be tried before it is installed; applying it installs nothing by
+                // accident, so close the trial and let the card's Install button own that action.
+                self.themePreview = nil
+                Sounds.shared.play(.back)
+                return
+            }
+            withAnimation(Motion.fade) { preferences.theme = Theme(rawValue: design.style) ?? preferences.theme; preferences.customTheme = design.id }
+        }
+        self.themePreview = nil
+        Sounds.shared.play(.select)
+    }
+
+    func cancelThemePreview() {
+        withAnimation(Motion.fade) { themePreview = nil }
+        Sounds.shared.play(.back)
+    }
+
+    /// The gallery's own keys: arrows try the next theme, Select applies the trial, Back ends it
+    /// or leaves. It deliberately does not reuse the settings row list, which is a different
+    /// screen (the Settings → Themes category).
+    func themeGalleryCommand(_ command: Command) -> Bool {
+        func order() -> [ThemePreview] {
+            Array(Theme.allCases).map(ThemePreview.builtin) + designs.map(ThemePreview.design)
+        }
+        func currentIndex(_ all: [ThemePreview]) -> Int? {
+            guard let themePreview else { return nil }
+            return all.firstIndex(of: themePreview)
+        }
+        let all = order()
+        switch command {
+        case .left, .up:
+            guard !all.isEmpty else { return true }
+            let index = (currentIndex(all) ?? 0) - 1
+            withAnimation(Motion.fade) { themePreview = all[(index + all.count) % all.count] }
+            Sounds.shared.play(.move)
+            return true
+        case .right, .down:
+            guard !all.isEmpty else { return true }
+            let index = (currentIndex(all) ?? -1) + 1
+            withAnimation(Motion.fade) { themePreview = all[index % all.count] }
+            Sounds.shared.play(.move)
+            return true
+        case .select:
+            guard themePreview != nil else { return false }
+            applyThemePreview()
+            return true
+        case .back, .options:
+            if themePreview != nil { cancelThemePreview() } else { backFromThemes() }
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Applies a coordinated recipe. A built-in is copied first, so the original stays intact.
+    func applyPreset(_ preset: ThemePreset) {
+        if var design = activeDesign {
+            var appearance = design.resolvedAppearance
+            preset.apply(to: &appearance)
+            design.appearance = appearance
+            edit { $0.appearance = appearance }
+        } else if let saved = makeCustomTheme(from: preferences.theme) {
+            var appearance = saved.resolvedAppearance
+            preset.apply(to: &appearance)
+            edit { $0.appearance = appearance }
+        }
+        Sounds.shared.play(.select)
+    }
+
+    /// Saves the current recipe under a name the user chooses, without touching the theme file
+    /// until it is applied. The prompt is native because the Studio is a keyboard-first panel.
+    func saveCurrentPreset() {
+        guard let design = activeDesign else { return }
+        let alert = NSAlert()
+        alert.messageText = "Save this look"
+        alert.informativeText = "It becomes a preset you can apply to any theme."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = "\(design.name) look \(savedPresets.count + 1)"
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        savedPresets.append(SavedThemePreset(name: String(name.prefix(60)), appearance: design.resolvedAppearance))
+        SavedThemePresetStore.save(savedPresets)
+        show(T.text(.themeSaved), symbol: "bookmark.fill")
+    }
+
+    func applySavedPreset(_ preset: SavedThemePreset) {
+        guard activeDesign != nil else { return }
+        var appearance = preset.appearance
+        appearance.version = ThemeDesign.currentVersion
+        edit { $0.appearance = appearance }
+        Sounds.shared.play(.select)
+    }
+
+    func renameSavedPreset(_ preset: SavedThemePreset) {
+        let alert = NSAlert()
+        alert.messageText = "Rename preset"
+        alert.addButton(withTitle: "Rename")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = preset.name
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, let index = savedPresets.firstIndex(where: { $0.id == preset.id }) else { return }
+        savedPresets[index].name = String(name.prefix(60))
+        SavedThemePresetStore.save(savedPresets)
+    }
+
+    func deleteSavedPreset(_ preset: SavedThemePreset) {
+        savedPresets.removeAll { $0.id == preset.id }
+        SavedThemePresetStore.save(savedPresets)
+        Sounds.shared.play(.back)
+    }
+
+    /// A named copy of a theme, saved immediately and selected for editing.
+    @discardableResult
+    func makeCustomTheme(from style: Theme, name: String? = nil) -> ThemeDesign? {
+        let (deep, middle, bright) = style.palette
+        let accent = style.defaultAccent.colorRGB
+        let design = ThemeDesign(name: name ?? "\(style.title) Custom", author: preferences.profileName, style: style.rawValue,
+                                 deep: ThemeDesign.hex(deep), middle: ThemeDesign.hex(middle), bright: ThemeDesign.hex(bright),
+                                 accent: ThemeDesign.hex(accent), appearance: .defaults(for: style))
+        guard let saved = try? themes.save(design, background: nil, music: nil) else {
+            show(T.text(.themeSaveFailed), symbol: "exclamationmark.triangle.fill")
+            return nil
+        }
+        reloadDesigns()
+        preferences.customTheme = saved.id
+        return saved
+    }
+
+    func duplicateDesign(_ design: ThemeDesign) {
+        var copy = design
+        copy.id = UUID().uuidString.lowercased()
+        copy.name = "\(design.name) Copy"
+        if let saved = try? themes.save(copy, background: nil, music: nil) {
+            reloadDesigns()
+            activate(saved)
+            show(T.text(.themeSaved), symbol: "checkmark.circle.fill")
+        }
+    }
+
+    func resetDesign(_ design: ThemeDesign) {
+        var reset = design
+        reset.appearance = .defaults(for: Theme(rawValue: design.style) ?? .cosmic)
+        if let saved = try? themes.save(reset, background: nil, music: nil) {
+            reloadDesigns()
+            show(T.text(.themeSaved), symbol: "arrow.counterclockwise")
+        }
+    }
+
     /// The Studio goes back to the themes, the themes back to Settings on the row that opened them.
     func backFromThemes() {
         guard capturing == nil else { return }
@@ -124,6 +298,7 @@ extension AppModel {
         if design.music != nil {
             rows.append(PanelRow(id: "music-off", title: T.text(.themeRemoveMusic), symbol: "xmark.circle", kind: .action(destructive: false) { [weak self] in self?.edit { $0.music = nil } }))
         }
+        rows += appearanceRows(design)
         rows += [
             PanelRow(id: "export", title: T.text(.exportTheme), detail: T.text(.exportThemeDetail), symbol: "square.and.arrow.down.on.square", kind: .action(destructive: false) { [weak self] in
                 _ = self?.export(design)
@@ -132,6 +307,190 @@ extension AppModel {
             PanelRow(id: "delete", title: T.text(.deleteTheme), symbol: "trash", kind: .action(destructive: true) { [weak self] in self?.deleteDesign(design) }),
         ]
         return rows
+    }
+
+    // MARK: Appearance recipe
+
+    /// The Studio's organised recipe controls. Each row changes the live `ThemeAppearance`, so
+    /// the home screen behind the panel updates before the next frame; a built-in was copied
+    /// into a custom theme by `openStudio`, so the original is never overwritten.
+    private func appearanceRows(_ design: ThemeDesign) -> [PanelRow] {
+        let appearance = design.resolvedAppearance
+        let colors = appearance.colors
+        func percent(_ value: Int) -> String { "\(value)%" }
+        func degrees(_ value: Int) -> String { "\(value)°" }
+        var rows: [PanelRow] = []
+
+        rows.append(Self.settingsSection("studio-appearance", T.text(.studioColors)))
+        rows.append(PanelRow(id: "accentMode", title: T.text(.themeAccent), symbol: "circle.lefthalf.filled",
+                             kind: .choice(options: ["Theme", "Single", "Dual", "Gradient"], selected: ThemeAccentMode.allCases.firstIndex(of: colors.accentMode) ?? 0) { [weak self] index in
+                                 self?.editAppearance { $0.colors.accentMode = ThemeAccentMode.allCases[index] }
+                             }))
+        rows.append(colourRow("colorSecondary", T.text(.studioSecondaryAccent), colors.secondaryAccent, \.secondaryAccent, "circle.dotted"))
+        rows.append(colourRow("colorSurface", T.text(.studioSurfaceColor), colors.surface, \.surface, "square.fill"))
+        rows.append(colourRow("colorCard", T.text(.studioCardColor), colors.card, \.card, "rectangle.fill"))
+        rows.append(colourRow("colorBorder", T.text(.studioBorderColor), colors.border, \.border, "square.dashed"))
+        rows.append(colourRow("colorText", T.text(.studioTextColor), colors.text, \.text, "textformat"))
+        rows.append(colourRow("colorMuted", T.text(.studioMutedColor), colors.muted, \.muted, "textformat.alt"))
+        rows.append(colourRow("colorGlow", T.text(.studioGlowColor), colors.glow, \.glow, "sun.max.fill"))
+        rows.append(colourRow("colorSelection", T.text(.studioSelectionColor), colors.selection, \.selection, "cursorarrow.rays"))
+
+        rows.append(Self.settingsSection("studio-background-section", T.text(.studioBackground)))
+        rows.append(PanelRow(id: "backgroundKind", title: T.text(.studioBackgroundType), symbol: "photo.on.rectangle",
+                             kind: .choice(options: ThemeBackgroundKind.allCases.map(backgroundName), selected: ThemeBackgroundKind.allCases.firstIndex(of: appearance.background.kind) ?? 0) { [weak self] index in
+                                 self?.editAppearance { $0.background.kind = ThemeBackgroundKind.allCases[index] }
+                             }))
+        rows.append(PanelRow(id: "backgroundTop", title: "Gradient top colour", detail: appearance.background.topColor.isEmpty ? "Theme" : appearance.background.topColor, symbol: "square.topthird.filled", kind: .text(appearance.background.topColor) { [weak self] text in
+            let hex = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard hex.isEmpty || ThemeDesign.validHex(hex) else { return }
+            self?.editAppearance { $0.background.topColor = hex }
+        }, typable: false))
+        rows.append(PanelRow(id: "backgroundBottom", title: "Gradient bottom colour", detail: appearance.background.bottomColor.isEmpty ? "Theme" : appearance.background.bottomColor, symbol: "square.bottomthird.filled", kind: .text(appearance.background.bottomColor) { [weak self] text in
+            let hex = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard hex.isEmpty || ThemeDesign.validHex(hex) else { return }
+            self?.editAppearance { $0.background.bottomColor = hex }
+        }, typable: false))
+        rows.append(stepperRow("backgroundBrightness", T.text(.studioBrightness), Int((appearance.background.brightness * 100).rounded()), 40...160, 5, percent, { $0.background.brightness = Double($1) / 100 }))
+        rows.append(stepperRow("backgroundSaturation", T.text(.studioSaturation), Int((appearance.background.saturation * 100).rounded()), 0...180, 5, percent, { $0.background.saturation = Double($1) / 100 }))
+        rows.append(stepperRow("backgroundBlur", T.text(.studioBlur), Int(appearance.background.blur.rounded()), 0...30, 1, { String($0) }, { $0.background.blur = Double($1) }))
+        rows.append(stepperRow("backgroundVignette", T.text(.studioVignette), Int((appearance.background.vignette * 100).rounded()), 0...85, 5, percent, { $0.background.vignette = Double($1) / 100 }))
+        rows.append(stepperRow("backgroundSpeed", T.text(.studioAnimationSpeed), Int((appearance.background.animationSpeed * 100).rounded()), 0...300, 10, percent, { $0.background.animationSpeed = Double($1) / 100 }))
+        rows.append(stepperRow("backgroundIntensity", T.text(.studioIntensity), Int((appearance.background.intensity * 100).rounded()), 0...160, 5, percent, { $0.background.intensity = Double($1) / 100 }))
+        rows.append(stepperRow("backgroundGradient", T.text(.studioGradientAngle), Int(appearance.background.gradientAngle.rounded()), 0...360, 15, degrees, { $0.background.gradientAngle = Double($1) }, cycle: 360))
+        rows.append(stepperRow("backgroundParticles", T.text(.studioParticles), Int((appearance.background.particleDensity * 100).rounded()), 0...100, 5, percent, { $0.background.particleDensity = Double($1) / 100 }))
+
+        rows.append(Self.settingsSection("studio-effects-section", T.text(.studioEffects)))
+        rows.append(PanelRow(id: "effectPreset", title: T.text(.studioEffectPreset), symbol: "sparkles",
+                             kind: .choice(options: ThemeEffectPreset.allCases.map { $0.rawValue.capitalized }, selected: ThemeEffectPreset.allCases.firstIndex(of: appearance.effects.preset) ?? 2) { [weak self] index in
+                                 let preset = ThemeEffectPreset.allCases[index]
+                                 self?.editAppearance { $0.effects.preset = preset; $0.effects.glow = preset.glow; $0.effects.blur = preset.blur }
+                             }))
+        rows.append(stepperRow("effectGlow", T.text(.studioGlow), Int((appearance.effects.glow * 100).rounded()), 0...100, 5, percent, { $0.effects.glow = Double($1) / 100 }))
+        rows.append(stepperRow("effectBlur", T.text(.studioBlur), Int((appearance.effects.blur * 100).rounded()), 0...100, 5, percent, { $0.effects.blur = Double($1) / 100 }))
+        rows.append(stepperRow("effectTransparency", TG.text(.transparency), Int((appearance.effects.transparency * 100).rounded()), 0...100, 5, percent, { $0.effects.transparency = Double($1) / 100 }))
+        rows.append(stepperRow("effectShadow", T.text(.studioShadow), Int((appearance.effects.shadow * 100).rounded()), 0...100, 5, percent, { $0.effects.shadow = Double($1) / 100 }))
+        rows.append(stepperRow("effectBorder", T.text(.studioBorderStrength), Int((appearance.effects.border * 100).rounded()), 0...100, 5, percent, { $0.effects.border = Double($1) / 100 }))
+        rows.append(stepperRow("effectDepth", T.text(.studioSurfaceStyle), Int((appearance.effects.depth * 100).rounded()), 0...100, 5, percent, { $0.effects.depth = Double($1) / 100 }))
+
+        rows.append(Self.settingsSection("studio-surfaces-section", T.text(.studioSurfaces)))
+        rows.append(PanelRow(id: "surfaceStyle", title: T.text(.studioSurfaceStyle), symbol: "square.on.square",
+                             kind: .choice(options: ThemeSurfaceStyle.allCases.map { $0.rawValue.capitalized }, selected: ThemeSurfaceStyle.allCases.firstIndex(of: appearance.surfaces.style) ?? 1) { [weak self] index in
+                                 self?.editAppearance { $0.surfaces.style = ThemeSurfaceStyle.allCases[index] }
+                             }))
+        rows.append(stepperRow("surfaceRadius", T.text(.studioCornerRadius), Int(appearance.surfaces.cornerRadius.rounded()), 0...32, 1, { String($0) }, { $0.surfaces.cornerRadius = Double($1) }))
+        rows.append(stepperRow("surfacePanel", T.text(.studioPanelOpacity), Int((appearance.surfaces.panelOpacity * 100).rounded()), 10...100, 5, percent, { $0.surfaces.panelOpacity = Double($1) / 100 }))
+        rows.append(stepperRow("surfaceCard", T.text(.studioCardOpacity), Int((appearance.surfaces.cardOpacity * 100).rounded()), 5...100, 5, percent, { $0.surfaces.cardOpacity = Double($1) / 100 }))
+        rows.append(stepperRow("surfaceBorder", T.text(.studioBorderWidth), Int(appearance.surfaces.borderWidth.rounded()), 0...3, 1, { String($0) }, { $0.surfaces.borderWidth = Double($1) }))
+        rows.append(stepperRow("surfaceBorderOpacity", T.text(.studioBorderOpacity), Int((appearance.surfaces.borderOpacity * 100).rounded()), 0...80, 5, percent, { $0.surfaces.borderOpacity = Double($1) / 100 }))
+        rows.append(stepperRow("surfaceShadow", T.text(.studioShadow), Int((appearance.surfaces.shadow * 100).rounded()), 0...100, 5, percent, { $0.surfaces.shadow = Double($1) / 100 }))
+
+        rows.append(Self.settingsSection("studio-layout-section", T.text(.studioLayout)))
+        rows.append(PanelRow(id: "layoutDensity", title: T.text(.studioDensity), symbol: "rectangle.grid.2x2",
+                             kind: .choice(options: ThemeDensity.allCases.map { $0.rawValue.capitalized }, selected: ThemeDensity.allCases.firstIndex(of: appearance.layout.density) ?? 1) { [weak self] index in
+                                 self?.editAppearance { $0.layout.density = ThemeDensity.allCases[index] }
+                             }))
+        rows.append(stepperRow("layoutTiles", T.text(.studioTileSize), Int((appearance.layout.tileScale * 100).rounded()), 75...135, 5, percent, { $0.layout.tileScale = Double($1) / 100 }))
+        rows.append(stepperRow("layoutSpacing", T.text(.studioSpacing), Int((appearance.layout.spacing * 100).rounded()), 75...140, 5, percent, { $0.layout.spacing = Double($1) / 100 }))
+        rows.append(stepperRow("layoutHero", T.text(.studioHeroSize), Int((appearance.layout.heroScale * 100).rounded()), 80...125, 5, percent, { $0.layout.heroScale = Double($1) / 100 }))
+        rows.append(PanelRow(id: "layoutMetadata", title: T.text(.studioShowMetadata), symbol: "info.circle", kind: .toggle(appearance.layout.metadata) { [weak self] value in self?.editAppearance { $0.layout.metadata = value } }))
+        rows.append(PanelRow(id: "layoutTitles", title: T.text(.studioShowTitles), symbol: "character", kind: .toggle(appearance.layout.titles) { [weak self] value in self?.editAppearance { $0.layout.titles = value } }))
+
+        rows.append(Self.settingsSection("studio-motion-section", T.text(.studioMotion)))
+        rows.append(PanelRow(id: "motionPreset", title: T.text(.studioMotionPreset), symbol: "wind",
+                             kind: .choice(options: ThemeMotionPreset.allCases.map { $0.rawValue.capitalized }, selected: ThemeMotionPreset.allCases.firstIndex(of: appearance.motion.preset) ?? 2) { [weak self] index in
+                                 let preset = ThemeMotionPreset.allCases[index]
+                                 self?.editAppearance { $0.motion.preset = preset; $0.motion.enabled = preset != .still; $0.motion.intensity = preset.intensity }
+                             }))
+        rows.append(PanelRow(id: "motionEnabled", title: T.text(.motion), symbol: "playpause", kind: .toggle(appearance.motion.enabled) { [weak self] value in self?.editAppearance { $0.motion.enabled = value } }))
+        rows.append(stepperRow("motionIntensity", T.text(.studioMotionIntensity), Int((appearance.motion.intensity * 100).rounded()), 0...150, 5, percent, { $0.motion.intensity = Double($1) / 100 }))
+        rows.append(stepperRow("motionSpeed", T.text(.studioTransitions), Int((appearance.motion.speed * 100).rounded()), 20...250, 5, percent, { $0.motion.speed = Double($1) / 100 }))
+
+        rows.append(Self.settingsSection("studio-typography-section", T.text(.studioTypography)))
+        rows.append(stepperRow("typeScale", T.text(.studioTextScale), Int((appearance.typography.scale * 100).rounded()), 85...130, 5, percent, { $0.typography.scale = Double($1) / 100 }))
+        rows.append(stepperRow("typeTitle", T.text(.studioTitleScale), Int((appearance.typography.titleScale * 100).rounded()), 85...125, 5, percent, { $0.typography.titleScale = Double($1) / 100 }))
+        rows.append(stepperRow("typeMeta", T.text(.studioMetadataScale), Int((appearance.typography.metadataScale * 100).rounded()), 85...130, 5, percent, { $0.typography.metadataScale = Double($1) / 100 }))
+        rows.append(PanelRow(id: "typeFace", title: T.text(.studioFont), symbol: "textformat",
+                             kind: .choice(options: ThemeTypeFace.allCases.map { $0.rawValue.capitalized }, selected: ThemeTypeFace.allCases.firstIndex(of: appearance.typography.face) ?? 0) { [weak self] index in
+                                 self?.editAppearance { $0.typography.face = ThemeTypeFace.allCases[index] }
+                             }))
+        rows.append(PanelRow(id: "typeWeight", title: T.text(.studioFontWeight), symbol: "bold",
+                             kind: .choice(options: ThemeFontWeight.allCases.map { $0.rawValue.capitalized }, selected: ThemeFontWeight.allCases.firstIndex(of: appearance.typography.weight) ?? 1) { [weak self] index in
+                                 self?.editAppearance { $0.typography.weight = ThemeFontWeight.allCases[index] }
+                             }))
+        rows.append(stepperRow("typeContrast", T.text(.studioContrast), Int((appearance.typography.contrast * 100).rounded()), 70...130, 5, percent, { $0.typography.contrast = Double($1) / 100 }))
+
+        rows.append(Self.settingsSection("studio-advanced-section", T.text(.studioAdvanced)))
+        rows.append(PanelRow(id: "studioPreset", title: T.text(.studioPreset), symbol: "wand.and.stars",
+                             kind: .choice(options: ThemePreset.allCases.map(\.title), selected: 0) { [weak self] index in
+                                 self?.applyPreset(ThemePreset.allCases[index])
+                             }))
+        rows.append(PanelRow(id: "savePreset", title: "Save current look as a preset", symbol: "bookmark.badge.plus", kind: .action(destructive: false) { [weak self] in self?.saveCurrentPreset() }))
+        for preset in savedPresets {
+            rows.append(PanelRow(id: "preset-\(preset.id)", title: preset.name, detail: "Saved look", symbol: "bookmark.fill",
+                                 kind: .action(destructive: false) { [weak self] in self?.applySavedPreset(preset) },
+                                 option: PanelRow.Option(label: "Rename preset") { [weak self] in self?.renameSavedPreset(preset) }))
+            rows.append(PanelRow(id: "delete-preset-\(preset.id)", title: "Delete preset: \(preset.name)", symbol: "bookmark.slash",
+                                 kind: .action(destructive: false) { [weak self] in self?.deleteSavedPreset(preset) }))
+        }
+        rows.append(PanelRow(id: "studioReset", title: T.text(.studioResetAll), detail: T.text(.themeGalleryRestore), symbol: "arrow.counterclockwise", kind: .action(destructive: false) { [weak self] in
+            guard let self, let design = self.activeDesign else { return }
+            self.resetDesign(design)
+        }))
+        return rows
+    }
+
+    private func editAppearance(_ change: (inout ThemeAppearance) -> Void) {
+        guard let design = activeDesign else { return }
+        var appearance = design.resolvedAppearance
+        change(&appearance)
+        edit { $0.appearance = appearance }
+    }
+
+    private func stepperRow(_ id: String, _ title: String, _ value: Int, _ range: ClosedRange<Int>, _ step: Int,
+                            _ format: @escaping (Int) -> String,
+                            _ set: @escaping (inout ThemeAppearance, Int) -> Void, cycle: Int? = nil) -> PanelRow {
+        PanelRow(id: id, title: title, kind: .stepper(value: value, range: range, step: step, format: { format($0) }) { [weak self] next in
+            self?.editAppearance { set(&$0, next) }
+        }, cycle: cycle, typable: true)
+    }
+
+    private func colourRow(_ id: String, _ title: String, _ value: String, _ key: WritableKeyPath<ThemeColors, String>,
+                           _ symbol: String) -> PanelRow {
+        PanelRow(id: id, title: title, detail: value, symbol: symbol, kind: .text(value) { [weak self] text in
+            let hex = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard ThemeDesign.validHex(hex) else { return }
+            self?.editAppearance { $0.colors[keyPath: key] = hex }
+        }, option: PanelRow.Option(label: "Pick a colour") { [weak self] in self?.pickColour(key) }, typable: false)
+    }
+
+    private func pickColour(_ key: WritableKeyPath<ThemeColors, String>) {
+        guard let design = activeDesign else { return }
+        let hex = design.resolvedAppearance.colors[keyPath: key]
+        let panel = NSColorPanel.shared
+        if let rgb = ThemeDesign.rgb(hex) {
+            panel.color = NSColor(srgbRed: CGFloat(rgb.x), green: CGFloat(rgb.y), blue: CGFloat(rgb.z), alpha: 1)
+        }
+        panel.setTarget(ColorPanelTarget.shared)
+        panel.setAction(#selector(ColorPanelTarget.changed(_:)))
+        ColorPanelTarget.shared.handler = { [weak self] colour in
+            guard let converted = colour.usingColorSpace(.sRGB) else { return }
+            let chosen = ThemeDesign.hex(SIMD3(Float(converted.redComponent), Float(converted.greenComponent), Float(converted.blueComponent)))
+            self?.editAppearance { $0.colors[keyPath: key] = chosen }
+        }
+        panel.orderFront(nil)
+    }
+
+    private func backgroundName(_ kind: ThemeBackgroundKind) -> String {
+        switch kind {
+        case .theme: return "Theme"
+        case .solid: return "Solid"
+        case .gradient: return "Gradient"
+        case .animatedGradient: return "Animated gradient"
+        case .atmosphere: return "Atmosphere"
+        case .aurora: return "Aurora"
+        case .particles: return "Particles"
+        case .abstract: return "Abstract"
+        }
     }
 
     // MARK: Studio
@@ -143,7 +502,8 @@ extension AppModel {
             let accent = NSColor(preferences.accentColor).usingColorSpace(.sRGB) ?? .systemBlue
             let design = ThemeDesign(name: T.text(.newThemeName), author: preferences.profileName, style: preferences.theme.rawValue,
                                      deep: ThemeDesign.hex(deep), middle: ThemeDesign.hex(middle), bright: ThemeDesign.hex(bright),
-                                     accent: ThemeDesign.hex(SIMD3(Float(accent.redComponent), Float(accent.greenComponent), Float(accent.blueComponent))))
+                                     accent: ThemeDesign.hex(SIMD3(Float(accent.redComponent), Float(accent.greenComponent), Float(accent.blueComponent))),
+                                     appearance: .defaults(for: preferences.theme))
             guard let saved = try? themes.save(design, background: nil, music: nil) else { return show(T.text(.themeSaveFailed), symbol: "exclamationmark.triangle.fill") }
             reloadDesigns()
             preferences.customTheme = saved.id

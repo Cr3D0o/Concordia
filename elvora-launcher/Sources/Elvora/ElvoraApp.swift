@@ -137,6 +137,11 @@ struct RootView: View {
                   transparency: model.preferences.glassTransparency, seeThrough: stillBackground == nil || mockDesktop != nil)
     }
 
+    private var tokens: ThemeTokens {
+        ThemeTokens(design: model.displayedDesign, style: model.lookStyle,
+                    reduceMotion: model.preferences.reducedMotion || systemReduceMotion || model.powerDimmed)
+    }
+
     var body: some View {
         let look = look
         GeometryReader { proxy in
@@ -185,6 +190,7 @@ struct RootView: View {
             }
             .environment(\.scale, scale)
             .environment(\.look, look)
+            .environment(\.themeTokens, tokens)
             .environment(\.circleConfirms, model.preferences.confirmCircle == true)
             .animation(Motion.fade, value: look)
             .preferredColorScheme(.dark)
@@ -201,6 +207,7 @@ struct RootView: View {
         .ignoresSafeArea()
         .environment(\.layoutDirection, .leftToRight)
         .onChange(of: look, initial: true) { _, now in Look.current = now }
+            .onChange(of: tokens.reduceMotion, initial: true) { _, still in Motion.reduced = still }
         .onAppear {
             Input.shared.handler = { [weak model] command in model?.handle(command) ?? false }
             Input.shared.shortcutHandler = { [weak model] action, hold in model?.shortcut(action, hold: hold) }
@@ -272,8 +279,10 @@ struct RootView: View {
         case .party:
             PartyScreen()
                 .transition(.move(edge: .trailing).combined(with: .opacity))
-        case .themes, .studio:
-            SidePanel(title: T.text(model.overlay == .studio ? .themeStudio : .themes), subtitle: T.text(model.overlay == .studio ? .themeStudioSubtitle : .themesDetail))
+        case .themes:
+            ThemeGalleryView().transition(.opacity.combined(with: .scale(scale: 1.015)))
+        case .studio:
+            SidePanel(title: T.text(.themeStudio), subtitle: T.text(.themeStudioSubtitle))
                 .transition(.move(edge: .trailing).combined(with: .opacity))
         case .messages:
             MessagesView().transition(.opacity.combined(with: .scale(scale: 1.03)))

@@ -170,18 +170,19 @@ struct IceSurface<S: InsettableShape>: ViewModifier {
     var shadow = true
     @Environment(\.look) private var look
     @Environment(\.scale) private var scale
+    @Environment(\.themeTokens) private var tokens
 
     func body(content: Content) -> some View {
         if !look.glass {
             content
-                .background(.ultraThinMaterial.opacity(0.55), in: shape)
-                .background(Color.black.opacity(classicOpacity), in: shape)
-                .overlay(shape.strokeBorder(Color.white.opacity(0.09), lineWidth: 1))
+                .background(tokens.card, in: shape)
+                .overlay(shape.strokeBorder(tokens.border, lineWidth: tokens.borderWidth))
+                .shadow(color: .black.opacity(tokens.shadow * 0.32), radius: 18 * scale, y: 8 * scale)
         } else if look.liquid {
             if #available(macOS 26, *) {
                 content
-                    .glassEffect(.regular.tint(Ice.navy.opacity(look.seeThrough ? GlassWindowRecipe.plateOpacity : 0.34)).interactive(interactive), in: shape)
-                    .overlay(IceRim(shape: shape, strength: 0.45))
+                    .glassEffect(.regular.tint(tokens.surface.opacity(look.seeThrough ? GlassWindowRecipe.plateOpacity : 0.34)).interactive(interactive), in: shape)
+                    .overlay(shape.strokeBorder(tokens.border, lineWidth: tokens.borderWidth))
             } else {
                 frosted(content)
             }
@@ -277,6 +278,7 @@ struct FocusFill<S: InsettableShape>: View {
     var rim = false
     @Environment(\.look) private var look
     @Environment(\.scale) private var scale
+    @Environment(\.themeTokens) private var tokens
 
     init(_ shape: S, focused: Bool, idle: Color, rim: Bool = false) {
         self.shape = shape
@@ -298,7 +300,7 @@ struct FocusFill<S: InsettableShape>: View {
                 }
             }
         } else {
-            shape.fill(focused ? Color.white : idle)
+            shape.fill(focused ? tokens.selection : idle)
         }
     }
 }
@@ -310,6 +312,7 @@ struct FrostFill: View {
     var tone = Color.black
     @Environment(\.look) private var look
     @Environment(\.previewRender) private var offscreen
+    @Environment(\.themeTokens) private var tokens
 
     var body: some View {
         if look.glass {
@@ -327,7 +330,7 @@ struct FrostFill: View {
             }
             .allowsHitTesting(false)
         } else {
-            tone.opacity(opacity).background(.ultraThinMaterial)
+            tokens.surface.opacity(opacity / 0.74).background(.ultraThinMaterial)
         }
     }
 }
@@ -338,10 +341,11 @@ struct PanelFrost: ViewModifier {
     var classic = 0.92
     @Environment(\.look) private var look
     @Environment(\.previewRender) private var offscreen
+    @Environment(\.themeTokens) private var tokens
 
     func body(content: Content) -> some View {
         if !look.glass {
-            content.background(Color(white: 0.06).opacity(classic).background(.ultraThinMaterial))
+            content.background(tokens.surface.opacity(classic).background(.ultraThinMaterial))
         } else if look.liquid {
             if #available(macOS 26, *) {
                 content

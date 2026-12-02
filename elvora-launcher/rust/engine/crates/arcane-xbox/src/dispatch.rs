@@ -170,6 +170,9 @@ impl HostCall for GdkImport {
         state: &mut GuestState,
         memory: &mut dyn Memory,
     ) -> Result<(), CpuError> {
+        if trace_enabled() {
+            eprintln!("[CALL] {}!{}", self.module, self.function);
+        }
         let count = argument_count(&self.module, &self.function);
         let mut arguments = [0_u64; 8];
         for (index, slot) in arguments.iter_mut().take(count.min(8)).enumerate() {
@@ -236,6 +239,9 @@ impl GdkImport {
             )));
         }
         let count = (end - begin) / 8;
+        if trace_enabled() {
+            eprintln!("[CRT] {} begin=0x{:x} end=0x{:x} count={}", self.function, begin, end, count);
+        }
         if count > MAX_INITIALIZERS {
             return Err(CpuError::Host(format!(
                 "{}: initializer table has {count} entries",
@@ -294,6 +300,9 @@ impl GdkImport {
             if callback == 0 {
                 continue;
             }
+            if trace_enabled() {
+                eprintln!("[CRT] {} #{} callback=0x{:x}", self.function, index, callback);
+            }
             // `execute_state` pops the host stub's return address before entering this handler,
             // so RSP here is either 0 or 8 modulo 16 depending on how the host stub was reached.
             // A nested guest call must enter the initializer at RSP % 16 == 8, exactly as a real
@@ -343,6 +352,9 @@ impl GdkImport {
             }
         }
         let _ = shared.with(|space| space.unmap(sentinel.start));
+        if trace_enabled() {
+            eprintln!("[CRT] {} completed result={}", self.function, result_code);
+        }
         outcome?;
         if self.function == "_initterm_e" {
             state.registers[GuestState::RAX] = u64::from(result_code);
@@ -640,6 +652,13 @@ impl ThreadRuntime {
         memory: &mut dyn Memory,
         gdk: &Arc<Mutex<Gdk>>,
     ) -> Result<u64, CpuError> {
+        if trace_enabled() {
+            eprintln!(
+                "[THREAD] CreateThread requested start=0x{:x} parameter=0x{:x}",
+                arguments.get(2).copied().unwrap_or(0),
+                arguments.get(3).copied().unwrap_or(0)
+            );
+        }
         let start = arguments.get(2).copied().unwrap_or(0);
         if start == 0 {
             return Ok(0);
@@ -762,6 +781,9 @@ impl ThreadRuntime {
             .name(format!("guest-{id}"))
             .spawn(move || {
                 CURRENT_THREAD_ID.with(|current| current.set(id));
+                if trace_enabled() {
+                    eprintln!("[THREAD] worker {} scheduled", id);
+                }
                 let prepared = tls_layout.map(|layout| {
                     match shared_for_thread.with(|space| -> Result<_, String> {
                         let block = layout
@@ -843,6 +865,9 @@ impl ThreadRuntime {
                         let _ = space.unmap(block.start);
                     });
                 }
+                if trace_enabled() {
+                    eprintln!("[THREAD] worker {} exits: {:?}", id, outcome);
+                }
                 let _ = sender.send(outcome);
             });
 
@@ -865,6 +890,9 @@ impl ThreadRuntime {
                 join,
                 finished: false,
             });
+        if trace_enabled() {
+            eprintln!("[THREAD] guest thread {} created handle=0x{:x}", id, handle);
+        }
         Ok(handle)
     }
 
@@ -967,6 +995,14 @@ impl ThreadRuntime {
     }
 
     fn create_event(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        if trace_enabled() {
+            eprintln!(
+                "[EVENT] CreateEvent manual={} signaled={} handle base=0x{:x}",
+                arguments.get(1).copied().unwrap_or(0) != 0,
+                arguments.get(2).copied().unwrap_or(0) != 0,
+                self.next_event_handle.load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
         if arguments.get(3).copied().unwrap_or(0) != 0 {
             return Err(CpuError::Host(
                 "kernel32!CreateEventW: named events are not implemented".to_owned(),
@@ -983,10 +1019,16 @@ impl ThreadRuntime {
                 manual,
                 signaled,
             });
+        if trace_enabled() {
+            eprintln!("[EVENT] created handle=0x{:x} manual={} signaled={}", handle, manual, signaled);
+        }
         Ok(handle)
     }
 
     fn wait_event(&self, handle: u64, timeout: u32) -> Result<u64, CpuError> {
+        if trace_enabled() {
+            eprintln!("[WAIT] event handle=0x{:x} timeout={}", handle, timeout);
+        }
         let mut events = self
             .events
             .lock()
@@ -1004,6 +1046,9 @@ impl ThreadRuntime {
                 if !event.manual {
                     event.signaled = false;
                 }
+                if trace_enabled() {
+                    eprintln!("[WAIT] handle=0x{:x} result=WAIT_OBJECT_0", handle);
+                }
                 return Ok(WAIT_OBJECT_0);
             }
             let Some(deadline) = deadline else {
@@ -1015,6 +1060,9 @@ impl ThreadRuntime {
             };
             let now = std::time::Instant::now();
             if now >= deadline {
+                if trace_enabled() {
+                    eprintln!("[WAIT] handle=0x{:x} result=WAIT_TIMEOUT", handle);
+                }
                 return Ok(WAIT_TIMEOUT);
             }
             let (next, timed_out) = self
@@ -1023,6 +1071,9 @@ impl ThreadRuntime {
                 .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?;
             events = next;
             if timed_out.timed_out() && std::time::Instant::now() >= deadline {
+                if trace_enabled() {
+                    eprintln!("[WAIT] handle=0x{:x} result=WAIT_TIMEOUT", handle);
+                }
                 return Ok(WAIT_TIMEOUT);
             }
         }
@@ -1030,6 +1081,9 @@ impl ThreadRuntime {
 
     fn set_event(&self, arguments: &[u64]) -> Result<u64, CpuError> {
         let handle = arguments.first().copied().unwrap_or(0);
+        if trace_enabled() {
+            eprintln!("[EVENT] SetEvent handle=0x{:x}", handle);
+        }
         let mut events = self
             .events
             .lock()
@@ -1054,6 +1108,12 @@ impl ThreadRuntime {
         event.signaled = false;
         Ok(1)
     }
+}
+
+/// Optional, environment-controlled diagnostics for the real GTA VI trace. The output is concise
+/// and disabled unless `ARCANE_TRACE` is set, so normal tests and library callers see nothing.
+fn trace_enabled() -> bool {
+    std::env::var_os("ARCANE_TRACE").is_some()
 }
 
 /// Whether `function` is one of the kernel32 thread exports this runtime implements.
@@ -1803,4 +1863,32 @@ mod tests {
         assert!(calls[0].status.is_success());
         std::fs::remove_dir_all(folder).expect("cleanup");
     }
+
+    #[test]
+    fn a_worker_thread_can_signal_an_event_while_another_waits() {
+        use std::sync::Arc;
+        let runtime = Arc::new(ThreadRuntime::new(Arc::new(Vec::<Route>::new())));
+        let handle = runtime.create_event(&[0, 0, 0, 0]).expect("create event");
+        assert_ne!(handle, 0);
+        let worker_runtime = Arc::clone(&runtime);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            worker_runtime.set_event(&[handle]).expect("set event");
+        });
+        let result = runtime.wait_event(handle, 1_000).expect("wait event");
+        assert_eq!(result, WAIT_OBJECT_0);
+        worker.join().expect("worker");
+    }
+
+    #[test]
+    fn an_event_wait_times_out_when_no_signal_arrives() {
+        use std::sync::Arc;
+        let runtime = Arc::new(ThreadRuntime::new(Arc::new(Vec::<Route>::new())));
+        let handle = runtime.create_event(&[0, 0, 0, 0]).expect("create event");
+        let started = std::time::Instant::now();
+        let result = runtime.wait_event(handle, 25).expect("wait event");
+        assert_eq!(result, WAIT_TIMEOUT);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(20));
+    }
+
 }

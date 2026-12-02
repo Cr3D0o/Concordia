@@ -280,6 +280,9 @@ impl Gdk {
         function: &str,
         arguments: &[u64],
     ) -> Result<GdkCall, GdkError> {
+        if function == "RegOpenKeyW" {
+            eprintln!("[GDKCALL] module={} function={}", module, function);
+        }
         let module = normalize_module(module);
         if !is_gdk_module(&module) {
             return Err(GdkError::UnknownModule(module));
@@ -287,7 +290,9 @@ impl Gdk {
         let windows = crate::windows::call(memory, &module, function, arguments)?;
         let (value, status) = match windows {
             Some(call) => call,
-            None => match (module.as_str(), function) {
+            None => {
+                eprintln!("[GDKNONE] module={} function={}", module, function);
+                match (module.as_str(), function) {
                 (_, "__p__commode") => self.crt_global(memory, true)?,
                 (_, "__p__fmode") => self.crt_global(memory, false)?,
                 (_, "_register_onexit_function") => self.register_onexit(arguments),
@@ -298,7 +303,9 @@ impl Gdk {
                 (_, "EnterCriticalSection") => self.enter_critical_section(memory, arguments)?,
                 (_, "LeaveCriticalSection") => self.leave_critical_section(memory, arguments)?,
                 (_, "DeleteCriticalSection") => self.delete_critical_section(memory, arguments)?,
-                (_, "RegOpenKeyW") => self.reg_open_key(memory, arguments)?,
+                (_, "RegOpenKeyW") => { eprintln!("[ARM] RegOpenKeyW"); self.reg_open_key(memory, arguments)? }
+                (_, "RegQueryValueExW") => { eprintln!("[ARM] RegQueryValueExW"); self.reg_query_value(memory, arguments)? }
+                (_, "RegCloseKey") => { (0, GdkStatus::Success) }
                 ("xgameruntime", "XGameRuntimeInitialize") => {
                     self.initialized = true;
                     (0, GdkStatus::Success)
@@ -339,7 +346,8 @@ impl Gdk {
                     0,
                     GdkStatus::NotImplemented("export is not in the Elvora GDK table"),
                 ),
-            },
+            }
+        },
         };
         self.calls.push(CallRecord {
             module,
@@ -590,6 +598,28 @@ impl Gdk {
         Ok((0, GdkStatus::Success))
     }
 
+
+    fn reg_query_value(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const ERROR_FILE_NOT_FOUND: u64 = 2;
+        let _key = arguments.first().copied().unwrap_or(0);
+        let _value_name_ptr = arguments.get(1).copied().unwrap_or(0);
+        let data_pointer = arguments.get(4).copied().unwrap_or(0);
+        let size_pointer = arguments.get(5).copied().unwrap_or(0);
+        if size_pointer != 0 {
+            memory
+                .write(size_pointer, &0_u64.to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(size_pointer, 4))?;
+        }
+        if data_pointer != 0 {
+            // leave data untouched
+        }
+        Ok((ERROR_FILE_NOT_FOUND, GdkStatus::Success))
+    }
+
     /// The runtime exposes an empty virtual registry. Predefined hive handles are accepted, the
     /// requested key is recorded for diagnostics, and a missing key is reported as Windows does.
     fn reg_open_key(
@@ -611,15 +641,18 @@ impl Gdk {
         let hive = arguments.first().copied().unwrap_or(0);
         let subkey_pointer = arguments.get(1).copied().unwrap_or(0);
         let output_pointer = arguments.get(2).copied().unwrap_or(0);
-        if !PREDEFINED.contains(&hive) || subkey_pointer == 0 || output_pointer == 0 {
+        eprintln!("[REGENTRY] hive=0x{:x} subkey_ptr=0x{:x} out_ptr=0x{:x}", hive, subkey_pointer, output_pointer);
+        if !PREDEFINED.contains(&(hive as u32 as u64)) || subkey_pointer == 0 || output_pointer == 0 {
             return Ok((ERROR_INVALID_PARAMETER, GdkStatus::Success));
         }
         let subkey = read_wide_string(memory, subkey_pointer)?;
-        self.registry_requests.push((hive, subkey));
+        eprintln!("[REG] hive=0x{:x} subkey={}", hive, subkey);
+        self.registry_requests.push((hive, subkey.clone()));
+        let fake_handle = output_pointer.wrapping_add(0x1000);
         memory
-            .write(output_pointer, &0_u64.to_le_bytes())
+            .write(output_pointer, &fake_handle.to_le_bytes())
             .map_err(|_| GdkError::GuestMemory(output_pointer, 8))?;
-        Ok((ERROR_FILE_NOT_FOUND, GdkStatus::Success))
+        Ok((0, GdkStatus::Success))
     }
 
     pub fn registry_requests(&self) -> &[(u64, String)] {

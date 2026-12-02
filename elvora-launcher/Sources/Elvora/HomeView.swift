@@ -6,12 +6,13 @@ struct Backdrop: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.stillBackground) private var stillBackground
     @Environment(\.look) private var look
+    @Environment(\.themeTokens) private var tokens
 
     var body: some View {
         let preferences = model.preferences
         let paused = model.running != nil || !model.active || preferences.reducedMotion || model.powerDimmed
         ZStack {
-            if let design = model.activeDesign, let file = model.themes.file(design.background, of: design) {
+            if let design = model.displayedDesign, let file = model.themes.file(design.background, of: design) {
                 if design.backgroundIsVideo {
                     LoopingVideo(url: file, paused: paused)
                 } else {
@@ -30,7 +31,9 @@ struct Backdrop: View {
                 } else if let still = stillBackground {
                     Image(nsImage: still).resizable()
                 } else {
-                    ThemeBackground(theme: model.lookStyle, palette: model.activeDesign?.palette, paused: paused)
+                    ThemeBackground(theme: model.lookStyle, palette: model.displayedDesign?.palette, paused: paused,
+                                    speed: Float(model.appearance.background.animationSpeed * model.appearance.motion.background),
+                                    settings: model.appearance.background)
                 }
             }
             }
@@ -48,6 +51,16 @@ struct Backdrop: View {
                 }
                 .id(game.id)
                 .transition(.opacity)
+            }
+            // Whiteout is a bright environment: smoke the corners and the lower half so the
+            // launcher's white type keeps its contrast without pretending the theme is dark.
+            if tokens.isLight {
+                LinearGradient(stops: [.init(color: .black.opacity(0.72), location: 0),
+                                       .init(color: .black.opacity(0.28), location: 0.46),
+                                       .init(color: .clear, location: 0.78)],
+                               startPoint: .bottomLeading, endPoint: .topTrailing)
+                LinearGradient(stops: [.init(color: .black.opacity(0.28), location: 0), .init(color: .clear, location: 0.22)],
+                               startPoint: .top, endPoint: .bottom)
             }
         }
         .animation(Motion.fade, value: model.backdropGame?.id)
@@ -149,6 +162,7 @@ struct HomeView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
     @Environment(\.stillBackground) private var stillBackground
+    @Environment(\.themeTokens) private var tokens
     /// When the start animation (StartupIntro) began; nil when it is not playing.
     @State private var introStart: Date?
 
@@ -203,7 +217,7 @@ struct HomeView: View {
                         .introReveal(intro, span: StartupIntro.hero, slide: 0.06)
                         .transition(.opacity)
                         .padding(.horizontal, 72 * scale)
-                } else if let game = model.homePreviewGame {
+                } else if let game = model.homePreviewGame, tokens.showHeroInfo {
                     HeroInfo(game: game)
                         .introReveal(intro, span: StartupIntro.hero, slide: 0.06)
                         .id(game.id)
@@ -236,16 +250,17 @@ struct TopBar: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
     @Environment(\.look) private var look
+    @Environment(\.themeTokens) private var tokens
     @Namespace private var lens
 
     var body: some View {
         HStack(spacing: 22 * scale) {
             Text(T.text(.games))
                 .font(.display(24 * scale, .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(tokens.text)
                 .legible(14)
             if model.scanning {
-                ProgressView().controlSize(.small).tint(.white).scaleEffect(scale)
+                ProgressView().controlSize(.small).tint(tokens.text).scaleEffect(scale)
             }
             Spacer()
             if model.showsUpdateNotice {
@@ -265,7 +280,7 @@ struct TopBar: View {
             HStack(spacing: 10 * scale) {
                 let name = model.preferences.profileName
                 ProfileAvatar(url: nil, name: name, size: 36 * scale, glow: false, picture: model.profilePicture)
-                Text(name).font(.display(16 * scale, .medium)).foregroundStyle(.white.opacity(0.9)).legible(12)
+                Text(name).font(.display(16 * scale, .medium)).foregroundStyle(tokens.text.opacity(0.9)).legible(12)
             }
             // The pointer over it, a click, or the keys' focus: the other profiles in a list under it.
             .contentShape(Rectangle())
@@ -293,8 +308,8 @@ struct TopBar: View {
                     icon.foregroundStyle(focused ? Ice.ink : .white.opacity(0.92))
                         .modifier(ButtonGlass(shape: Circle(), focused: focused, lens: ("top-\(index)", lens)))
                 } else {
-                    icon.foregroundStyle(focused ? Color.black : .white.opacity(0.9))
-                        .background(Circle().fill(focused ? Color.white : Color.white.opacity(0.1)))
+                    icon.foregroundStyle(focused ? tokens.onAccent : tokens.text.opacity(0.9))
+                        .background(Circle().fill(focused ? tokens.selection : tokens.card))
                 }
             }
                 .overlay(Circle().strokeBorder(model.accent, lineWidth: 2.5 * scale).padding(-3 * scale).opacity(ring ? 1 : 0).animation(.easeOut(duration: 0.15), value: ring))
@@ -398,13 +413,15 @@ struct TileRow: View {
     var intro: Double = 1
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
+    @Environment(\.themeTokens) private var tokens
 
     var body: some View {
         let welcome = model.hasWelcomeTile
         let showing = welcome && model.welcomeShowing
-        let small = 118 * scale
-        let large = 176 * scale
-        let gap = 16 * scale
+        let tileScale = min(1.18, max(0.82, tokens.tileScale))
+        let small = 118 * scale * tileScale
+        let large = 176 * scale * tileScale
+        let gap = 16 * scale * tokens.spacing
         let label = 300 * scale
         let leading = 64 * scale
         let shift = welcome ? 1 : 0
@@ -421,7 +438,7 @@ struct TileRow: View {
                     if showing {
                         Text("Home")
                             .font(.display(18 * scale, .medium))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(tokens.text)
                             .legible(12)
                             .frame(width: label, height: large, alignment: .bottomLeading)
                             .offset(x: TileRow.labelStart(leading: leading + peek, large: large, gap: gap), y: 0)
@@ -445,11 +462,11 @@ struct TileRow: View {
                         .offset(x: x, y: 0)
                         .opacity(TileRow.opacity(offset: offset))
                         .hoverTick("tile-\(game.id)")
-                    if selected {
+                    if selected && tokens.showTitles {
                         HStack(spacing: 8 * scale) {
                             Text(game.name)
                                 .font(.display(18 * scale, .medium))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(tokens.text)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             StateLabel(state: model.state(of: game), game: game, iconOnly: true)
@@ -628,14 +645,15 @@ struct HeroInfo: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
     @Environment(\.look) private var look
+    @Environment(\.themeTokens) private var tokens
     @Namespace private var lens
 
     var body: some View {
         let state = model.state(of: game)
-        VStack(alignment: .leading, spacing: 22 * scale) {
+        VStack(alignment: .leading, spacing: 22 * scale * tokens.spacing) {
             Text(game.name)
-                .font(.display(58 * scale, .light))
-                .foregroundStyle(.white)
+                .font(.display(58 * scale * tokens.heroScale * tokens.titleScale, .light))
+                .foregroundStyle(tokens.text)
                 .lineLimit(2)
                 .minimumScaleFactor(0.6)
                 .shadow(color: .black.opacity(0.35), radius: 12)
@@ -709,17 +727,19 @@ struct HeroInfo: View {
             }
             .glassGroup(look, spacing: 12 * scale)
             .animation(Motion.layout, value: state)
-            HStack(spacing: 14 * scale) {
-                InfoCard(title: T.text(.status), symbol: "circle.dashed") { StateLabel(state: state, game: game) }
-                InfoCard(title: T.text(.size), symbol: "internaldrive") {
-                    Text((model.sizes[game.id] ?? -1).byteText).font(.display(17 * scale, .semibold)).foregroundStyle(.white)
+            if tokens.showMetadata {
+                HStack(spacing: 14 * scale * tokens.spacing) {
+                    InfoCard(title: T.text(.status), symbol: "circle.dashed") { StateLabel(state: state, game: game) }
+                    InfoCard(title: T.text(.size), symbol: "internaldrive") {
+                        Text((model.sizes[game.id] ?? -1).byteText).font(.display(17 * scale, .semibold)).foregroundStyle(.white)
+                    }
+                    InfoCard(title: T.text(.titleID), symbol: "number") {
+                        Text(game.titleID).font(.display(17 * scale, .semibold)).foregroundStyle(.white)
+                    }
+                    versionCard
+                    CommunityCard(game: game)
+                    if !game.addons.isEmpty { AddonsCard(addons: game.addons) }
                 }
-                InfoCard(title: T.text(.titleID), symbol: "number") {
-                    Text(game.titleID).font(.display(17 * scale, .semibold)).foregroundStyle(.white)
-                }
-                versionCard
-                CommunityCard(game: game)
-                if !game.addons.isEmpty { AddonsCard(addons: game.addons) }
             }
         }
         .onAppear { model.measureSelected() }
@@ -821,6 +841,7 @@ struct InfoCard<Content: View>: View {
     let symbol: String
     @ViewBuilder let content: () -> Content
     @Environment(\.scale) private var scale
+    @Environment(\.themeTokens) private var tokens
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10 * scale) {
@@ -828,7 +849,7 @@ struct InfoCard<Content: View>: View {
                 .font(.display(12 * scale, .semibold))
                 .textCase(.uppercase)
                 .tracking(0.6)
-                .foregroundStyle(.white.opacity(0.55))
+                .foregroundStyle(tokens.muted)
             content()
         }
         .padding(18 * scale)
@@ -870,6 +891,7 @@ struct LibraryGrid: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
     @Environment(\.previewRender) private var previewRender
+    @Environment(\.themeTokens) private var tokens
     static let columns = 6
 
     var body: some View {
@@ -899,13 +921,17 @@ struct LibraryGrid: View {
     }
 
     private var grid: some View {
-                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(196 * scale), spacing: 26 * scale), count: LibraryGrid.columns), alignment: .leading, spacing: 30 * scale) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(tileSize), spacing: 26 * scale * tokens.spacing), count: LibraryGrid.columns), alignment: .leading, spacing: 30 * scale * tokens.spacing) {
                         ForEach(Array(model.games.enumerated()), id: \.element.id) { index, game in
                             let focused = index == model.libraryIndex
                             VStack(alignment: .leading, spacing: 10 * scale) {
-                                GameTile(game: game, size: 196 * scale, focused: focused)
-                                Text(game.name).font(.display(15 * scale, focused ? .semibold : .regular)).foregroundStyle(.white.opacity(focused ? 1 : 0.75)).lineLimit(1)
-                                StateLabel(state: model.state(of: game), game: game).font(.display(12 * scale))
+                                GameTile(game: game, size: tileSize, focused: focused)
+                                if tokens.showTitles {
+                                    Text(game.name).font(.display(15 * scale * tokens.metadataScale, focused ? .semibold : .regular)).foregroundStyle(tokens.text.opacity(focused ? 1 : 0.75)).lineLimit(1)
+                                }
+                                if tokens.showMetadata {
+                                    StateLabel(state: model.state(of: game), game: game).font(.display(12 * scale * tokens.metadataScale))
+                                }
                             }
                             .id(game.id)
                             .hoverTick("library-\(game.id)")
@@ -914,6 +940,8 @@ struct LibraryGrid: View {
                     }
                     .padding(14 * scale)
     }
+
+    private var tileSize: CGFloat { 196 * scale * min(1.12, max(0.82, tokens.tileScale)) }
 }
 
 struct LogView: View {
@@ -1040,7 +1068,9 @@ extension AppModel {
                 return true
             }
             return panelCommand(command)
-        case .themes, .studio:
+        case .themes:
+            return themeGalleryCommand(command)
+        case .studio:
             if command == .options, runRowOption() { return true }
             if command == .back || command == .options {
                 backFromThemes()

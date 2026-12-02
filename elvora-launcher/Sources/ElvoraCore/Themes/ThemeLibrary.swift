@@ -38,7 +38,7 @@ public final class ThemeLibrary: @unchecked Sendable {
     /// background.<ext> or music.<ext>); files not given stay as they were.
     @discardableResult
     public func save(_ design: ThemeDesign, background: URL?, music: URL?) throws -> ThemeDesign {
-        var design = design
+        var design = design.normalized()
         design.id = Self.plainName(design.id) ?? UUID().uuidString.lowercased()
         let home = home(design.id)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -88,6 +88,7 @@ public final class ThemeLibrary: @unchecked Sendable {
             return url
         }
         let background = take(design.background), music = take(design.music)
+        design = design.normalized()
         design.background = nil
         design.music = nil
         try? FileManager.default.removeItem(at: home(design.id))

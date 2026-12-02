@@ -116,6 +116,8 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "LeaveCriticalSection"
                 | "DeleteCriticalSection"
                 | "RegOpenKeyW"
+                | "RegQueryValueExW"
+                | "RegCloseKey"
                 | "WaitForSingleObjectEx"
         )
 }
@@ -143,6 +145,8 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "strlen" => 1,
         "EnterCriticalSection" | "LeaveCriticalSection" | "DeleteCriticalSection" => 1,
         "RegOpenKeyW" => 3,
+        "RegQueryValueExW" => 6,
+        "RegCloseKey" => 1,
         "WaitForSingleObjectEx" => 3,
         "GetSystemTimeAsFileTime"
         | "GetSystemTime"

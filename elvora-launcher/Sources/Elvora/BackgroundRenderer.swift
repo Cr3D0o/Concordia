@@ -1,5 +1,26 @@
+import ElvoraCore
 import MetalKit
 import SwiftUI
+
+private func backgroundColour(_ hex: String?, fallback: SIMD3<Float>) -> SIMD3<Float> {
+    hex.flatMap(ThemeDesign.rgb) ?? fallback
+}
+
+private extension ThemeBackgroundKind {
+    /// How the shader treats the background independent of the theme family.
+    var shaderMode: Int {
+        switch self {
+        case .theme: return 0
+        case .solid: return 1
+        case .gradient: return 2
+        case .animatedGradient: return 3
+        case .atmosphere: return 4
+        case .aurora: return 5
+        case .particles: return 6
+        case .abstract: return 7
+        }
+    }
+}
 
 /// The themes' animated backgrounds, drawn by a fragment shader compiled at startup from the
 /// source below (no metal toolchain needed to build the launcher). It renders at half the
@@ -10,15 +31,17 @@ struct ThemeBackground: NSViewRepresentable {
     var palette: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)?
     var paused: Bool
     var speed: Float = 1
+    /// The recipe's background controls. nil keeps each look's original drawing.
+    var settings: ThemeBackgroundSettings? = nil
 
     func makeNSView(context: Context) -> BackgroundView {
         let view = BackgroundView()
-        view.configure(theme: theme, palette: palette, paused: paused, speed: speed)
+        view.configure(theme: theme, palette: palette, paused: paused, speed: speed, settings: settings)
         return view
     }
 
     func updateNSView(_ view: BackgroundView, context: Context) {
-        view.configure(theme: theme, palette: palette, paused: paused, speed: speed)
+        view.configure(theme: theme, palette: palette, paused: paused, speed: speed, settings: settings)
     }
 }
 
@@ -30,6 +53,12 @@ final class BackgroundView: MTKView, MTKViewDelegate {
         var size: SIMD2<Float>
         var time: Float
         var theme: Int32
+        var brightness: Float
+        var saturation: Float
+        var vignette: Float
+        var intensity: Float
+        var mode: Int32
+        var particles: Float
     }
 
     private var queue: MTLCommandQueue?
@@ -39,6 +68,7 @@ final class BackgroundView: MTKView, MTKViewDelegate {
     private var clock: Double = 0
     private var last = CACurrentMediaTime()
     private var palette: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>) = Theme.cosmic.palette
+    private var settings: ThemeBackgroundSettings?
     /// How many frames it has drawn (a paused background must have drawn one to show anything).
     private(set) var frames = 0
     /// The drawable's size when the last frame was drawn: a view that grew since shows that
@@ -72,13 +102,17 @@ final class BackgroundView: MTKView, MTKViewDelegate {
 
     required init(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func configure(theme: Theme, palette: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)? = nil, paused: Bool, speed: Float) {
+    func configure(theme: Theme, palette: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)? = nil, paused: Bool, speed: Float, settings: ThemeBackgroundSettings? = nil) {
         self.theme = theme
         let wanted = palette ?? theme.palette
         // A paused background shows the new theme and the new colors too.
         var changed = theme != shown
         if wanted != self.palette {
             self.palette = wanted
+            changed = true
+        }
+        if settings != self.settings {
+            self.settings = settings
             changed = true
         }
         self.speed = speed
@@ -123,7 +157,7 @@ final class BackgroundView: MTKView, MTKViewDelegate {
         last = now
         guard let pipeline, let queue, let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
               let commands = queue.makeCommandBuffer(), let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
-        var uniforms = Uniforms(deep: SIMD4(palette.0, 1), middle: SIMD4(palette.1, 1), bright: SIMD4(palette.2, 1), size: SIMD2(Float(drawableSize.width), Float(drawableSize.height)), time: Float(clock.truncatingRemainder(dividingBy: 3600)), theme: Int32(theme.rawValue))
+        var uniforms = Uniforms(deep: SIMD4(backgroundColour(settings?.topColor, fallback: palette.0), 1), middle: SIMD4(backgroundColour(settings?.bottomColor, fallback: palette.1), 1), bright: SIMD4(palette.2, 1), size: SIMD2(Float(drawableSize.width), Float(drawableSize.height)), time: Float(clock.truncatingRemainder(dividingBy: 3600)), theme: Int32(theme.shaderFamily), brightness: Float(settings?.brightness ?? 1), saturation: Float(settings?.saturation ?? 1), vignette: Float(settings?.vignette ?? (theme == .glass ? 0.30 : 0.45)), intensity: Float(settings?.intensity ?? 1), mode: Int32(settings?.kind.shaderMode ?? 0), particles: Float(settings?.particleDensity ?? 0.5))
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -137,7 +171,7 @@ final class BackgroundView: MTKView, MTKViewDelegate {
 
     /// The GPU time of one frame of a theme at a drawable size, averaged over `frames` (the
     /// preview renderer's bench).
-    static func gpuMilliseconds(theme: Theme, width: Int, height: Int, frames: Int) -> Double? {
+    static func gpuMilliseconds(theme: Theme, width: Int, height: Int, frames: Int, settings: ThemeBackgroundSettings? = nil) -> Double? {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
               let library = try? device.makeLibrary(source: shader, options: nil) else { return nil }
         let descriptor = MTLRenderPipelineDescriptor()
@@ -158,7 +192,7 @@ final class BackgroundView: MTKView, MTKViewDelegate {
             pass.colorAttachments[0].storeAction = .store
             guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return nil }
             let palette = theme.palette
-            var uniforms = Uniforms(deep: SIMD4(palette.0, 1), middle: SIMD4(palette.1, 1), bright: SIMD4(palette.2, 1), size: SIMD2(Float(width), Float(height)), time: 200 + Float(frame) / 60, theme: Int32(theme.rawValue))
+            var uniforms = Uniforms(deep: SIMD4(backgroundColour(settings?.topColor, fallback: palette.0), 1), middle: SIMD4(backgroundColour(settings?.bottomColor, fallback: palette.1), 1), bright: SIMD4(palette.2, 1), size: SIMD2(Float(width), Float(height)), time: 200 + Float(frame) / 60, theme: Int32(theme.shaderFamily), brightness: Float(settings?.brightness ?? 1), saturation: Float(settings?.saturation ?? 1), vignette: Float(settings?.vignette ?? 0.45), intensity: Float(settings?.intensity ?? 1), mode: Int32(settings?.kind.shaderMode ?? 0), particles: Float(settings?.particleDensity ?? 0.5))
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -172,7 +206,7 @@ final class BackgroundView: MTKView, MTKViewDelegate {
     }
 
     /// One frame of a theme, drawn offscreen.
-    static func still(theme: Theme, palette custom: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)? = nil, width: Int, height: Int, time: Float) -> NSImage? {
+    static func still(theme: Theme, palette custom: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)? = nil, width: Int, height: Int, time: Float, settings: ThemeBackgroundSettings? = nil) -> NSImage? {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
               let library = try? device.makeLibrary(source: shader, options: nil) else { return nil }
         let descriptor = MTLRenderPipelineDescriptor()
@@ -190,7 +224,7 @@ final class BackgroundView: MTKView, MTKViewDelegate {
         pass.colorAttachments[0].storeAction = .store
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return nil }
         let palette = custom ?? theme.palette
-        var uniforms = Uniforms(deep: SIMD4(palette.0, 1), middle: SIMD4(palette.1, 1), bright: SIMD4(palette.2, 1), size: SIMD2(Float(width), Float(height)), time: time, theme: Int32(theme.rawValue))
+        var uniforms = Uniforms(deep: SIMD4(backgroundColour(settings?.topColor, fallback: palette.0), 1), middle: SIMD4(backgroundColour(settings?.bottomColor, fallback: palette.1), 1), bright: SIMD4(palette.2, 1), size: SIMD2(Float(width), Float(height)), time: time, theme: Int32(theme.shaderFamily), brightness: Float(settings?.brightness ?? 1), saturation: Float(settings?.saturation ?? 1), vignette: Float(settings?.vignette ?? 0.45), intensity: Float(settings?.intensity ?? 1), mode: Int32(settings?.kind.shaderMode ?? 0), particles: Float(settings?.particleDensity ?? 0.5))
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -209,7 +243,7 @@ final class BackgroundView: MTKView, MTKViewDelegate {
     using namespace metal;
 
     struct Varyings { float4 position [[position]]; float2 uv; };
-    struct Uniforms { float4 deep; float4 middle; float4 bright; float2 size; float time; int theme; };
+    struct Uniforms { float4 deep; float4 middle; float4 bright; float2 size; float time; int theme; float brightness; float saturation; float vignette; float intensity; int mode; float particles; };
 
     vertex Varyings background_vertex(uint id [[vertex_id]]) {
         float2 corner = float2((id << 1) & 2, id & 2);
@@ -362,13 +396,90 @@ final class BackgroundView: MTKView, MTKViewDelegate {
         return color;
     }
 
+    // A wet street at night: a low horizon, perspective lines, and two restrained neon signs.
+    float3 neon(float2 uv, float aspect, float time, constant Uniforms& u) {
+        float2 p = float2(uv.x * aspect, uv.y);
+        float3 color = mix(u.middle.rgb * 0.55, u.deep.rgb, smoothstep(0.0, 0.85, uv.y));
+        float horizon = 0.72;
+        for (int line = 0; line < 14; line++) {
+            float x = (float(line) - 6.5) / 6.5;
+            float spread = (uv.y - horizon);
+            float street = smoothstep(0.015, 0.0, abs(uv.x - 0.5 - x * spread * 1.4));
+            color += u.bright.rgb * street * smoothstep(0.0, 0.24, spread) * 0.09;
+        }
+        for (int row = 0; row < 7; row++) {
+            float y = horizon + pow(float(row) / 7.0, 1.8) * 0.3;
+            color += u.bright.rgb * smoothstep(0.003, 0.0, abs(uv.y - y)) * 0.055;
+        }
+        color += u.bright.rgb * 0.32 * exp(-abs(uv.y - horizon) * 10.0) * (0.8 + 0.2 * sin(time * 0.2));
+        float2 sign = float2(0.78 * aspect, 0.23);
+        color += float3(1.0, 0.14, 0.52) * 0.34 * exp(-dot(p - sign, p - sign) / 0.018);
+        color += float3(0.0, 0.9, 1.0) * 0.22 * exp(-dot(p - float2(0.18 * aspect, 0.3), p - float2(0.18 * aspect, 0.3)) / 0.012);
+        return color;
+    }
+
+    // Deep water: broad, slow bands and a cool caustic near the horizon.
+    float3 ocean(float2 uv, float aspect, float time, constant Uniforms& u) {
+        float2 p = float2(uv.x * aspect, uv.y);
+        float3 color = mix(u.middle.rgb * 0.38, u.deep.rgb, smoothstep(0.0, 1.0, uv.y));
+        for (int wave = 0; wave < 7; wave++) {
+            float w = float(wave);
+            float crest = 0.32 + 0.06 * w + 0.035 * sin(p.x * (1.2 + 0.18 * w) + time * (0.035 + 0.01 * w) + w * 1.7);
+            float band = exp(-pow((uv.y - crest) * (10.0 + 2.0 * w), 2.0));
+            color += mix(u.bright.rgb, float3(0.25, 0.70, 0.78), 0.35) * band * (0.085 - 0.008 * w);
+        }
+        color += u.bright.rgb * 0.18 * exp(-2.4 * length(float2((uv.x - 0.7) * aspect, uv.y + 0.25)));
+        float caustic = noise(float2(p.x * 9.0 + time * 0.03, p.y * 5.0 - time * 0.02));
+        color += float3(0.35, 0.85, 0.88) * pow(caustic, 5.0) * 0.08 * smoothstep(0.95, 0.2, uv.y);
+        return color;
+    }
+
+    // A quiet command surface: fine grid, a scan line, and amber marks that never shout.
+    float3 tactical(float2 uv, float aspect, float time, constant Uniforms& u) {
+        float2 p = float2(uv.x * aspect, uv.y);
+        float3 color = mix(u.middle.rgb * 0.62, u.deep.rgb, smoothstep(0.0, 1.0, uv.y));
+        float grid = smoothstep(0.02, 0.0, abs(fract(p.x * 9.0) - 0.5) - 0.47);
+        float gridY = smoothstep(0.02, 0.0, abs(fract(p.y * 9.0) - 0.5) - 0.47);
+        color += u.bright.rgb * (grid + gridY) * 0.025;
+        float sweep = smoothstep(0.012, 0.0, abs(uv.y - fract(time * 0.018) * 1.2));
+        color += float3(0.95, 0.66, 0.25) * sweep * 0.05;
+        color += float3(0.95, 0.66, 0.25) * 0.18 * smoothstep(0.08, 0.0, length(float2(uv.x - 0.82, uv.y - 0.22))) * 0.45;
+        return color;
+    }
+
+    // Whiteout: a bright, soft snowfield with cool shadows, not an inverted dark theme.
+    float3 whiteout(float2 uv, float aspect, float time, constant Uniforms& u) {
+        float2 p = float2(uv.x * aspect, uv.y);
+        float3 color = mix(u.middle.rgb, u.deep.rgb, smoothstep(0.0, 1.0, uv.y * 0.85 + 0.1));
+        color += float3(1.0) * 0.06 * fbm(p * 1.5 + 4.0);
+        color += u.bright.rgb * 0.045 * exp(-2.0 * length(float2((uv.x - 0.74) * aspect, uv.y + 0.2)));
+        color *= 0.96 + 0.04 * sin(time * 0.02 + uv.y * 3.0);
+        return color;
+    }
+
     fragment float4 background_fragment(Varyings in [[stage_in]], constant Uniforms& u [[buffer(0)]]) {
         float aspect = u.size.x / max(u.size.y, 1.0);
         float2 uv = in.uv;
         float time = u.time;
-        float3 color = u.theme == 1 ? aurora(uv, aspect, time, u) : u.theme == 2 ? sunset(uv, aspect, time, u) : u.theme == 3 ? glass(uv, aspect, time, u, in.position.xy) : cosmic(uv, aspect, time, u);
+        float3 color = u.mode == 1 ? mix(u.deep.rgb, u.middle.rgb, uv.y)
+            : u.mode == 2 ? mix(u.deep.rgb, u.middle.rgb, uv.y) + u.bright.rgb * 0.16 * exp(-distance(uv, float2(0.7, 0.2)) * 3.0)
+            : u.mode == 3 ? mix(u.deep.rgb, u.middle.rgb, uv.y + 0.03 * sin(time * 0.15 + uv.x * 4.0)) + u.bright.rgb * 0.12 * exp(-distance(uv, float2(0.7, 0.2)) * 3.0)
+            : u.mode == 5 ? aurora(uv, aspect, time, u)
+            : u.mode == 6 ? cosmic(uv, aspect, time, u) + u.bright.rgb * 0.18 * bokeh(float2(uv.x * aspect, uv.y), time * 0.6, 9.0, 0.009, 9.0) * u.particles
+            : u.mode == 7 ? glass(uv, aspect, time, u, in.position.xy)
+            : u.theme == 4 ? neon(uv, aspect, time, u)
+            : u.theme == 5 ? ocean(uv, aspect, time, u)
+            : u.theme == 6 ? tactical(uv, aspect, time, u)
+            : u.theme == 7 ? whiteout(uv, aspect, time, u)
+            : u.theme == 1 ? aurora(uv, aspect, time, u)
+            : u.theme == 2 ? sunset(uv, aspect, time, u)
+            : u.theme == 3 ? glass(uv, aspect, time, u, in.position.xy)
+            : cosmic(uv, aspect, time, u);
         float2 centered = (uv - 0.5) * float2(aspect, 1.0);
-        color *= 1.0 - (u.theme == 3 ? 0.3 : 0.45) * smoothstep(0.35, 1.25, length(centered));
+        color *= 1.0 - u.vignette * smoothstep(0.35, 1.25, length(centered));
+        color = mix(float3(dot(color, float3(0.2126, 0.7152, 0.0722))), color, u.saturation);
+        color *= u.brightness;
+        color = mix(color, color * 1.08, u.intensity * 0.5);
         color = color / (1.0 + color * 0.35);
         color += (hash(in.position.xy + fract(time) * 91.0) - 0.5) / 255.0 * 2.0;
         return float4(color, 1.0);

@@ -10,10 +10,11 @@ final class LookStyleTests: XCTestCase {
 
     /// Preferences and theme files hold the look by number: the old ones keep theirs, Glass is 3.
     func testNumbersStayPut() {
-        XCTAssertEqual(LookStyle.allCases.map(\.rawValue), [0, 1, 2, 3])
+        XCTAssertEqual(LookStyle.allCases.map(\.rawValue), Array(0...15))
         XCTAssertEqual(LookStyle.cosmic.rawValue, 0)
         XCTAssertEqual(LookStyle.sunset.rawValue, 2)
         XCTAssertEqual(LookStyle.glass.rawValue, 3)
+        XCTAssertEqual(LookStyle.arctic.rawValue, 15)
         XCTAssertEqual(LookStyle.allCases.filter(\.isGlass), [.glass])
     }
 
@@ -25,7 +26,7 @@ final class LookStyleTests: XCTestCase {
 
     /// A number from a newer launcher is Cosmic, and the rest of the settings are kept.
     func testAnUnknownLookIsCosmicNotLostSettings() throws {
-        let saved = try JSONDecoder().decode(Saved.self, from: Data(#"{"theme":42,"name":"Robin"}"#.utf8))
+        let saved = try JSONDecoder().decode(Saved.self, from: Data(##"{"theme":42,"name":"Robin"}"##.utf8))
         XCTAssertEqual(saved, Saved(theme: .cosmic, name: "Robin"))
         XCTAssertEqual(LookStyle.style(-1), .cosmic)
         XCTAssertEqual(LookStyle.style(3), .glass)
@@ -53,6 +54,73 @@ final class LookStyleTests: XCTestCase {
         XCTAssertEqual(GlassRendering.choose(reduceTransparency: false, liquidAvailable: true, offscreen: true), .frosted)
         XCTAssertEqual(GlassRendering.choose(reduceTransparency: true, liquidAvailable: true, offscreen: false), .solid)
         XCTAssertEqual(GlassRendering.choose(reduceTransparency: true, liquidAvailable: false, offscreen: true), .solid)
+    }
+
+    // MARK: The appearance recipe
+
+    /// A theme file written before recipes existed keeps its five colours and gains sensible,
+    /// theme-matched component tokens rather than a blue default from another theme.
+    func testAnOldThemeFileGainsThemeMatchedDefaults() throws {
+        let old = Data(##"{"id":"old","name":"Old","author":"Robin","version":1,"style":1,"deep":"#00120E","middle":"#063D33","bright":"#B8FFE8","accent":"#65F2C4"}"##.utf8)
+        let design = try JSONDecoder().decode(ThemeDesign.self, from: old)
+        XCTAssertNil(design.appearance)
+        let appearance = design.resolvedAppearance
+        XCTAssertEqual(appearance.colors.accentMode, .theme)
+        XCTAssertEqual(appearance.surfaces.style, .soft)
+        XCTAssertEqual(appearance.background.kind, .theme)
+        XCTAssertTrue(ThemeDesign.validHex(appearance.colors.text))
+        XCTAssertGreaterThanOrEqual(appearance.surfaces.borderWidth, 0)
+    }
+
+    /// Hostile numbers and colours are clamped or replaced; no NaN, infinity, path or command
+    /// survives into the renderer.
+    func testARecipeIsValidatedAndClamped() {
+        var design = ThemeDesign(name: "Test", author: "QA", style: 15, deep: "not a colour", middle: "#000000", bright: "#FFFFFF", accent: "#00FFAA")
+        let hostile = ThemeAppearance(
+            version: 99,
+            colors: ThemeColors(secondaryAccent: "../../etc/passwd", surface: "#000000", card: "#111111", border: "zzzzzz",
+                                text: "#FFFFFF", muted: "#888888", glow: "#00FFAA", selection: "#FFFFFF", accentMode: .gradient),
+            background: ThemeBackgroundSettings(kind: .abstract, brightness: .infinity, saturation: -10, blur: 999,
+                                                opacity: -1, animationSpeed: 999, intensity: .nan, vignette: 20,
+                                                gradientAngle: -720, particleDensity: 8, contrastOverlay: 4),
+            effects: ThemeEffectSettings(preset: .expressive, glow: 8, blur: -2, transparency: 3, shadow: .infinity, border: 9, depth: -4),
+            surfaces: ThemeSurfaceSettings(style: .outlined, cornerRadius: 800, panelOpacity: -3, cardOpacity: 4,
+                                           borderWidth: 99, borderOpacity: 8, shadow: -1),
+            layout: ThemeLayoutSettings(density: .spacious, tileScale: 99, spacing: -2, heroScale: 50, metadata: true, titles: true, heroInfo: true),
+            typography: ThemeTypographySettings(scale: 9, titleScale: -2, metadataScale: 50, face: .rounded, weight: .semibold, contrast: 20),
+            motion: ThemeMotionSettings(preset: .fluid, enabled: true, intensity: 99, speed: -1, hover: 20, background: 9))
+        design.appearance = hostile
+        let clean = design.normalized()
+        let a = clean.resolvedAppearance
+        XCTAssertEqual(a.version, ThemeDesign.currentVersion)
+        XCTAssertTrue(ThemeDesign.validHex(a.colors.secondaryAccent))
+        XCTAssertTrue(ThemeDesign.validHex(a.colors.border))
+        XCTAssertTrue(a.background.brightness.isFinite)
+        XCTAssertTrue(a.background.intensity.isFinite)
+        XCTAssertTrue((0.4...1.6).contains(a.background.brightness))
+        XCTAssertEqual(a.background.blur, 30)
+        XCTAssertEqual(a.surfaces.cornerRadius, 32)
+        XCTAssertEqual(a.surfaces.borderWidth, 3)
+        XCTAssertEqual(a.layout.tileScale, 1.35)
+        XCTAssertEqual(a.layout.spacing, 0.75)
+        XCTAssertEqual(a.typography.scale, 1.3)
+        XCTAssertEqual(a.typography.titleScale, 0.85)
+        XCTAssertEqual(a.motion.intensity, 1.5)
+        XCTAssertEqual(clean.style, LookStyle.arctic.rawValue)
+    }
+
+    func testEveryBuiltInHasADistinctPaletteAndReadableSurfaceText() {
+        var seen: Set<String> = []
+        for style in LookStyle.allCases {
+            let appearance = ThemeAppearance.defaults(for: style)
+            let (deep, middle, bright) = style.palette
+            let key = [ThemeDesign.hex(deep), ThemeDesign.hex(middle), ThemeDesign.hex(bright)].joined()
+            XCTAssertTrue(seen.insert(key).inserted, "duplicate palette for \(style)")
+            let text = ThemeDesign.rgb(appearance.colors.text)!
+            let surface = ThemeDesign.rgb(appearance.colors.surface)!
+            XCTAssertGreaterThanOrEqual(ThemeDesign.contrast(text, surface), 4.5, "text on \(style)'s surface")
+            XCTAssertGreaterThanOrEqual(ThemeDesign.contrast(bright, deep), 3, "accent on \(style)'s backdrop")
+        }
     }
 
     // MARK: Contrast (WCAG 2.1 AA: 4.5:1 for text, 3:1 for large text)

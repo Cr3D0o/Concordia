@@ -12,6 +12,18 @@ extension LookStyle {
         case .aurora: return T.text(.themeAurora)
         case .sunset: return T.text(.themeSunset)
         case .glass: return T.text(.themeGlass)
+        case .obsidian: return T.text(.themeObsidian)
+        case .neonTokyo: return T.text(.themeNeonTokyo)
+        case .deepOcean: return T.text(.themeDeepOcean)
+        case .ember: return T.text(.themeEmber)
+        case .phantom: return T.text(.themePhantom)
+        case .tactical: return T.text(.themeTactical)
+        case .nordic: return T.text(.themeNordic)
+        case .whiteout: return T.text(.themeWhiteout)
+        case .synthwave: return T.text(.themeSynthwave)
+        case .carbon: return T.text(.themeCarbon)
+        case .crimson: return T.text(.themeCrimson)
+        case .arctic: return T.text(.themeArctic)
         }
     }
 
@@ -21,6 +33,18 @@ extension LookStyle {
         case .aurora: return .mint
         case .sunset: return .coral
         case .glass: return .ice
+        case .obsidian: return .white
+        case .neonTokyo: return .ice
+        case .deepOcean: return .ice
+        case .ember: return .gold
+        case .phantom: return .violet
+        case .tactical: return .gold
+        case .nordic: return .ice
+        case .whiteout: return .blue
+        case .synthwave: return .violet
+        case .carbon: return .white
+        case .crimson: return .coral
+        case .arctic: return .ice
         }
     }
 

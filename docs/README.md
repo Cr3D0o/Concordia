@@ -11,6 +11,7 @@ covers the project overview and build steps.
 | [elvora-memory-review.md](elvora-memory-review.md) | Memory architecture investigation, option scores, the retain-and-harden decision and its evidence |
 | [findings-macos-address-space.md](findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS, with the experiments run |
 | [launcher-fixes.md](launcher-fixes.md) | Three launcher fixes, with their tests |
+| [theme-system.md](theme-system.md) | Theme model, appearance recipes, gallery previews, Studio, presets, persistence and accessibility |
 | [elvora-overhaul-scorecard-2026-12.md](elvora-overhaul-scorecard-2026-12.md) | Compatibility scorecard and the work still outstanding |
 
 The engine and Xbox documentation lives with the launcher's Rust workspace:

@@ -76,16 +76,17 @@ private struct ThemeStep: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scale) private var scale
     @Environment(\.themeStills) private var stills
-    /// Four themes fit where three did.
-    private var cardWidth: CGFloat { Theme.allCases.count > 3 ? 300 : 330 }
+    /// The collection is a curated wall now: eight columns, two rows, all visible at once.
+    private var cardWidth: CGFloat { Theme.allCases.count > 4 ? 150 : 330 }
+    private var columns: [GridItem] { Array(repeating: GridItem(.fixed(cardWidth * scale), spacing: 16 * scale), count: Theme.allCases.count > 4 ? 8 : Theme.allCases.count) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 46 * scale) {
             StepTitle(title: T.text(.chooseTheme), subtitle: T.text(.chooseThemeSubtitle))
-            HStack(spacing: 26 * scale) {
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 18 * scale) {
                 ForEach(Theme.allCases) { theme in
                     let focused = model.onboardingChoice == theme.rawValue
-                    VStack(alignment: .leading, spacing: 14 * scale) {
+                    VStack(alignment: .leading, spacing: 8 * scale) {
                         Group {
                             if let still = stills[theme] {
                                 Image(nsImage: still).resizable().aspectRatio(contentMode: .fill)
@@ -96,12 +97,12 @@ private struct ThemeStep: View {
                             }
                         }
                             .frame(width: cardWidth * scale, height: cardWidth * 0.5636 * scale)
-                            .clipShape(RoundedRectangle(cornerRadius: 18 * scale, style: .continuous))
-                            .focusRing(focused, radius: 18 * scale)
+                            .clipShape(RoundedRectangle(cornerRadius: 12 * scale, style: .continuous))
+                            .focusRing(focused, radius: 12 * scale, width: 2)
                         HStack {
-                            Text(theme.title).font(.display(22 * scale, focused ? .semibold : .regular)).foregroundStyle(.white)
+                            Text(theme.title).font(.display(14 * scale, focused ? .semibold : .regular)).foregroundStyle(.white).lineLimit(1)
                             Spacer()
-                            Circle().fill(theme.defaultAccent.color).frame(width: 12 * scale, height: 12 * scale)
+                            Circle().fill(theme.defaultAccent.color).frame(width: 8 * scale, height: 8 * scale)
                         }
                     }
                     .frame(width: cardWidth * scale)

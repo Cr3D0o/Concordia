@@ -1,13 +1,26 @@
 import Foundation
 
 /// The built-in looks, each an animated background with the colors the interface draws over it.
-/// Saved by number (preferences, theme files), so a new look only ever goes at the end.
+/// Saved by number (preferences, theme files), so a new look only ever goes at the end. The
+/// first four keep their historic numbers: 0 Cosmic, 1 Aurora, 2 Sunset, 3 Glass.
 public enum LookStyle: Int, CaseIterable, Identifiable, Sendable, Codable {
     case cosmic
     case aurora
     case sunset
     /// Frosted ice: the background and the game's key art seen through layers of glass.
     case glass
+    case obsidian
+    case neonTokyo
+    case deepOcean
+    case ember
+    case phantom
+    case tactical
+    case nordic
+    case whiteout
+    case synthwave
+    case carbon
+    case crimson
+    case arctic
 
     public var id: Int { rawValue }
 
@@ -28,11 +41,41 @@ public enum LookStyle: Int, CaseIterable, Identifiable, Sendable, Codable {
         case .aurora: return (SIMD3(0.006, 0.030, 0.045), SIMD3(0.020, 0.300, 0.300), SIMD3(0.560, 1.000, 0.780))
         case .sunset: return (SIMD3(0.060, 0.010, 0.040), SIMD3(0.520, 0.110, 0.220), SIMD3(1.000, 0.640, 0.330))
         case .glass: return (SIMD3(0.016, 0.063, 0.110), SIMD3(0.110, 0.310, 0.450), SIMD3(0.812, 0.937, 1.000))
+        case .obsidian: return (SIMD3(0.010, 0.011, 0.013), SIMD3(0.040, 0.043, 0.048), SIMD3(0.930, 0.936, 0.946))
+        case .neonTokyo: return (SIMD3(0.010, 0.014, 0.030), SIMD3(0.080, 0.018, 0.120), SIMD3(0.000, 0.910, 1.000))
+        case .deepOcean: return (SIMD3(0.004, 0.025, 0.055), SIMD3(0.025, 0.165, 0.260), SIMD3(0.500, 0.890, 1.000))
+        case .ember: return (SIMD3(0.035, 0.024, 0.018), SIMD3(0.210, 0.085, 0.030), SIMD3(1.000, 0.610, 0.300))
+        case .phantom: return (SIMD3(0.030, 0.016, 0.055), SIMD3(0.135, 0.060, 0.240), SIMD3(0.800, 0.610, 1.000))
+        case .tactical: return (SIMD3(0.022, 0.030, 0.024), SIMD3(0.090, 0.120, 0.085), SIMD3(0.760, 0.670, 0.450))
+        case .nordic: return (SIMD3(0.040, 0.060, 0.080), SIMD3(0.150, 0.230, 0.300), SIMD3(0.850, 0.940, 1.000))
+        case .whiteout: return (SIMD3(0.830, 0.810, 0.760), SIMD3(0.950, 0.930, 0.890), SIMD3(0.120, 0.170, 0.300))
+        case .synthwave: return (SIMD3(0.040, 0.008, 0.070), SIMD3(0.200, 0.030, 0.250), SIMD3(1.000, 0.300, 0.580))
+        case .carbon: return (SIMD3(0.018, 0.020, 0.022), SIMD3(0.090, 0.095, 0.100), SIMD3(0.640, 0.680, 0.720))
+        case .crimson: return (SIMD3(0.026, 0.008, 0.012), SIMD3(0.160, 0.020, 0.035), SIMD3(1.000, 0.330, 0.360))
+        case .arctic: return (SIMD3(0.018, 0.050, 0.075), SIMD3(0.055, 0.170, 0.230), SIMD3(0.660, 0.950, 1.000))
         }
     }
 
     /// Surfaces are layered glass rather than dark panels.
     public var isGlass: Bool { self == .glass }
+
+    /// The light theme uses dark ink on its surfaces. The rest are dark-panel themes.
+    public var isLight: Bool { self == .whiteout }
+
+    /// The shader family: the first four are the original Cosmic, Aurora, Sunset and Glass
+    /// shaders; newer looks use one of six cohesive families instead of unrelated effects.
+    public var shaderFamily: Int {
+        switch self {
+        case .cosmic, .obsidian, .carbon, .crimson, .phantom: return 0
+        case .aurora, .nordic, .arctic: return 1
+        case .sunset, .ember: return 2
+        case .glass: return 3
+        case .neonTokyo, .synthwave: return 4
+        case .deepOcean: return 5
+        case .tactical: return 6
+        case .whiteout: return 7
+        }
+    }
 }
 
 /// How the Glass look draws its surfaces here and now.

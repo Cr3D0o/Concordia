@@ -417,6 +417,7 @@ final class AppModel: ObservableObject {
             if overlay != nil, starting == nil { dropCover() }
             // The controller test takes the pads' buttons: only PS acts while it is open.
             Input.shared.testing = overlay == .controllerTest
+            if overlay != .themes { themePreview = nil }
         }
     }
     @Published var panelCategory = 0
@@ -1212,7 +1213,8 @@ final class AppModel: ObservableObject {
         ThemeMusic.shared.play(quiet ? nil : homePreviewGame, fallback: quiet ? nil : menuMusic)
     }
 
-    var accent: Color { activeDesign.map { Color(rgb: $0.accentRGB) } ?? preferences.accentColor }
+    var accent: Color { displayedDesign.map { Color(rgb: $0.accentRGB) } ?? preferences.accentColor }
+    var secondaryAccent: Color { displayedDesign.map { Color(rgb: $0.secondaryAccentRGB) } ?? accent }
 
     // MARK: Elvora
 
@@ -1417,12 +1419,45 @@ final class AppModel: ObservableObject {
     /// The themes on this Mac, made here or installed.
     @Published var designs: [ThemeDesign] = []
     @Published var hub = HubState.idle
+    /// Studio recipes the user saved: apply one without replacing the theme's palette.
+    @Published var savedPresets: [SavedThemePreset] = SavedThemePresetStore.load()
 
     /// The theme in use, when it is a made or installed one.
     var activeDesign: ThemeDesign? { preferences.customTheme.flatMap { id in designs.first { $0.id == id } } }
 
+    /// A theme the gallery is trying, without saving it. The home screen behind the gallery and
+    /// the gallery's own swatches both read this, so a preview is the real thing.
+    @Published var themePreview: ThemePreview?
+
+    enum ThemePreview: Equatable {
+        case builtin(Theme)
+        case design(ThemeDesign)
+    }
+
+    /// The theme being drawn: a gallery preview, else the saved custom theme.
+    var displayedDesign: ThemeDesign? {
+        if case .design(let design) = themePreview { return design }
+        if case .builtin(let theme) = themePreview { return theme.previewDesign }
+        return activeDesign
+    }
+
+    /// The built-in look behind the interface: a preview's, else the saved theme's.
+    var displayedStyle: Theme {
+        switch themePreview {
+        case .builtin(let theme): return theme
+        case .design(let design): return Theme(rawValue: design.style) ?? .cosmic
+        case nil: return activeDesign.flatMap { Theme(rawValue: $0.style) } ?? preferences.theme
+        }
+    }
+
+    /// The complete component recipe in use, including a gallery preview.
+    var appearance: ThemeAppearance {
+        if let design = displayedDesign { return design.resolvedAppearance }
+        return .defaults(for: displayedStyle)
+    }
+
     /// The animated background drawn: the made theme's, else the built-in theme.
-    var lookStyle: Theme { activeDesign.flatMap { Theme(rawValue: $0.style) } ?? preferences.theme }
+    var lookStyle: Theme { displayedStyle }
     /// The games folders, in order.
     var libraryRoots: [URL] { preferences.libraryFolders.map { URL(fileURLWithPath: $0) } }
 

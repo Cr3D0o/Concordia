@@ -207,6 +207,7 @@ struct ConsoleButton: View {
     let action: () -> Void
     @Environment(\.scale) private var scale
     @Environment(\.look) private var look
+    @Environment(\.themeTokens) private var tokens
     @State private var hovering = false
 
     var body: some View {
@@ -227,10 +228,10 @@ struct ConsoleButton: View {
                     .contentShape(Rectangle())
             } else {
                 label
-                    .foregroundStyle(focused ? Color.black : (destructive ? Color(red: 1, green: 0.55, blue: 0.5) : .white))
-                    .background(shape.fill(focused ? Color.white : Color.white.opacity(prominent ? 0.2 : (hovering ? 0.16 : 0.1))))
-                    .overlay(shape.strokeBorder(Color.white.opacity(focused ? 0 : 0.12), lineWidth: 1))
-                    .shadow(color: .white.opacity(focused ? 0.28 : 0), radius: 18 * scale)
+                    .foregroundStyle(focused ? tokens.onAccent : (destructive ? Color(red: 1, green: 0.55, blue: 0.5) : tokens.text))
+                    .background(shape.fill(focused ? tokens.selection : tokens.card.opacity(prominent ? 1.25 : (hovering ? 1.08 : 0.78))))
+                    .overlay(shape.strokeBorder(focused ? .clear : tokens.border, lineWidth: tokens.borderWidth))
+                    .shadow(color: tokens.glow.opacity(focused ? tokens.glowIntensity * 0.55 : 0), radius: 18 * scale)
                     .scaleEffect(focused ? 1.05 : 1)
                     .contentShape(Rectangle())
             }
