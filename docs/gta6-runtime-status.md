@@ -25,8 +25,10 @@ cargo test -p arcane-xbox --lib
 cargo test -p xbox-detect --lib
 ```
 
-Use a bounded process timeout when reproducing the execution trace. The current trace reaches a
-guest CRT lock/event wait that has no producer thread and therefore does not terminate on its own.
+Use a bounded process timeout when reproducing the execution trace. With the ConsoleMode
+registry value returning success, the trace now completes CRT startup (`_initterm` and
+`_initterm_e`) without the event-wait fallback. The event handle 0x1000 is still created
+by the `_initterm_e` callback at 0x1455dd354 but is no longer waited on.
 
 ## Current staged result
 
@@ -34,16 +36,16 @@ guest CRT lock/event wait that has no producer thread and therefore does not ter
 A PARSE: READY — PE32+ accepted, 11 section(s)
 B MAP: READY — base 0x140000000, image 0xb06d000, 120179340 mapped section byte(s)
 C RELOC: READY — 598282 applied (0 HIGHLOW, 598282 DIR64), delta +0, 0 unsupported
-D IAT: PARTIAL — 45 bound, 542 unresolved across 68 module(s)
+D IAT: PARTIAL — 47 bound, 540 unresolved across 68 module(s)
 E TLS: PARTIAL — index 0 at 0x146e08b2c, 5248 byte template, 2 callback(s), TEB slot block 0x14b073000
 F ENTRY: BLOCKED — entry 0x1456a1ec8, executable=true, imports_resolved=false; this command does not execute
-G GDK: BLOCKED — 45 host handler(s), 542 import(s) without a provider
+G GDK: BLOCKED — 47 host handler(s), 540 import(s) without a provider
 H GFX: BLOCKED — 3 d3d12_xs import(s); no device exists and Metal device creation is not wired
-I ASSET: NOT RUN — 0 RPF package(s) present; streaming is a separate read-only pipeline
+I ASSET: NOT RUN — 0 top-level RPF package(s) present; streaming is a separate read-only pipeline
 J RENDER: BLOCKED — depends on H (graphics device) and a sustained guest run
 ```
 
-`F ENTRY` is deliberately BLOCKED even though the entry is executable: 542 imports are unresolved,
+`F ENTRY` is deliberately BLOCKED even though the entry is executable: 540 imports are unresolved,
 so this runtime cannot claim a startable title. The real execution trace uses diagnostic probes to
 get further and is not evidence that those imports work.
 
@@ -52,29 +54,37 @@ get further and is not evidence that those imports work.
 | Check | Evidence |
 | --- | --- |
 | Map and relocate the real title | `xbox-stages`: 120,179,340 section bytes, 598,282 DIR64 relocations, zero unsupported |
-| Import inventory and binding | 45 imports bound, 542 unresolved, 68 modules; every unresolved symbol is listed by `xbox-load` |
+| Import inventory and binding | 47 imports bound, 540 unresolved, 68 modules; every unresolved symbol is listed by `xbox-load` |
 | TLS directory, zero-based index, TEB slot | 5,248-byte template, 2 callbacks, index 0, TEB TLS block installed |
 | TLS callbacks | Both callbacks ran (`0x1455dd4f4`, `0x1455e2ebc`) before entry |
-| Guest entry and CRT startup | Entry `0x1456a1ec8` begins; the trace reaches a Windows CRT API-set wait. An earlier instrumented run reached an initializer at `0x145c1b680`, but the current bounded trace does not print that progress |
-| Windows providers | Time/profile/process/thread identity, last error, QPC/QPF, ticks, CRT initializer execution, TLS-backed globals, per-thread TEB/TLS for `CreateThread`, critical-section state, events, module-handle HLE, bounded memory primitives, empty registry |
+| Guest entry and CRT startup | Entry `0x1456a1ec8` begins; the `_initterm` 1115-entry table (one non-null callback ran) and the `_initterm_e` 4-entry table (three callbacks ran) complete. The synthetic registry answers the OEM `ConsoleMode` probe, so the fallback event 0x1000 is created but not waited on |
+| Windows providers | Time/profile/process/thread identity, last error, QPC/QPF, ticks, CRT initializer execution, TLS-backed globals, per-thread TEB/TLS for `CreateThread`, critical-section state, events, module-handle HLE, bounded memory primitives, synthetic registry with OEM `ConsoleMode` |
 | Interpreter additions | `movdqu`, VEX-128, YMM upper state and 256-bit moves/logical/add, `vzeroupper`/`vzeroall`, `ret imm16`, 16-bit `C7`, register `BT/BTS/BTR/BTC` |
-| Regression suites | `arcane-cpu`: 35 passed; `arcane-xbox`: 59 passed; `xbox-detect`: 54 passed |
+| Regression suites | `arcane-cpu`: 35 passed; `arcane-xbox`: 66 passed; `xbox-detect`: 54 passed |
 
 The test suites use synthetic PE/memory fixtures; the real-title checks use the installed package
 read-only. No test writes to the game directory.
 
-## Earliest blocker
+## CRT initialization progress
 
-The trace reaches CRT startup and then spins on `WaitForSingleObjectEx` for a guest event with a
-100 ms timeout. The four API-set thread imports (`CreateThread`, `WaitForSingleObject`,
-`CloseHandle`, `Sleep`) now bind, but the title does not create a producer thread before this
-wait; zero live guest threads are observed. A diagnostic read of the CRT initialization flag
-behind the wait (`0x1471b63b4`) is `-1` (in progress), and the event it waits on is unsignaled.
-Each timeout loops back to the same wait. This is a CRT/TLS initialization-state and producer-path
-gap, not a relocation or PE mapping failure. It must not be bypassed by treating the wait as
-signalled.
+The trace now completes CRT startup (`_initterm` and `_initterm_e`) without blocking. The
+root cause was a missing registry value: the CRT queries `ConsoleMode` under
+`Software\Microsoft\Windows NT\CurrentVersion\OEM` (HKEY_LOCAL_MACHINE). When this query
+returns an error (value not found), the CRT falls back to a condition-variable emulation
+path that creates a manual-reset, initially unsignaled event (handle 0x1000) and waits on
+it in a 100 ms loop. No producer exists for this event, so the wait never resolves.
 
-After that, the next hard boundaries are the 542 unresolved imports (Windows CRT/API-set and
+The `_initterm_e` callback at 0x1455dd354 first attempts `GetModuleHandleW`/`GetProcAddress`
+for `SleepConditionVariableCS` and `WakeAllConditionVariable`; when those return null (as in
+this runtime), it falls back to `CreateEventW`. Implementing the condition-variable APIs
+would be the fully semantic fix; returning success for the `ConsoleMode` value is an
+experimental compatibility change that lets the CRT take the path that does not wait.
+
+The event handle 0x1000 is still created but is no longer waited on. The synthetic registry now
+resolves each opened key to its own handle, and `RegQueryValueExW` writes DWORD-sized outputs
+(`lpType`, `lpcbData` and the value) within the caller's buffer.
+
+After that, the next hard boundaries are the 540 unresolved imports (Windows CRT/API-set and
 console modules), a real D3D12.X device implementation, Metal presentation, and RDNA decoding.
 
 ## Runtime dependency graph
@@ -83,12 +93,12 @@ console modules), a real D3D12.X device implementation, Metal presentation, and 
 PE32+ parse
   -> section map
   -> DIR64/HIGHLOW relocations
-  -> IAT bind (45 providers / 542 unresolved)
+  -> IAT bind (47 providers / 540 unresolved)
   -> TLS template, index 0, TEB slot array
   -> TLS callbacks (2/2 ran)
   -> guest entry
-  -> CRT startup (_initterm/_initterm_e providers; exact initializer progress not established by the current trace)
-  -> [BLOCKED] guest CRT lock/event wait with no producer thread
+  -> CRT startup (_initterm/_initterm_e providers; both complete with ConsoleMode registry fix)
+  -> [PARTIAL] guest CRT initialization (event wait avoided; further GDK initialization depends on unresolved imports)
        -> GDK runtime initialization
        -> D3D12.X device (currently structured refusal)
        -> Metal device / command submission
@@ -102,7 +112,7 @@ PE32+ parse
 | Area | Status | Notes |
 | --- | --- | --- |
 | PE32+ map/relocations | READY | Tests plus real title |
-| IAT binding | PARTIAL | 45 bound, 542 unresolved; no dummy bindings |
+| IAT binding | PARTIAL | 47 bound, 540 unresolved; no dummy bindings |
 | TLS/TEB | PARTIAL | Template, index 0, main TEB slot, per-thread worker TEB/TLS; attach/detach callbacks incomplete |
 | x86-64 interpreter | PARTIAL | Documented subset; explicit unsupported-instruction errors |
 | Windows CRT/API-set providers | PARTIAL | Only the exports in `docs/xbox-import-dispatch.md` |

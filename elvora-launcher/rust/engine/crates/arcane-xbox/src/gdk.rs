@@ -22,6 +22,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::thread::ThreadId;
 
+/// Optional, environment-controlled diagnostics, matching `arcane_xbox::dispatch`.
+fn trace_enabled() -> bool {
+    std::env::var_os("ARCANE_TRACE").is_some()
+}
+
 /// Conventional base for a detached GDK heap (the driver's `xbox-map` path). Loaded games use
 /// the heap the loader reserved inside their own guest space.
 pub const HEAP_GUEST_BASE: u64 = 0x7f00_0000_0000;
@@ -170,6 +175,8 @@ pub struct Gdk {
     dynamic_requests: Vec<(String, String)>,
     critical_sections: HashMap<u64, CriticalSectionState>,
     registry_requests: Vec<(u64, String)>,
+    /// Synthetic registry handles mapped back to the key they were opened for.
+    registry_handles: HashMap<u64, (u64, String)>,
 }
 
 impl Gdk {
@@ -213,6 +220,7 @@ impl Gdk {
             dynamic_requests: Vec::new(),
             critical_sections: HashMap::new(),
             registry_requests: Vec::new(),
+            registry_handles: HashMap::new(),
         }
     }
 
@@ -280,7 +288,7 @@ impl Gdk {
         function: &str,
         arguments: &[u64],
     ) -> Result<GdkCall, GdkError> {
-        if function == "RegOpenKeyW" {
+        if function == "RegOpenKeyW" && trace_enabled() {
             eprintln!("[GDKCALL] module={} function={}", module, function);
         }
         let module = normalize_module(module);
@@ -288,11 +296,14 @@ impl Gdk {
             return Err(GdkError::UnknownModule(module));
         }
         let windows = crate::windows::call(memory, &module, function, arguments)?;
-        let (value, status) = match windows {
-            Some(call) => call,
-            None => {
-                eprintln!("[GDKNONE] module={} function={}", module, function);
-                match (module.as_str(), function) {
+        let (value, status) =
+            match windows {
+                Some(call) => call,
+                None => {
+                    if trace_enabled() {
+                        eprintln!("[GDKNONE] module={} function={}", module, function);
+                    }
+                    match (module.as_str(), function) {
                 (_, "__p__commode") => self.crt_global(memory, true)?,
                 (_, "__p__fmode") => self.crt_global(memory, false)?,
                 (_, "_register_onexit_function") => self.register_onexit(arguments),
@@ -303,9 +314,15 @@ impl Gdk {
                 (_, "EnterCriticalSection") => self.enter_critical_section(memory, arguments)?,
                 (_, "LeaveCriticalSection") => self.leave_critical_section(memory, arguments)?,
                 (_, "DeleteCriticalSection") => self.delete_critical_section(memory, arguments)?,
-                (_, "RegOpenKeyW") => { eprintln!("[ARM] RegOpenKeyW"); self.reg_open_key(memory, arguments)? }
-                (_, "RegQueryValueExW") => { eprintln!("[ARM] RegQueryValueExW"); self.reg_query_value(memory, arguments)? }
-                (_, "RegCloseKey") => { (0, GdkStatus::Success) }
+                (_, "RegOpenKeyW") => {
+                    if trace_enabled() { eprintln!("[ARM] RegOpenKeyW"); }
+                    self.reg_open_key(memory, arguments)?
+                }
+                (_, "RegQueryValueExW") => {
+                    if trace_enabled() { eprintln!("[ARM] RegQueryValueExW"); }
+                    self.reg_query_value(memory, arguments)?
+                }
+                (_, "RegCloseKey") => self.reg_close_key(arguments)?,
                 ("xgameruntime", "XGameRuntimeInitialize") => {
                     self.initialized = true;
                     (0, GdkStatus::Success)
@@ -347,8 +364,8 @@ impl Gdk {
                     GdkStatus::NotImplemented("export is not in the Elvora GDK table"),
                 ),
             }
-        },
-        };
+                }
+            };
         self.calls.push(CallRecord {
             module,
             function: function.to_owned(),
@@ -598,36 +615,106 @@ impl Gdk {
         Ok((0, GdkStatus::Success))
     }
 
-
+    /// `RegQueryValueExW` answers one synthesised value: the OEM `ConsoleMode` DWORD the CRT
+    /// probes during startup. Every other value is absent, as it is in the empty registry this
+    /// layer models. `lpcbData`, `lpType` and the data are all DWORD-sized, so each write is four
+    /// bytes.
     fn reg_query_value(
         &mut self,
         memory: &mut dyn Memory,
         arguments: &[u64],
     ) -> Result<(u64, GdkStatus), GdkError> {
         const ERROR_FILE_NOT_FOUND: u64 = 2;
-        let _key = arguments.first().copied().unwrap_or(0);
-        let _value_name_ptr = arguments.get(1).copied().unwrap_or(0);
+        const ERROR_INVALID_HANDLE: u64 = 6;
+        const ERROR_INVALID_PARAMETER: u64 = 87;
+        const ERROR_MORE_DATA: u64 = 234;
+        const REG_DWORD: u32 = 4;
+        const OEM_KEY: &str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM";
+
+        let key = arguments.first().copied().unwrap_or(0);
+        let value_name_pointer = arguments.get(1).copied().unwrap_or(0);
+        let type_pointer = arguments.get(3).copied().unwrap_or(0);
         let data_pointer = arguments.get(4).copied().unwrap_or(0);
         let size_pointer = arguments.get(5).copied().unwrap_or(0);
-        if size_pointer != 0 {
+        if size_pointer == 0 {
+            return Ok((ERROR_INVALID_PARAMETER, GdkStatus::Success));
+        }
+        let value_name = if value_name_pointer == 0 {
+            String::new()
+        } else {
+            read_wide_string(memory, value_name_pointer)?
+        };
+        if trace_enabled() {
+            eprintln!(
+                "[REGQUERY] key=0x{key:x} value_name={value_name:?} type_ptr=0x{type_pointer:x} data_ptr=0x{data_pointer:x} size_ptr=0x{size_pointer:x}"
+            );
+        }
+        let console_mode = self
+            .registry_handles
+            .get(&key)
+            .is_some_and(|(hive, subkey)| {
+                *hive == 0x8000_0002
+                    && subkey.eq_ignore_ascii_case(OEM_KEY)
+                    && value_name.eq_ignore_ascii_case("ConsoleMode")
+            });
+        if !console_mode {
+            let status = if self.registry_handles.contains_key(&key) {
+                ERROR_FILE_NOT_FOUND
+            } else {
+                ERROR_INVALID_HANDLE
+            };
+            return Ok((status, GdkStatus::Success));
+        }
+
+        // Read the caller's buffer size first: writing a value into a smaller buffer would
+        // corrupt guest memory, and passing NULL data is a size query.
+        let mut raw_size = [0_u8; 4];
+        memory
+            .read(size_pointer, &mut raw_size)
+            .map_err(|_| GdkError::GuestMemory(size_pointer, 4))?;
+        let available = u32::from_le_bytes(raw_size);
+        if data_pointer != 0 && available < REG_DWORD {
             memory
-                .write(size_pointer, &0_u64.to_le_bytes())
+                .write(size_pointer, &REG_DWORD.to_le_bytes())
                 .map_err(|_| GdkError::GuestMemory(size_pointer, 4))?;
+            return Ok((ERROR_MORE_DATA, GdkStatus::Success));
+        }
+        if type_pointer != 0 {
+            memory
+                .write(type_pointer, &REG_DWORD.to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(type_pointer, 4))?;
         }
         if data_pointer != 0 {
-            // leave data untouched
+            memory
+                .write(data_pointer, &0_u32.to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(data_pointer, 4))?;
         }
-        Ok((ERROR_FILE_NOT_FOUND, GdkStatus::Success))
+        memory
+            .write(size_pointer, &REG_DWORD.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(size_pointer, 4))?;
+        Ok((0, GdkStatus::Success))
     }
 
-    /// The runtime exposes an empty virtual registry. Predefined hive handles are accepted, the
-    /// requested key is recorded for diagnostics, and a missing key is reported as Windows does.
+    /// `RegCloseKey` forgets a synthetic handle; a later query through it is invalid, as it
+    /// would be on Windows.
+    fn reg_close_key(&mut self, arguments: &[u64]) -> Result<(u64, GdkStatus), GdkError> {
+        const ERROR_INVALID_HANDLE: u64 = 6;
+        let handle = arguments.first().copied().unwrap_or(0);
+        if self.registry_handles.remove(&handle).is_some() {
+            Ok((0, GdkStatus::Success))
+        } else {
+            Ok((ERROR_INVALID_HANDLE, GdkStatus::Success))
+        }
+    }
+
+    /// The runtime exposes a synthetic registry: predefined hive handles are accepted, the
+    /// requested key is recorded for diagnostics, and each open key receives a handle that
+    /// `RegQueryValueExW` resolves back to it. This is an HLE stub, not a registry.
     fn reg_open_key(
         &mut self,
         memory: &mut dyn Memory,
         arguments: &[u64],
     ) -> Result<(u64, GdkStatus), GdkError> {
-        const ERROR_FILE_NOT_FOUND: u64 = 2;
         const ERROR_INVALID_PARAMETER: u64 = 87;
         const PREDEFINED: [u64; 7] = [
             0x8000_0000,
@@ -641,17 +728,27 @@ impl Gdk {
         let hive = arguments.first().copied().unwrap_or(0);
         let subkey_pointer = arguments.get(1).copied().unwrap_or(0);
         let output_pointer = arguments.get(2).copied().unwrap_or(0);
-        eprintln!("[REGENTRY] hive=0x{:x} subkey_ptr=0x{:x} out_ptr=0x{:x}", hive, subkey_pointer, output_pointer);
-        if !PREDEFINED.contains(&(hive as u32 as u64)) || subkey_pointer == 0 || output_pointer == 0 {
+        if trace_enabled() {
+            eprintln!(
+                "[REGENTRY] hive=0x{:x} subkey_ptr=0x{:x} out_ptr=0x{:x}",
+                hive, subkey_pointer, output_pointer
+            );
+        }
+        if !PREDEFINED.contains(&(hive as u32 as u64)) || subkey_pointer == 0 || output_pointer == 0
+        {
             return Ok((ERROR_INVALID_PARAMETER, GdkStatus::Success));
         }
         let subkey = read_wide_string(memory, subkey_pointer)?;
-        eprintln!("[REG] hive=0x{:x} subkey={}", hive, subkey);
+        if trace_enabled() {
+            eprintln!("[REG] hive=0x{:x} subkey={}", hive, subkey);
+        }
         self.registry_requests.push((hive, subkey.clone()));
         let fake_handle = output_pointer.wrapping_add(0x1000);
         memory
             .write(output_pointer, &fake_handle.to_le_bytes())
             .map_err(|_| GdkError::GuestMemory(output_pointer, 8))?;
+        self.registry_handles
+            .insert(fake_handle, (hive as u32 as u64, subkey));
         Ok((0, GdkStatus::Success))
     }
 
@@ -1006,6 +1103,13 @@ mod tests {
         Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x4_0000)
     }
 
+    fn wide(text: &str) -> Vec<u8> {
+        text.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .chain([0, 0])
+            .collect()
+    }
+
     #[test]
     fn initializes_and_reports_the_title_id() {
         let mut gdk = gdk();
@@ -1257,5 +1361,208 @@ mod tests {
             .expect("call");
         assert_eq!(call.value, 0);
         assert!(matches!(call.status, GdkStatus::NotImplemented(_)));
+    }
+
+    #[test]
+    fn registry_console_mode_reads_a_dword_and_releases_its_handle() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x2000, 0x4_0000);
+        let key = wide("Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM");
+        image.0[0x40..0x40 + key.len()].copy_from_slice(&key);
+        let opened = gdk
+            .call(
+                &mut image,
+                "advapi32.dll",
+                "RegOpenKeyW",
+                &[0xffff_ffff_8000_0002, 0x40, 0x80],
+            )
+            .expect("open");
+        assert_eq!(opened.value, 0, "ERROR_SUCCESS");
+        let handle = u64::from_le_bytes(image.0[0x80..0x88].try_into().unwrap());
+        assert_ne!(handle, 0);
+
+        let name = wide("ConsoleMode");
+        image.0[0x100..0x100 + name.len()].copy_from_slice(&name);
+        image.0[0x160..0x164].copy_from_slice(&0xaaaa_u32.to_le_bytes());
+        image.0[0x180..0x184].copy_from_slice(&4_u32.to_le_bytes());
+        image.0[0x184..0x188].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
+        let queried = gdk
+            .call(
+                &mut image,
+                "advapi32.dll",
+                "RegQueryValueExW",
+                &[handle, 0x100, 0, 0x140, 0x160, 0x180],
+            )
+            .expect("query");
+        assert_eq!(queried.value, 0, "ERROR_SUCCESS");
+        assert_eq!(&image.0[0x140..0x144], &4_u32.to_le_bytes(), "REG_DWORD");
+        assert_eq!(&image.0[0x160..0x164], &0_u32.to_le_bytes(), "value data");
+        assert_eq!(
+            &image.0[0x180..0x184],
+            &4_u32.to_le_bytes(),
+            "lpcbData is a DWORD"
+        );
+        assert_eq!(
+            &image.0[0x184..0x188],
+            &0xdead_beef_u32.to_le_bytes(),
+            "lpcbData did not overrun its four bytes"
+        );
+
+        let closed = gdk
+            .call(&mut image, "advapi32.dll", "RegCloseKey", &[handle])
+            .expect("close");
+        assert_eq!(closed.value, 0, "ERROR_SUCCESS");
+        let after = gdk
+            .call(
+                &mut image,
+                "advapi32.dll",
+                "RegQueryValueExW",
+                &[handle, 0x100, 0, 0x140, 0x160, 0x180],
+            )
+            .expect("query after close");
+        assert_eq!(after.value, 6, "a closed handle is invalid");
+    }
+
+    #[test]
+    fn registry_answers_console_mode_case_insensitively() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x2000, 0x4_0000);
+        let key = wide("software\\microsoft\\windows nt\\currentversion\\oem");
+        image.0[0x40..0x40 + key.len()].copy_from_slice(&key);
+        let opened = gdk
+            .call(
+                &mut image,
+                "advapi32.dll",
+                "RegOpenKeyW",
+                &[0x8000_0002, 0x40, 0x80],
+            )
+            .expect("open");
+        assert_eq!(opened.value, 0);
+        let handle = u64::from_le_bytes(image.0[0x80..0x88].try_into().unwrap());
+        let name = wide("consolemode");
+        image.0[0x100..0x100 + name.len()].copy_from_slice(&name);
+        image.0[0x180..0x184].copy_from_slice(&4_u32.to_le_bytes());
+        let queried = gdk
+            .call(
+                &mut image,
+                "advapi32.dll",
+                "RegQueryValueExW",
+                &[handle, 0x100, 0, 0x140, 0x160, 0x180],
+            )
+            .expect("query");
+        assert_eq!(queried.value, 0, "registry names are case-insensitive");
+    }
+
+    #[test]
+    fn registry_other_values_are_absent_and_leave_the_buffer_alone() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x2000, 0x4_0000);
+        let key = wide("Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM");
+        image.0[0x40..0x40 + key.len()].copy_from_slice(&key);
+        let opened = gdk
+            .call(
+                &mut image,
+                "advapi32.dll",
+                "RegOpenKeyW",
+                &[0x8000_0002, 0x40, 0x80],
+            )
+            .expect("open");
+        assert_eq!(opened.value, 0);
+        let handle = u64::from_le_bytes(image.0[0x80..0x88].try_into().unwrap());
+        let name = wide("SomeOtherValue");
+        image.0[0x100..0x100 + name.len()].copy_from_slice(&name);
+        image.0[0x160..0x164].copy_from_slice(&0xaaaa_u32.to_le_bytes());
+        image.0[0x180..0x184].copy_from_slice(&0x30_u32.to_le_bytes());
+        let queried = gdk
+            .call(
+                &mut image,
+                "advapi32.dll",
+                "RegQueryValueExW",
+                &[handle, 0x100, 0, 0x140, 0x160, 0x180],
+            )
+            .expect("query");
+        assert_eq!(queried.value, 2, "ERROR_FILE_NOT_FOUND");
+        assert_eq!(
+            &image.0[0x180..0x184],
+            &0x30_u32.to_le_bytes(),
+            "a missing value leaves lpcbData untouched"
+        );
+        assert_eq!(
+            &image.0[0x160..0x164],
+            &0xaaaa_u32.to_le_bytes(),
+            "a missing value leaves the data untouched"
+        );
+    }
+
+    #[test]
+    fn registry_too_small_a_buffer_is_more_data_not_an_overwrite() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x2000, 0x4_0000);
+        let key = wide("Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM");
+        image.0[0x40..0x40 + key.len()].copy_from_slice(&key);
+        let opened = gdk
+            .call(
+                &mut image,
+                "advapi32.dll",
+                "RegOpenKeyW",
+                &[0x8000_0002, 0x40, 0x80],
+            )
+            .expect("open");
+        assert_eq!(opened.value, 0);
+        let handle = u64::from_le_bytes(image.0[0x80..0x88].try_into().unwrap());
+        let name = wide("ConsoleMode");
+        image.0[0x100..0x100 + name.len()].copy_from_slice(&name);
+        image.0[0x160..0x164].copy_from_slice(&0xaaaa_u32.to_le_bytes());
+        image.0[0x180..0x184].copy_from_slice(&2_u32.to_le_bytes());
+        let queried = gdk
+            .call(
+                &mut image,
+                "advapi32.dll",
+                "RegQueryValueExW",
+                &[handle, 0x100, 0, 0x140, 0x160, 0x180],
+            )
+            .expect("query");
+        assert_eq!(queried.value, 234, "ERROR_MORE_DATA");
+        assert_eq!(
+            &image.0[0x160..0x164],
+            &0xaaaa_u32.to_le_bytes(),
+            "a short buffer is not overwritten"
+        );
+        assert_eq!(
+            &image.0[0x180..0x184],
+            &4_u32.to_le_bytes(),
+            "the required size is reported"
+        );
+    }
+
+    #[test]
+    fn registry_accepts_sign_extended_hives_and_rejects_unknown_ones() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x1000, 0x4_0000);
+        let key = wide("Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM");
+        image.0[0x40..0x40 + key.len()].copy_from_slice(&key);
+        let opened = gdk
+            .call(
+                &mut image,
+                "advapi32.dll",
+                "RegOpenKeyW",
+                &[0xffff_ffff_8000_0002, 0x40, 0x80],
+            )
+            .expect("sign-extended HKLM");
+        assert_eq!(opened.value, 0);
+        let rejected = gdk
+            .call(
+                &mut image,
+                "advapi32.dll",
+                "RegOpenKeyW",
+                &[0x1234, 0x40, 0x80],
+            )
+            .expect("unknown hive");
+        assert_eq!(rejected.value, 87, "ERROR_INVALID_PARAMETER");
+        assert_eq!(
+            gdk.registry_requests().len(),
+            1,
+            "only the accepted open is recorded"
+        );
     }
 }

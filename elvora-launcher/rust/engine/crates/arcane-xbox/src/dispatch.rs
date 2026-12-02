@@ -240,7 +240,10 @@ impl GdkImport {
         }
         let count = (end - begin) / 8;
         if trace_enabled() {
-            eprintln!("[CRT] {} begin=0x{:x} end=0x{:x} count={}", self.function, begin, end, count);
+            eprintln!(
+                "[CRT] {} begin=0x{:x} end=0x{:x} count={}",
+                self.function, begin, end, count
+            );
         }
         if count > MAX_INITIALIZERS {
             return Err(CpuError::Host(format!(
@@ -301,7 +304,10 @@ impl GdkImport {
                 continue;
             }
             if trace_enabled() {
-                eprintln!("[CRT] {} #{} callback=0x{:x}", self.function, index, callback);
+                eprintln!(
+                    "[CRT] {} #{} callback=0x{:x}",
+                    self.function, index, callback
+                );
             }
             // `execute_state` pops the host stub's return address before entering this handler,
             // so RSP here is either 0 or 8 modulo 16 depending on how the host stub was reached.
@@ -1000,7 +1006,8 @@ impl ThreadRuntime {
                 "[EVENT] CreateEvent manual={} signaled={} handle base=0x{:x}",
                 arguments.get(1).copied().unwrap_or(0) != 0,
                 arguments.get(2).copied().unwrap_or(0) != 0,
-                self.next_event_handle.load(std::sync::atomic::Ordering::Relaxed)
+                self.next_event_handle
+                    .load(std::sync::atomic::Ordering::Relaxed)
             );
         }
         if arguments.get(3).copied().unwrap_or(0) != 0 {
@@ -1020,7 +1027,10 @@ impl ThreadRuntime {
                 signaled,
             });
         if trace_enabled() {
-            eprintln!("[EVENT] created handle=0x{:x} manual={} signaled={}", handle, manual, signaled);
+            eprintln!(
+                "[EVENT] created handle=0x{:x} manual={} signaled={}",
+                handle, manual, signaled
+            );
         }
         Ok(handle)
     }
@@ -1890,5 +1900,4 @@ mod tests {
         assert_eq!(result, WAIT_TIMEOUT);
         assert!(started.elapsed() >= std::time::Duration::from_millis(20));
     }
-
 }
