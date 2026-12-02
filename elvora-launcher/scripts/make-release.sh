@@ -16,10 +16,11 @@ if [ -z "$version" ]; then
     echo "usage: scripts/make-release.sh <version>" >&2
     exit 2
 fi
-case "$version" in
-    [0-9]*.[0-9]*) ;;
-    *) echo "a release version looks like 0.1.1, not $version" >&2; exit 2 ;;
-esac
+. "$root/scripts/release-version.sh"
+if ! is_release_version "$version"; then
+    echo "a release version looks like 0.1.1, not $version" >&2
+    exit 2
+fi
 
 key="${ELVORA_RELEASE_KEY:-${CONCORDIA_RELEASE_KEY:-$root/.release/release-signing.key}}"
 pub="$root/release/release-signing.pub"

@@ -100,6 +100,34 @@ struct ThemeTokens: Equatable {
     }
 }
 
+extension ThemeTokens {
+    /// The gallery's own console surface. It deliberately does not follow the theme being
+    /// browsed: cards can be compared without the room repainting itself on every preview.
+    static var gallery: ThemeTokens {
+        var tokens = ThemeTokens()
+        tokens.text = Color(red: 0.957, green: 0.969, blue: 0.976)
+        tokens.muted = Color(red: 0.663, green: 0.714, blue: 0.745)
+        tokens.surface = Color(red: 0.043, green: 0.059, blue: 0.075).opacity(0.74)
+        tokens.card = Color(red: 0.063, green: 0.086, blue: 0.110).opacity(0.82)
+        tokens.border = Color.white.opacity(0.14)
+        tokens.glow = Color(red: 0.561, green: 0.827, blue: 0.910)
+        tokens.selection = .white
+        tokens.accent = Color(red: 0.561, green: 0.827, blue: 0.910)
+        tokens.secondaryAccent = Color(red: 0.498, green: 0.651, blue: 0.788)
+        tokens.isLight = false
+        tokens.cornerRadius = 18
+        tokens.surfaceOpacity = 0.74
+        tokens.borderWidth = 1
+        tokens.borderOpacity = 0.14
+        tokens.glowIntensity = 0.22
+        tokens.shadow = 0.6
+        tokens.face = .system
+        tokens.reduceMotion = false
+        tokens.motionIntensity = 0.8
+        return tokens
+    }
+}
+
 private struct ThemeTokensKey: EnvironmentKey {
     static let defaultValue = ThemeTokens()
 }
@@ -147,7 +175,10 @@ extension LookStyle {
         let (deep, middle, bright) = palette
         return ThemeDesign(id: "builtin-\(rawValue)", name: title, author: "Elvora", style: rawValue,
                            deep: ThemeDesign.hex(deep), middle: ThemeDesign.hex(middle), bright: ThemeDesign.hex(bright),
-                           accent: ThemeDesign.hex(defaultAccent == .white ? bright : defaultAccent.colorRGB),
+                           // The applied component tokens take the accent from defaultAccent. The
+                           // preview must do the same; using the palette's bright for a white
+                           // accent made Obsidian and Carbon preview a colour they never apply.
+                           accent: ThemeDesign.hex(defaultAccent.colorRGB),
                            appearance: .defaults(for: self))
     }
 }

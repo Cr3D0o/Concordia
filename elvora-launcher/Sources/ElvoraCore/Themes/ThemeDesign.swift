@@ -405,6 +405,35 @@ public struct ThemeAppearance: Codable, Equatable, Hashable, Sendable {
                                                    panelOpacity: style.isGlass ? 0.62 : 0.78,
                                                    cardOpacity: style.isGlass ? 0.46 : 0.58)
         appearance.motion = ThemeMotionSettings(preset: .normal)
+        // Arctic is the frosted-pine look: a desaturated midnight forest with snow light, and
+        // glass surfaces dark enough to keep the backdrop visible through thin cool hairlines.
+        if style == .arctic {
+            appearance.colors = ThemeColors(
+                secondaryAccent: "#7FA6C9",
+                surface: "#0A1318", card: "#0E171D",
+                border: "#D8EAF0", text: "#F2F7F9", muted: "#C4D6DC",
+                glow: "#8FD3E8", selection: "#8FD3E8", accentMode: .theme)
+            appearance.background = ThemeBackgroundSettings(
+                kind: .theme, brightness: 0.82, saturation: 0.72, blur: 0,
+                opacity: 1, animationSpeed: 0.35, intensity: 0.72,
+                vignette: 0.62, gradientAngle: 180, particleDensity: 0.2,
+                contrastOverlay: 0.16)
+            appearance.effects = ThemeEffectSettings(
+                preset: .subtle, glow: 0.22, blur: 0.66, transparency: 0.5,
+                shadow: 0.62, border: 0.42, depth: 0.55)
+            appearance.surfaces = ThemeSurfaceSettings(
+                style: .frosted, cornerRadius: 20, panelOpacity: 0.82,
+                cardOpacity: 0.82, borderWidth: 1, borderOpacity: 0.16, shadow: 0.6)
+            appearance.layout = ThemeLayoutSettings(
+                density: .comfortable, tileScale: 1, spacing: 1, heroScale: 1,
+                metadata: true, titles: true, heroInfo: true)
+            appearance.typography = ThemeTypographySettings(
+                scale: 1, titleScale: 1, metadataScale: 0.96,
+                face: .system, weight: .regular, contrast: 1.05)
+            appearance.motion = ThemeMotionSettings(
+                preset: .subtle, enabled: true, intensity: 0.55, speed: 0.8,
+                hover: 1, background: 0.6)
+        }
         return appearance
     }
 
@@ -627,7 +656,7 @@ extension LookStyle {
         case .synthwave: return (SIMD3(0.24, 0.04, 0.26), SIMD3(0.62, 0.10, 0.48), SIMD3(1.0, 0.55, 0.35))
         case .carbon: return (SIMD3(0.20, 0.22, 0.24), SIMD3(0.42, 0.44, 0.46), SIMD3(0.72, 0.76, 0.80))
         case .crimson: return (SIMD3(0.22, 0.02, 0.04), SIMD3(0.54, 0.04, 0.08), SIMD3(1.0, 0.30, 0.34))
-        case .arctic: return (SIMD3(0.06, 0.20, 0.28), SIMD3(0.20, 0.48, 0.58), SIMD3(0.62, 0.94, 1.0))
+        case .arctic: return (SIMD3(0.039, 0.102, 0.125), SIMD3(0.184, 0.333, 0.388), SIMD3(0.624, 0.796, 0.855))
         }
     }
 }

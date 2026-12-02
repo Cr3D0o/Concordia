@@ -52,7 +52,7 @@ public enum LookStyle: Int, CaseIterable, Identifiable, Sendable, Codable {
         case .synthwave: return (SIMD3(0.040, 0.008, 0.070), SIMD3(0.200, 0.030, 0.250), SIMD3(1.000, 0.300, 0.580))
         case .carbon: return (SIMD3(0.018, 0.020, 0.022), SIMD3(0.090, 0.095, 0.100), SIMD3(0.640, 0.680, 0.720))
         case .crimson: return (SIMD3(0.026, 0.008, 0.012), SIMD3(0.160, 0.020, 0.035), SIMD3(1.000, 0.330, 0.360))
-        case .arctic: return (SIMD3(0.018, 0.050, 0.075), SIMD3(0.055, 0.170, 0.230), SIMD3(0.660, 0.950, 1.000))
+        case .arctic: return (SIMD3(0.024, 0.051, 0.071), SIMD3(0.082, 0.157, 0.200), SIMD3(0.737, 0.875, 0.918))
         }
     }
 

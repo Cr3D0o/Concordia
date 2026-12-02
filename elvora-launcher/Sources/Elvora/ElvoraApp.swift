@@ -149,11 +149,14 @@ struct RootView: View {
             ZStack {
                 Group {
                     Backdrop()
-                    if model.preferences.onboarded {
-                        HomeView()
-                            .transition(.opacity)
-                    } else {
+                    if !model.preferences.onboarded {
                         OnboardingView()
+                            .transition(.opacity)
+                    } else if model.overlay != .themes {
+                        // The gallery is a full console screen over the theme's own backdrop;
+                        // leaving the home tiles and words underneath made the two screens
+                        // double-expose once the gallery stopped frosting the whole window.
+                        HomeView()
                             .transition(.opacity)
                     }
                 }

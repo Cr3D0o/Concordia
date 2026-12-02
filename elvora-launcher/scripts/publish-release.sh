@@ -23,10 +23,11 @@ usage() {
 
 version="${1:-}"
 [ -n "$version" ] || usage
-case "$version" in
-    [0-9]*.[0-9]*) ;;
-    *) echo "a release version looks like 0.1.2, not $version" >&2; exit 2 ;;
-esac
+. "$root/scripts/release-version.sh"
+if ! is_release_version "$version"; then
+    echo "a release version looks like 0.1.2, not $version" >&2
+    exit 2
+fi
 shift
 
 notes=""

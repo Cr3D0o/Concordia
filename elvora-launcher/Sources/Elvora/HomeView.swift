@@ -40,7 +40,8 @@ struct Backdrop: View {
             // Over the see-through window the key art is laid only when asked for (Show Game Art
             // Behind), and lets some of the desktop through.
             let artwork = look.seeThrough ? preferences.glassArtwork == true : preferences.gameArtwork
-            if preferences.onboarded, artwork, model.overlay != .settings, let game = model.backdropGame, let background = game.background {
+            if preferences.onboarded, artwork, model.overlay != .settings, model.overlay != .themes,
+               let game = model.backdropGame, let background = game.background {
                 Group {
                     if look.glass {
                         FrostedArtwork(url: background, animated: !look.reduceMotion && !paused, solid: look.solid)

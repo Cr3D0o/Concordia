@@ -39,10 +39,17 @@ extension AppModel {
             withAnimation(Motion.fade) { preferences.theme = theme; preferences.customTheme = nil }
         case .design(let design):
             guard designs.contains(where: { $0.id == design.id }) else {
-                // A Hub card can be tried before it is installed; applying it installs nothing by
-                // accident, so close the trial and let the card's Install button own that action.
-                self.themePreview = nil
-                Sounds.shared.play(.back)
+                // A Hub card can be tried before it is installed. The hero says Install, and the
+                // keyboard's Select must do the same thing the hero does: install it, then let
+                // the launcher activate it. Otherwise Enter on a Hub preview was a no-op.
+                if case .loaded(let shared) = hub, let theme = shared.first(where: { $0.id == design.id }) {
+                    self.themePreview = nil
+                    Sounds.shared.play(.select)
+                    installFromHub(theme)
+                } else {
+                    self.themePreview = nil
+                    Sounds.shared.play(.back)
+                }
                 return
             }
             withAnimation(Motion.fade) { preferences.theme = Theme(rawValue: design.style) ?? preferences.theme; preferences.customTheme = design.id }
@@ -51,8 +58,12 @@ extension AppModel {
         Sounds.shared.play(.select)
     }
 
-    func cancelThemePreview() {
+    func discardThemePreview() {
         withAnimation(Motion.fade) { themePreview = nil }
+    }
+
+    func cancelThemePreview() {
+        discardThemePreview()
         Sounds.shared.play(.back)
     }
 

@@ -9,6 +9,17 @@ set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
+. "$root/scripts/release-version.sh"
+# Reject an explicitly supplied unsafe version before the numeric fallback below can
+# turn it into 0.1.0 and make the bad value look accepted.
+if [ -n "${ELVORA_VERSION:-}" ] && ! is_safe_version_token "$ELVORA_VERSION"; then
+    echo "version '$ELVORA_VERSION' is not a safe bundle version" >&2
+    exit 2
+fi
+if [ -n "${CONCORDIA_VERSION:-}" ] && ! is_safe_version_token "$CONCORDIA_VERSION"; then
+    echo "version '$CONCORDIA_VERSION' is not a safe bundle version" >&2
+    exit 2
+fi
 configuration="${CONFIGURATION:-release}"
 app="${1:-$root/dist/Elvora.app}"
 version="${ELVORA_VERSION:-${CONCORDIA_VERSION:-$(git describe --tags --always 2>/dev/null | sed 's/^v//')}}"
@@ -17,6 +28,10 @@ case "$version" in
     [0-9]*.[0-9]*) ;;
     *) version="0.1.0" ;;
 esac
+if ! is_safe_version_token "$version"; then
+    echo "version '$version' is not a safe bundle version" >&2
+    exit 2
+fi
 
 "$root/scripts/build-rust.sh" >/dev/null
 swift build -c "$configuration" --product Elvora

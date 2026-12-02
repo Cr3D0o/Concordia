@@ -41,7 +41,7 @@ The collection is curated for different moods rather than being recoloured copie
 | 12 | Synthwave | neon family | deep purple, pink and orange |
 | 13 | Carbon | cosmic family | industrial graphite and steel |
 | 14 | Crimson | cosmic family | black, deep crimson, controlled glow |
-| 15 | Arctic | aurora family | dark blue, ice cyan, frost |
+| 15 | Arctic | aurora family | midnight pine, smoked glass, pale ice blue |
 
 `ThemeAppearance.defaults(for:)` derives component defaults from each palette, so a Studio copy
 starts coherent instead of blue over every background.
@@ -74,16 +74,21 @@ names for backgrounds and music.
 `AppModel.themePreview` is either a built-in `Theme` or a `ThemeDesign`. `displayedDesign`,
 `displayedStyle` and `appearance` read it, so the home screen behind the gallery and the shared
 tokens react immediately. Nothing is written to preferences until “Use this theme” runs;
-`cancelThemePreview()` returns to the saved choice. Custom styles in the gallery use the rendered
-recipe, not a swatch-only mock.
+`cancelThemePreview()` returns to the saved choice. Gallery cards and the large hero use
+`ThemePreviewScene`, a miniature of the real home drawn with the theme's own `ThemeTokens` — the
+same hierarchy, surfaces, type and background grade, not a swatch-only mock. The gallery shell
+uses a fixed dark console palette, so browsing does not repaint the room each time a theme is
+tried; the theme's own backdrop stays behind it.
 
-`ThemePreviewCache` renders 480×280 stills on demand and caches them by theme id/version/palette.
-The offscreen preview renderer avoids scroll views and lazy grids (they do not lay out in
-`ImageRenderer`); the live gallery keeps the vertical scroll. Offscreen cards use 8 compact
-columns; the live gallery uses 4 larger columns.
+`ThemePreviewCache` renders 720×405 stills on demand and caches them by theme id/version/style,
+palette and the complete background grade (family, colours, brightness, saturation, blur,
+opacity, speed, intensity, vignette, angle, particles and contrast). The offscreen preview
+renderer avoids scroll views and lazy grids (they do not lay out in `ImageRenderer`); the live
+gallery keeps the vertical scroll. Both use the same four-column card layout.
 
 Keyboard in the gallery: arrows try previous/next theme, Select applies the trial, Back ends a
-trial or leaves. Mouse: a card previews; the bottom bar applies or cancels.
+trial or leaves. Mouse: a card previews; the hero's Use this theme applies or its Stop preview
+cancels.
 
 ## Studio
 
@@ -130,4 +135,6 @@ sane defaults instead of destroying the rest of the file.
 - `Tests/ElvoraCoreTests/ThemeLibraryTests.swift` — package round trip, path rejection, package
   index and removal.
 - `Tests/ElvoraTests/FirstStartTests.swift` — all 16 cards fit the first-start window and draw.
+- `Tests/ElvoraTests/ThemeGalleryTests.swift` — every built-in preview resolves to the applied
+  recipe, and the preview cache key covers the whole background grade.
 - `Elvora --render-preview <out> <games>` — offscreen home, gallery, Studio and onboarding stills.

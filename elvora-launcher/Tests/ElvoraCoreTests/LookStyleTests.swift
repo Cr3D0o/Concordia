@@ -109,6 +109,41 @@ final class LookStyleTests: XCTestCase {
         XCTAssertEqual(clean.style, LookStyle.arctic.rawValue)
     }
 
+    /// Arctic is the frosted-pine look: a desaturated midnight-forest palette, near-black
+    /// glass surfaces and a pale ice-blue selection.
+    func testArcticKeepsItsMidnightPineRecipe() {
+        let (deep, middle, bright) = LookStyle.arctic.palette
+        XCTAssertEqual(ThemeDesign.hex(deep), "#060D12")
+        XCTAssertEqual(ThemeDesign.hex(middle), "#152833")
+        XCTAssertEqual(ThemeDesign.hex(bright), "#BCDFEA")
+        let defaults = ThemeAppearance.defaults(for: .arctic)
+        XCTAssertEqual(defaults.surfaces.style, .frosted)
+        XCTAssertEqual(defaults.surfaces.cornerRadius, 20)
+        XCTAssertEqual(defaults.surfaces.panelOpacity, 0.82)
+        XCTAssertEqual(defaults.surfaces.cardOpacity, 0.82)
+        XCTAssertEqual(defaults.colors.selection, "#8FD3E8")
+        XCTAssertEqual(defaults.colors.surface, "#0A1318")
+        XCTAssertEqual(defaults.background.saturation, 0.72, accuracy: 0.0001)
+        XCTAssertEqual(defaults.motion.preset, .subtle)
+
+        // The theme's own bright tone (#BCDFEA) is the brightest tint the background uses (stars
+        // are isolated pixels), and muted metadata is drawn at 72 % over the translucent surface
+        // (ThemeTokens), so the composite, not the opaque colour, has to keep WCAG AA.
+        let backdrop = LookStyle.arctic.palette.2
+        let muted = ThemeDesign.rgb(defaults.colors.muted)!
+        func composited(_ colour: SIMD3<Float>, at opacity: Double) -> SIMD3<Float> {
+            colour * Float(opacity) + backdrop * Float(1 - opacity)
+        }
+        for (surface, opacity) in [
+            (ThemeDesign.rgb(defaults.colors.surface)!, defaults.surfaces.panelOpacity),
+            (ThemeDesign.rgb(defaults.colors.card)!, defaults.surfaces.cardOpacity),
+        ] {
+            let plate = composited(surface, at: opacity)
+            let ink = muted * 0.72 + plate * 0.28
+            XCTAssertGreaterThanOrEqual(ThemeDesign.contrast(ink, plate), 4.5, "muted metadata at \(opacity)")
+        }
+    }
+
     func testEveryBuiltInHasADistinctPaletteAndReadableSurfaceText() {
         var seen: Set<String> = []
         for style in LookStyle.allCases {
