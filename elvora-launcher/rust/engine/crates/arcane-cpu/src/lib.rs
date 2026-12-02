@@ -61,8 +61,16 @@ impl GuestState {
     pub const RAX: usize = 0;
     pub const RCX: usize = 1;
     pub const RDX: usize = 2;
+    pub const RBX: usize = 3;
+    pub const RBP: usize = 5;
     pub const R8: usize = 8;
     pub const R9: usize = 9;
+    pub const R10: usize = 10;
+    pub const R11: usize = 11;
+    pub const R12: usize = 12;
+    pub const R13: usize = 13;
+    pub const R14: usize = 14;
+    pub const R15: usize = 15;
     pub const RSI: usize = 6;
     pub const RDI: usize = 7;
 
@@ -195,6 +203,10 @@ pub struct Interpreter {
     tsc: VirtualTsc,
     gs_base: u64,
     fs_base: u64,
+    /// A diagnostic window: when `rip` is inside it, the interpreter logs one line per
+    /// instruction. Disabled by default, so the hot path only pays an `Option` check.
+    trace_range: Option<(u64, u64)>,
+    trace_budget: u32,
 }
 
 /// A monotonic virtual timestamp counter shared by every interpreter in the process, so guest
@@ -233,8 +245,22 @@ impl VirtualTsc {
     }
 }
 
+thread_local! {
+    /// Diagnostic trace window inherited by interpreters created on this thread. Nested
+    /// interpreters (a CRT initializer, for example) run on the same thread and pick it up
+    /// without threading a configuration through every host call.
+    static DEFAULT_TRACE: std::cell::Cell<Option<(u64, u64, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the diagnostic trace window for every interpreter constructed afterwards on this thread.
+/// It only writes log lines; it never changes guest state.
+pub fn set_trace_range(start: u64, end: u64, budget: u32) {
+    DEFAULT_TRACE.with(|trace| trace.set(Some((start, end, budget))));
+}
+
 impl Interpreter {
     pub fn new() -> Self {
+        let default_trace = DEFAULT_TRACE.with(std::cell::Cell::get);
         Self {
             max_instructions: Some(1_000_000),
             stack_top: None,
@@ -242,6 +268,8 @@ impl Interpreter {
             tsc: VirtualTsc,
             gs_base: 0,
             fs_base: 0,
+            trace_range: default_trace.map(|(start, end, _)| (start, end)),
+            trace_budget: default_trace.map_or(0, |(_, _, budget)| budget),
         }
     }
 
@@ -269,6 +297,14 @@ impl Interpreter {
     /// runtimes; the default is zero.
     pub fn with_fs_base(mut self, fs_base: u64) -> Self {
         self.fs_base = fs_base;
+        self
+    }
+
+    /// Logs each instruction whose `rip` is in `[start, end)` until `budget` lines have been
+    /// written. The trace is read-only, and a budget keeps a long run from flooding the log.
+    pub fn with_trace_range(mut self, start: u64, end: u64, budget: u32) -> Self {
+        self.trace_range = Some((start, end));
+        self.trace_budget = budget;
         self
     }
 
@@ -313,6 +349,36 @@ impl Interpreter {
             if let Some(limit) = self.max_instructions {
                 if executed >= limit {
                     return Err(CpuError::InstructionLimit(limit));
+                }
+            }
+
+            if let Some((start, end)) = self.trace_range {
+                if state.rip >= start && state.rip < end && self.trace_budget > 0 {
+                    self.trace_budget -= 1;
+                    let r = &state.registers;
+                    eprintln!(
+                        "[TRACE] rip=0x{:x} rax=0x{:x} rbx=0x{:x} rcx=0x{:x} rdx=0x{:x} rsi=0x{:x} rdi=0x{:x} r8=0x{:x} r9=0x{:x} r10=0x{:x} r11=0x{:x} r12=0x{:x} r13=0x{:x} r14=0x{:x} r15=0x{:x} rsp=0x{:x} rflags=0x{:x}",
+                        state.rip,
+                        r[GuestState::RAX],
+                        r[GuestState::RBX],
+                        r[GuestState::RCX],
+                        r[GuestState::RDX],
+                        r[GuestState::RSI],
+                        r[GuestState::RDI],
+                        r[GuestState::R8],
+                        r[GuestState::R9],
+                        r[GuestState::R10],
+                        r[GuestState::R11],
+                        r[GuestState::R12],
+                        r[GuestState::R13],
+                        r[GuestState::R14],
+                        r[GuestState::R15],
+                        r[GuestState::RSP],
+                        state.rflags,
+                    );
+                    if self.trace_budget == 0 {
+                        eprintln!("[TRACE] instruction budget exhausted");
+                    }
                 }
             }
 
@@ -529,8 +595,9 @@ impl Interpreter {
                 state.rip = cursor.address;
             }
             0x68 => {
-                let value = cursor.u32(memory)?;
-                push_u64(memory, state, u64::from(value))?;
+                // PUSH imm32 sign-extends to the 64-bit stack width.
+                let value = cursor.u32(memory)? as i32 as i64 as u64;
+                push_u64(memory, state, value)?;
                 state.rip = cursor.address;
             }
             0x6a => {
@@ -657,12 +724,22 @@ impl Interpreter {
                 state.rip = cursor.address;
             }
             0xc6 | 0xc7 => {
+                // C7 has a sign-extended imm32 in 32/64-bit form and a real imm16 when the
+                // operand-size prefix selects 16 bits. The RIP-relative base depends on the
+                // encoded immediate width, not always four bytes.
+                let immediate_len = if opcode == 0xc6 {
+                    1
+                } else if size == 2 {
+                    2
+                } else {
+                    4
+                };
                 let decoded = decode_modrm_with_immediate(
                     memory,
                     &mut cursor,
                     rex,
                     state,
-                    if opcode == 0xc6 { 1 } else { 4 },
+                    immediate_len,
                 )?;
                 if decoded.reg != 0 {
                     return Err(CpuError::Unsupported { rip: start, opcode });
@@ -902,16 +979,25 @@ impl Interpreter {
                 state.rip = cursor.address;
             }
             0x69 | 0x6b => {
+                let immediate_len = if opcode == 0x6b {
+                    1
+                } else if size == 2 {
+                    2
+                } else {
+                    4
+                };
                 let decoded = decode_modrm_with_immediate(
                     memory,
                     &mut cursor,
                     rex,
                     state,
-                    if opcode == 0x6b { 1 } else { 4 },
+                    immediate_len,
                 )?;
                 let source = read_operand(memory, decoded.operand, size, state, rex_present)?;
                 let immediate = if opcode == 0x6b {
                     cursor.u8(memory)? as i8 as i64 as u64
+                } else if size == 2 {
+                    cursor.u16(memory)? as i16 as i64 as u64
                 } else {
                     let raw = cursor.u32(memory)?;
                     if size == 8 {
@@ -922,6 +1008,8 @@ impl Interpreter {
                 };
                 let (left, right) = if size == 8 {
                     (source as i64, immediate as i64)
+                } else if size == 2 {
+                    (source as u16 as i16 as i64, immediate as u16 as i16 as i64)
                 } else {
                     (source as u32 as i32 as i64, immediate as u32 as i32 as i64)
                 };
@@ -934,6 +1022,7 @@ impl Interpreter {
                     state,
                     rex_present,
                 )?;
+                set_imul_flags(state, size, left as u64, right as u64);
                 state.rip = cursor.address;
             }
             0xfe => {
@@ -1028,10 +1117,15 @@ impl Interpreter {
                     && !operand_override
                     && matches!(second, 0xb8 | 0xbc | 0xbd);
                 let fsgsbase = repeat == Some(0xf3) && !operand_override && second == 0xae;
+                // A 66 prefix selects the real 16-bit form of CMOVcc, which this interpreter
+                // models. SETcc, SHLD/SHRD and the rest still reject it.
+                let word_conditional_move =
+                    operand_override && repeat.is_none() && (0x40..=0x4f).contains(&second);
                 if (repeat.is_some() || (operand_override && second != 0x1f))
                     && !sse
                     && !has_bit_count_prefix
                     && !fsgsbase
+                    && !word_conditional_move
                 {
                     return Err(CpuError::Unsupported {
                         rip: start,
@@ -1049,7 +1143,9 @@ impl Interpreter {
                         };
                         let width = if rex & 0x08 != 0 { 8 } else { 4 };
                         match decoded.reg & 3 {
-                            0 => write_register(state, register, width, 0, rex_present),
+                            0 => {
+                                write_register(state, register, width, state.fs_base, rex_present)
+                            }
                             1 => {
                                 write_register(state, register, width, state.gs_base, rex_present)
                             }
@@ -1265,6 +1361,8 @@ impl Interpreter {
                             read_operand(memory, decoded.operand, size, state, rex_present)?;
                         let product = if size == 8 {
                             (left as i64).wrapping_mul(right as i64) as u64
+                        } else if size == 2 {
+                            (left as u16 as i16).wrapping_mul(right as u16 as i16) as u16 as u64
                         } else {
                             (left as u32 as i32).wrapping_mul(right as u32 as i32) as u32 as u64
                         };
@@ -1276,6 +1374,7 @@ impl Interpreter {
                             state,
                             rex_present,
                         )?;
+                        set_imul_flags(state, size, left, right);
                         state.rip = cursor.address;
                     }
                     // BT/BTS/BTR/BTC r/m32/64, imm8. Group 8 sub-opcodes 4..7. The immediate
@@ -1383,15 +1482,11 @@ impl Interpreter {
                         }
                         state.rip = cursor.address;
                     }
-                    // CMOVcc r32/64, r/m32/64. The source is read unconditionally, as the
-                    // architecture does; the destination is written only when the condition holds.
+                    // CMOVcc r16/32/64, r/m16/32/64. The source is read unconditionally, as
+                    // the architecture does; the destination is written only when the condition
+                    // holds. A 66 prefix selects the 16-bit form and leaves the upper 48 bits
+                    // of the destination register unchanged.
                     0x40..=0x4f => {
-                        if operand_override {
-                            return Err(CpuError::Unsupported {
-                                rip: start,
-                                opcode: second,
-                            });
-                        }
                         let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
                         let value =
                             read_operand(memory, decoded.operand, size, state, rex_present)?;
@@ -1480,6 +1575,17 @@ impl Interpreter {
                     }
                 }
             }
+            // INT3 is a defined x86 instruction, not an unknown opcode. A real CPU raises
+            // breakpoint exception #BP; because this runtime has no guest IDT or exception
+            // model it stops here, preserving the full register file for the diagnostic. It
+            // never advances RIP and never pretends the breakpoint returned.
+            0xcc => {
+                return Err(CpuError::Breakpoint {
+                    rip: start,
+                    registers: Box::new(state.clone()),
+                    context: None,
+                })
+            }
             _ => return Err(CpuError::Unsupported { rip: start, opcode }),
         }
         Ok(Step::Next)
@@ -1536,6 +1642,16 @@ impl Decoded {
 pub enum CpuError {
     Memory { rip: u64, length: usize },
     Unsupported { rip: u64, opcode: u8 },
+    /// A guest `int3` (0xCC). x86 delivers breakpoint exception `#BP`; this runtime has no guest
+    /// IDT or exception model, so it stops and preserves the complete register file rather than
+    /// treating the byte as an unknown opcode or advancing RIP past it.
+    Breakpoint {
+        rip: u64,
+        registers: Box<GuestState>,
+        /// Set when a host-mediated nested guest call (a CRT initializer, for example) reached
+        /// the breakpoint, so the report keeps the context that was executing.
+        context: Option<String>,
+    },
     AddressOverflow { rip: u64 },
     InstructionLimit(u64),
     DivisionByZero { rip: u64 },
@@ -1553,6 +1669,10 @@ impl fmt::Display for CpuError {
             Self::Unsupported { rip, opcode } => {
                 write!(f, "unsupported opcode 0x{opcode:02x} at 0x{rip:x}")
             }
+            Self::Breakpoint { rip, context, .. } => match context {
+                Some(context) => write!(f, "guest breakpoint (int3) at 0x{rip:x} ({context})"),
+                None => write!(f, "guest breakpoint (int3) at 0x{rip:x}"),
+            },
             Self::AddressOverflow { rip } => {
                 write!(f, "instruction address overflows at 0x{rip:x}")
             }
@@ -1568,6 +1688,25 @@ impl fmt::Display for CpuError {
                 "aligned SSE access needs {needed} bytes at 0x{address:x} (instruction 0x{rip:x})"
             ),
             Self::Host(message) => write!(f, "host call failed: {message}"),
+        }
+    }
+}
+
+impl CpuError {
+    /// Adds context to an error from a host-mediated nested guest call. A breakpoint keeps its
+    /// RIP and register snapshot and only gains the context; every other error becomes a
+    /// [`CpuError::Host`] with the same text the callers previously built by hand.
+    pub fn with_context(self, context: impl FnOnce() -> String) -> Self {
+        let context = context();
+        match self {
+            Self::Breakpoint {
+                rip, registers, ..
+            } => Self::Breakpoint {
+                rip,
+                registers,
+                context: Some(context),
+            },
+            other => Self::Host(format!("{context}: {other}")),
         }
     }
 }
@@ -2268,7 +2407,7 @@ fn execute_vex(
         return Ok(());
     }
     if vector_extract {
-        let decoded = decode_modrm(memory, cursor, 0, state)?;
+        let decoded = decode_modrm_with_immediate(memory, cursor, 0, state, 1)?;
         let immediate = cursor.u8(memory)?;
         let index = usize::from(decoded.reg & 15);
         if second == 0x16 {
@@ -2290,7 +2429,33 @@ fn execute_vex(
         return Ok(());
     }
     let rex = (if r { 0x04 } else { 0 }) | (if x { 0x02 } else { 0 }) | (if b { 0x01 } else { 0 });
-    let decoded = decode_modrm(memory, cursor, rex, state)?;
+    // Every VEX form below that consumes an imm8 must include it when resolving a RIP-relative
+    // effective address. The decoder otherwise uses the address after the ModR/M displacement,
+    // which is one byte early. Forms without an immediate keep the old base.
+    let immediate_len = if extract_word
+        || extract_byte
+        || extract_high_lane
+        || insert_high_lane
+        || insert_word
+        || extract_ps
+        || shuffle_words
+        || insert_float
+        || blendv
+        || rorx
+        || permute_qwords
+        || convert_half
+        || vector_shift_imm
+        || compare_float
+        || shuffle
+        || shuffle_double
+        || blend
+        || round_float
+    {
+        1
+    } else {
+        0
+    };
+    let decoded = decode_modrm_with_immediate(memory, cursor, rex, state, immediate_len)?;
     let register = Operand::Register(decoded.reg);
     let source1 = usize::from(vvvv & 15);
     if packed_extend {
@@ -2509,23 +2674,28 @@ fn execute_vex(
     }
     if vptest {
         // The tested operands are the ModRM destination and the r/m operand; VEX.vvvv is
-        // reserved (1111b) for PTEST and must not be used as a source.
-        let (right, left) = if l == 0 {
+        // reserved (1111b) for PTEST and must not be used as a source. Keep both 128-bit halves
+        // separate: packing a 256-bit value into a u128 would discard half of the YMM state.
+        let index = usize::from(decoded.reg & 15);
+        let (left_low, left_high, right_low, right_high) = if l == 0 {
             let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
-            (right, state.xmm[usize::from(decoded.reg & 15)])
+            (state.xmm[index], 0, right, 0)
         } else {
-            let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
-            let right = (high << 64) | low;
-            let index = usize::from(decoded.reg & 15);
-            let left = (state.ymm_high[index] << 64) | state.xmm[index];
-            (right, left)
+            let (right_low, right_high) =
+                read_ymm_operand(memory, decoded.operand, state, false, start)?;
+            (
+                state.xmm[index],
+                state.ymm_high[index],
+                right_low,
+                right_high,
+            )
         };
         state.rflags &= !(flags::ARITHMETIC);
         state.rflags |= flags::RESERVED;
-        if left & right == 0 {
+        if (left_low & right_low) == 0 && (left_high & right_high) == 0 {
             state.rflags |= flags::ZF;
         }
-        if left & !right == 0 {
+        if (left_low & !right_low) == 0 && (left_high & !right_high) == 0 {
             state.rflags |= flags::CF;
         }
         state.rip = cursor.address;
@@ -2990,11 +3160,18 @@ fn execute_vex(
     }
     if scalar_fma {
         let index = usize::from(decoded.reg & 15);
-        if w {
-            let source2 = read_operand(memory, decoded.operand, 8, state, true)?;
-            let a = f64::from_bits(state.xmm[source1] as u64);
+        // Scalar FMA's r/m operand is an XMM register, not a general-purpose register. Memory
+        // forms are read at the scalar width so they do not touch bytes beyond the operand.
+        let source2 = match decoded.operand {
+            Operand::Register(register) => state.xmm[usize::from(register & 15)] as u64,
+            Operand::Memory(address) => read_value(memory, address, if w { 8 } else { 4 })?,
+        };
+        let destination = state.xmm[index];
+        let first = state.xmm[source1];
+        let result_bits = if w {
+            let a = f64::from_bits(first as u64);
             let b = f64::from_bits(source2);
-            let c = f64::from_bits(state.xmm[index] as u64);
+            let c = f64::from_bits(destination as u64);
             let (left, right, addend) = if second < 0xa0 {
                 (c, b, a)
             } else if second < 0xb0 {
@@ -3002,20 +3179,19 @@ fn execute_vex(
             } else {
                 (a, b, c)
             };
-            let product = left * right;
+            // mul_add is a single fused rounding, matching the hardware instruction (unlike a
+            // separate multiply followed by an add). Negating an operand is exact.
             let result = match second & 0x0f {
-                0x09 => product + addend,
-                0x0b => product - addend,
-                0x0d => -product + addend,
-                _ => -product - addend,
+                0x09 => left.mul_add(right, addend),
+                0x0b => left.mul_add(right, -addend),
+                0x0d => (-left).mul_add(right, addend),
+                _ => (-left).mul_add(right, -addend),
             };
-            let upper = state.xmm[source1] & !u128::from(u64::MAX);
-            state.xmm[index] = upper | u128::from(result.to_bits());
+            u128::from(result.to_bits())
         } else {
-            let source2 = read_operand(memory, decoded.operand, 4, state, true)?;
-            let a = f32::from_bits(state.xmm[source1] as u32);
+            let a = f32::from_bits(first as u32);
             let b = f32::from_bits(source2 as u32);
-            let c = f32::from_bits(state.xmm[index] as u32);
+            let c = f32::from_bits(destination as u32);
             let (left, right, addend) = if second < 0xa0 {
                 (c, b, a)
             } else if second < 0xb0 {
@@ -3023,16 +3199,22 @@ fn execute_vex(
             } else {
                 (a, b, c)
             };
-            let product = left * right;
             let result = match second & 0x0f {
-                0x09 => product + addend,
-                0x0b => product - addend,
-                0x0d => -product + addend,
-                _ => -product - addend,
+                0x09 => left.mul_add(right, addend),
+                0x0b => left.mul_add(right, -addend),
+                0x0d => (-left).mul_add(right, addend),
+                _ => (-left).mul_add(right, -addend),
             };
-            let upper = state.xmm[source1] & !u128::from(u32::MAX);
-            state.xmm[index] = upper | u128::from(result.to_bits());
-        }
+            u128::from(result.to_bits())
+        };
+        // VEX.128 scalar FMA preserves the old destination's upper lanes and clears the YMM
+        // upper half. Using vvvv's upper lanes here would silently invent state.
+        let low_mask = if w {
+            u128::from(u64::MAX)
+        } else {
+            u128::from(u32::MAX)
+        };
+        state.xmm[index] = (destination & !low_mask) | result_bits;
         state.ymm_high[index] = 0;
         state.rip = cursor.address;
         return Ok(());
@@ -4620,10 +4802,18 @@ fn execute_vex(
             let value = state.xmm[usize::from(decoded.reg & 15)] as u32;
             write_operand(memory, decoded.operand, 4, u64::from(value), state, true)?;
         }
-        (0x6e, 1) | (0x7e, 1) if w => {
+        (0x6e, 1) if w => {
+            // VMOVQ xmm1, r/m64: the r/m operand is the source.
             let value = read_operand(memory, decoded.operand, 8, state, true)?;
             state.xmm[usize::from(decoded.reg & 15)] = u128::from(value);
             state.ymm_high[usize::from(decoded.reg & 15)] = 0;
+        }
+        (0x7e, 1) if w => {
+            // VMOVQ r/m64, xmm1: the ModR/M r/m operand is the destination. This is the
+            // mirror image of 0x6E, not another load. Treating it as a load reads the stale
+            // value of the r/m register instead of moving the low xmm lane into it.
+            let value = state.xmm[usize::from(decoded.reg & 15)] as u64;
+            write_operand(memory, decoded.operand, 8, value, state, true)?;
         }
         (0xd6, 1) => {
             let value = state.xmm[usize::from(decoded.reg & 15)] as u64;
@@ -5114,6 +5304,33 @@ fn multiply(value: u64, size: u8, signed: bool, state: &mut GuestState) -> Resul
     Ok(())
 }
 
+/// CF and OF are the only architectural flags defined after a two-operand or immediate IMUL.
+/// They are set when the signed product does not fit the destination width.
+fn set_imul_flags(state: &mut GuestState, size: u8, left: u64, right: u64) {
+    let fits = match size {
+        1 => {
+            let product = i16::from(left as u8 as i8) * i16::from(right as u8 as i8);
+            i8::try_from(product).is_ok()
+        }
+        2 => {
+            let product = i32::from(left as u16 as i16) * i32::from(right as u16 as i16);
+            i16::try_from(product).is_ok()
+        }
+        4 => {
+            let product = i64::from(left as u32 as i32) * i64::from(right as u32 as i32);
+            i32::try_from(product).is_ok()
+        }
+        _ => {
+            let product = i128::from(left as i64) * i128::from(right as i64);
+            i64::try_from(product).is_ok()
+        }
+    };
+    state.rflags &= !(flags::CF | flags::OF);
+    if !fits {
+        state.rflags |= flags::CF | flags::OF;
+    }
+}
+
 fn divide(value: u64, size: u8, signed: bool, state: &mut GuestState) -> Result<(), CpuError> {
     let rip = state.rip;
     if size < 4 {
@@ -5306,6 +5523,143 @@ mod tests {
 
     fn pair(low: f32, high: f32) -> u64 {
         (float_bits(high) << 32) | float_bits(low)
+    }
+
+    #[test]
+    fn cmp_with_a_disp32_memory_operand_reads_the_addressed_value() {
+        // mov rdi, 0x1000; mov rbx, 0xa0; cmp rbx, [rdi+0x140]; hlt
+        // The operand at 0x1140 is far larger than 0xa0, so an unsigned compare sets CF.
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1000
+            0x48, 0xbb, 0xa0, 0, 0, 0, 0, 0, 0, 0, // mov rbx, 0xa0
+            0x48, 0x3b, 0x9f, 0x40, 0x01, 0, 0, // cmp rbx, [rdi+0x140]
+            0xf4,
+        ];
+        let result = run(&code, &[(0x1140, 0x489f_ffe0)]);
+        assert!(result.state.flag(flags::CF), "0xa0 is below the operand");
+        assert!(!result.state.flag(flags::ZF));
+        assert!(result.state.flag(flags::SF), "the subtraction is negative");
+    }
+
+    #[test]
+    fn a_sixteen_bit_conditional_move_copies_only_the_low_word() {
+        // mov rax, 0x123456789abcdef0; mov rcx, 1; test rcx, rcx; cmovne ax, cx;
+        // xor ecx, ecx; test rcx, rcx; cmovne ax, cx; hlt
+        let code = [
+            0x48, 0xb8, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12, // mov rax, imm64
+            0x48, 0xc7, 0xc1, 0x01, 0, 0, 0, // mov rcx, 1
+            0x48, 0x85, 0xc9, // test rcx, rcx
+            0x66, 0x0f, 0x45, 0xc1, // cmovne ax, cx
+            0x48, 0x31, 0xc9, // xor rcx, rcx
+            0x48, 0x85, 0xc9, // test rcx, rcx
+            0x66, 0x0f, 0x45, 0xc1, // cmovne ax, cx (not taken)
+            0xf4,
+        ];
+        let result = run(&code, &[]);
+        // The first move takes the low word; the second leaves it because ZF is set. The upper
+        // 48 bits of RAX must survive both.
+        assert_eq!(result.state.rax(), 0x1234_5678_9abc_0001);
+    }
+
+    #[test]
+    fn a_sixteen_bit_conditional_move_reads_a_memory_source() {
+        // mov rax, 0x123456789abcdef0; mov rdi, 0x1000; mov rcx, 1; test rcx, rcx;
+        // cmovne ax, [rdi+0x140]; hlt
+        let code = [
+            0x48, 0xb8, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12, // mov rax, imm64
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1000
+            0x48, 0xc7, 0xc1, 0x01, 0, 0, 0, // mov rcx, 1
+            0x48, 0x85, 0xc9, // test rcx, rcx
+            0x66, 0x0f, 0x45, 0x87, 0x40, 0x01, 0, 0, // cmovne ax, [rdi+0x140]
+            0xf4,
+        ];
+        let result = run(&code, &[(0x1140, 0xbeef)]);
+        assert_eq!(result.state.rax(), 0x1234_5678_9abc_beef);
+    }
+
+    #[test]
+    fn vmovq_stores_the_low_xmm_lane_into_a_general_register() {
+        // mov rax, 0x1122334455667788; vmovq xmm0, rax; mov rcx, 0;
+        // vmovq rcx, xmm0; hlt
+        let code = [
+            0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // mov rax, imm64
+            0xc4, 0xe1, 0xf9, 0x6e, 0xc0, // vmovq xmm0, rax
+            0x48, 0x31, 0xc9, // xor rcx, rcx
+            0xc4, 0xe1, 0xf9, 0x7e, 0xc1, // vmovq rcx, xmm0
+            0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.registers[GuestState::RCX], 0x1122_3344_5566_7788);
+    }
+
+    #[test]
+    fn vmovq_stores_the_low_xmm_lane_to_memory() {
+        // mov rax, 0x1122334455667788; vmovq xmm0, rax; mov rdi, 0x1000;
+        // vmovq [rdi+0x140], xmm0; hlt
+        let code = [
+            0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // mov rax, imm64
+            0xc4, 0xe1, 0xf9, 0x6e, 0xc0, // vmovq xmm0, rax
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1000
+            0xc4, 0xe1, 0xf9, 0x7e, 0x87, 0x40, 0x01, 0, 0, // vmovq [rdi+0x140], xmm0
+            0xf4,
+        ];
+        let (_, image) = run_image(&code, &[]);
+        assert_eq!(
+            image.arena.read(0x1140, 8).expect("stored"),
+            &0x1122_3344_5566_7788_u64.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn the_allocator_epilogue_updates_the_cursor_and_free_counters() {
+        // The allocator at 0x140069d80 loads its cursor and remaining-free counters as one
+        // 16-byte SSE value, advances the cursor with the low lane, and subtracts the request
+        // from the high lane extracted by vpextrq. Both stores must reach guest memory.
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1000
+            0x48, 0xb8, 0xf0, 0x3f, 0, 0, 0, 0, 0, 0, // mov rax, 0x3ff0
+            0xc5, 0xfa, 0x6f, 0x87, 0x40, 0x01, 0, 0, // vmovdqu xmm0, [rdi+0x140]
+            0xc4, 0xe1, 0xf9, 0x7e, 0xc1, // vmovq rcx, xmm0
+            0x48, 0x01, 0xc1, // add rcx, rax
+            0x48, 0x89, 0x8f, 0x40, 0x01, 0, 0, // mov [rdi+0x140], rcx
+            0xc4, 0xe3, 0xf9, 0x16, 0xc1, 0x01, // vpextrq rcx, xmm0, 1
+            0x48, 0x29, 0xc1, // sub rcx, rax
+            0x48, 0x89, 0x8f, 0x48, 0x01, 0, 0, // mov [rdi+0x148], rcx
+            0x48, 0x3b, 0x8f, 0x50, 0x01, 0, 0, // cmp rcx, [rdi+0x150]
+            0x73, 0x07, // jae +7
+            0x48, 0x89, 0x8f, 0x50, 0x01, 0, 0, // mov [rdi+0x150], rcx
+            0xf4,
+        ];
+        let (result, image) = run_image(
+            &code,
+            &[
+                (0x1140, 0x1471_c1540),
+                (0x1148, 0x20),
+                (0x1150, 0x489f_ffe0),
+            ],
+        );
+        assert_eq!(result.state.rax(), 0x3ff0);
+        let read = |address: usize| {
+            let bytes: [u8; 8] = image.arena.read(address, 8).expect("read").try_into().unwrap();
+            u64::from_le_bytes(bytes)
+        };
+        assert_eq!(read(0x1140), 0x1471_c1540 + 0x3ff0, "cursor advances");
+        assert_eq!(read(0x1148), 0x20_u64.wrapping_sub(0x3ff0), "free shrinks");
+        assert_eq!(read(0x1150), 0x489f_ffe0, "peak only moves down");
+    }
+
+    #[test]
+    fn mov_stores_to_a_disp32_memory_operand() {
+        // mov rdi, 0x1000; mov rcx, 0x1234; mov [rdi+0x140], rcx; mov rax, [rdi+0x140]; hlt
+        let code = [
+            0x48, 0xbf, 0x00, 0x10, 0, 0, 0, 0, 0, 0, // mov rdi, 0x1000
+            0x48, 0xb9, 0x34, 0x12, 0, 0, 0, 0, 0, 0, // mov rcx, 0x1234
+            0x48, 0x89, 0x8f, 0x40, 0x01, 0, 0, // mov [rdi+0x140], rcx
+            0x48, 0x8b, 0x87, 0x40, 0x01, 0, 0, // mov rax, [rdi+0x140]
+            0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax(), 0x1234);
     }
 
     #[test]
@@ -5650,9 +6004,66 @@ mod tests {
 
     #[test]
     fn rejects_unknown_instructions() {
-        let mut image = arcane_loader::load(&synthetic(&[0xcc], &[])).expect("load");
+        // 0xD6 (SALC) is not encodable in 64-bit mode; 0xCC is a defined breakpoint and is
+        // covered by `int3_reports_a_guest_breakpoint_with_the_register_state`.
+        let mut image = arcane_loader::load(&synthetic(&[0xd6], &[])).expect("load");
         let error = Interpreter::new().run(&mut image).unwrap_err();
-        assert!(matches!(error, CpuError::Unsupported { opcode: 0xcc, .. }));
+        assert!(matches!(error, CpuError::Unsupported { opcode: 0xd6, .. }));
+    }
+
+    #[test]
+    fn int3_reports_a_guest_breakpoint_with_the_register_state() {
+        // mov eax, 7; int3; hlt  -- the breakpoint stops before the hlt with RIP unchanged.
+        let code = [0xb8, 7, 0, 0, 0, 0xcc, 0xf4];
+        let error = try_run(&code, &[]).expect_err("breakpoint");
+        match error {
+            CpuError::Breakpoint { rip, registers, .. } => {
+                assert_eq!(rip, 0x1005);
+                assert_eq!(registers.rip, 0x1005, "RIP must not advance past int3");
+                assert_eq!(registers.rax(), 7, "the state before int3 is preserved");
+            }
+            other => panic!("expected a breakpoint, got {other}"),
+        }
+    }
+
+    #[test]
+    fn a_virtual_call_returns_and_a_trap_slot_reports_a_breakpoint() {
+        // mov rsp, 0x11f0; mov rcx, 0x1120; mov rax, [rcx]; call [rax+0x30]; hlt
+        // The object at 0x1120 points at vtable 0x1140; slot +0x30 (0x1170) selects the method.
+        let mut code = vec![
+            0x48, 0xbc, 0xf0, 0x11, 0, 0, 0, 0, 0, 0, // mov rsp, 0x11f0
+            0x48, 0xb9, 0x20, 0x11, 0, 0, 0, 0, 0, 0, // mov rcx, 0x1120
+            0x48, 0x8b, 0x01, // mov rax, [rcx]  (vtable pointer)
+            0xff, 0x50, 0x30, // call [rax+0x30]
+            0xf4, // hlt
+        ];
+        code.resize(0x180, 0);
+        // A normal virtual method at 0x1180: mov eax, 42; ret.
+        code.extend_from_slice(&[0xb8, 42, 0, 0, 0, 0xc3]);
+        let data = [(0x1120_usize, 0x1140_u64), (0x1170, 0x1180)];
+        let result = run(&code, &data);
+        assert_eq!(result.state.rax(), 42);
+        assert_eq!(result.state.rip, 0x101a, "the call returns to the hlt");
+
+        // The same dispatch with a trap slot: the call pushes its return address, then int3 at
+        // 0x1180 stops the run with `this`, the vtable and RSP still in the register file.
+        let mut trap = code.clone();
+        trap[0x180..0x182].copy_from_slice(&[0xcc, 0xc3]);
+        let error = try_run(&trap, &data).expect_err("trap");
+        match error {
+            CpuError::Breakpoint { rip, registers, .. } => {
+                assert_eq!(rip, 0x1180);
+                assert_eq!(registers.rip, 0x1180);
+                assert_eq!(registers.registers[GuestState::RCX], 0x1120, "this");
+                assert_eq!(registers.rax(), 0x1140, "vtable pointer");
+                assert_eq!(
+                    registers.rsp(),
+                    0x11e8,
+                    "the call pushed one eight-byte return address"
+                );
+            }
+            other => panic!("expected a breakpoint, got {other}"),
+        }
     }
 
     #[test]
@@ -6177,5 +6588,161 @@ mod tests {
         let result = run(&code, &[]);
         assert_eq!(result.state.rax() & 0xffff, 0x0100);
         assert_eq!(result.state.registers[2], 0x1122_3344_5566_7788);
+    }
+
+    #[test]
+    fn scalar_fma_reads_register_source_from_xmm_not_rdx() {
+        // xmm2=4, xmm0=2, xmm1=3, RDX=0; vfmadd132ss xmm0,xmm1,xmm2 -> 2*4+3.
+        // The old decoder read EDX as the r/m source and produced 3.
+        let code = [
+            0xb8, 0x00, 0x00, 0x80, 0x40, 0xc5, 0xf9, 0x6e, 0xd0, 0xb8, 0x00, 0x00, 0x00, 0x40,
+            0xc5, 0xf9, 0x6e, 0xc0, 0xb8, 0x00, 0x00, 0x40, 0x40, 0xc5, 0xf9, 0x6e, 0xc8,
+            0x31, 0xd2, 0xc4, 0xe2, 0x71, 0x99, 0xc2, 0xc5, 0xf9, 0x7e, 0xc0, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax() as u32, 11.0_f32.to_bits());
+        assert_eq!(result.state.registers[GuestState::RDX], 0);
+    }
+
+    #[test]
+    fn scalar_fma_preserves_the_old_destination_upper_lanes() {
+        // xmm0 low=2.0 and upper=0xaaaa..., xmm1 low=3.0 and upper=0xbbbb...,
+        // xmm2 low=4.0; vfmadd132ss must leave xmm0's upper lanes at 0xaaaa...
+        let code = [
+            0x48, 0xb8, 0x00, 0x11, 0, 0, 0, 0, 0, 0, 0xf3, 0x0f, 0x6f, 0x00, 0x48, 0xb8,
+            0x10, 0x11, 0, 0, 0, 0, 0, 0, 0xf3, 0x0f, 0x6f, 0x08, 0x48, 0xb8, 0x20, 0x11,
+            0, 0, 0, 0, 0, 0, 0xf3, 0x0f, 0x6f, 0x10, 0xc4, 0xe2, 0x71, 0x99, 0xc2,
+            0xc4, 0xe3, 0x79, 0x16, 0xc0, 0x03, 0xf4,
+        ];
+        let data = [
+            (0x1100, pair(2.0, f32::from_bits(0xaaaa_aaaa))),
+            (0x1108, 0xaaaa_aaaa_aaaa_aaaa),
+            (0x1110, pair(3.0, f32::from_bits(0xbbbb_bbbb))),
+            (0x1118, 0xbbbb_bbbb_bbbb_bbbb),
+            (0x1120, pair(4.0, 0.0)),
+            (0x1128, 0),
+        ];
+        let (result, _) = run_image(&code, &data);
+        assert_eq!(result.state.rax() as u32, 0xaaaa_aaaa);
+    }
+
+    #[test]
+    fn scalar_fma_rounds_once() {
+        // (1+2^-23) * (1-2^-23) - 1 is -2^-46 when fused; a separate multiply rounds to 0.
+        let code = [
+            0xb8, 0x01, 0x00, 0x80, 0x3f, 0xc5, 0xf9, 0x6e, 0xc0, 0xb8, 0x00, 0x00, 0x80,
+            0xbf, 0xc5, 0xf9, 0x6e, 0xc8, 0xb8, 0xff, 0xff, 0x7f, 0x3f, 0xc5, 0xf9, 0x6e,
+            0xd0, 0xc4, 0xe2, 0x71, 0x99, 0xc2, 0xc5, 0xf9, 0x7e, 0xc0, 0xf4,
+        ];
+        let expected = f32::from_bits(0x3f80_0001)
+            .mul_add(f32::from_bits(0x3f7f_ffff), -1.0)
+            .to_bits();
+        assert_ne!(expected, 0);
+        assert_eq!(run(&code, &[]).state.rax() as u32, expected);
+    }
+
+    #[test]
+    fn vptest_ymm_checks_the_high_half() {
+        // Set bit 127 of the high YMM half in both operands. Packing the high halves into a
+        // u128 through a 64-bit shift loses that bit and would incorrectly set ZF.
+        let code = [
+            0xb8, 0x00, 0x11, 0, 0, 0xf3, 0x0f, 0x6f, 0x10, 0xc5, 0xf9, 0xef, 0xc0, 0xc5,
+            0xf1, 0xef, 0xc9, 0xc4, 0xe3, 0x7d, 0x18, 0xc2, 0x01, 0xc4, 0xe3, 0x75, 0x18,
+            0xca, 0x01, 0xc4, 0xe2, 0x7d, 0x17, 0xc1, 0xf4,
+        ];
+        let result = run(&code, &[(0x1100, 0), (0x1108, 1_u64 << 63)]);
+        assert!(!result.state.flag(flags::ZF));
+        assert!(result.state.flag(flags::CF));
+    }
+
+    #[test]
+    fn rdfsbase_returns_fs_base_and_wrfsbase_round_trips() {
+        // mov rbx, 0x1122334455667788; wrfsbase rbx; rdfsbase rax; hlt
+        let code = [
+            0x48, 0xbb, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xf3, 0x48, 0x0f,
+            0xae, 0xd3, 0xf3, 0x48, 0x0f, 0xae, 0xc0, 0xf4,
+        ];
+        assert_eq!(
+            run(&code, &[]).state.rax(),
+            0x1122_3344_5566_7788,
+            "WRFSBASE/RDFSBASE must round-trip"
+        );
+
+        // The /0 form must read the interpreter's existing FS base, not zero.
+        let code = [0xf3, 0x48, 0x0f, 0xae, 0xc0, 0xf4];
+        let mut image = arcane_loader::load(&synthetic(&code, &[])).expect("load");
+        let result = Interpreter::new()
+            .with_fs_base(0x1234_5678_9abc_def0)
+            .run(&mut image)
+            .expect("run");
+        assert_eq!(result.state.rax(), 0x1234_5678_9abc_def0);
+    }
+
+    #[test]
+    fn push_imm32_sign_extends_to_64_bits() {
+        // mov rsp, 0x1180; push -1; pop rax; hlt
+        let code = [
+            0x48, 0xbc, 0x80, 0x11, 0, 0, 0, 0, 0, 0, 0x68, 0xff, 0xff, 0xff, 0xff, 0x58,
+            0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), u64::MAX);
+    }
+
+    #[test]
+    fn c7_word_rip_relative_address_includes_the_two_byte_immediate() {
+        // 66 c7 05 f7 00 00 00 34 12; hlt at 0x1000, target 0x1100.
+        let code = [
+            0x66, 0xc7, 0x05, 0xf7, 0x00, 0x00, 0x00, 0x34, 0x12, 0xf4,
+        ];
+        let (_, image) = run_image(&code, &[(0x1100, 0)]);
+        assert_eq!(image.arena.read(0x1100, 3).expect("store"), &[0x34, 0x12, 0]);
+    }
+
+    #[test]
+    fn imul_immediate_and_two_operand_forms_set_cf_of_on_overflow() {
+        // 0x40000000 * 4 overflows 32 bits; both defined flags must be set.
+        let result = run(
+            &[0xb8, 0x00, 0x00, 0x00, 0x40, 0x69, 0xc0, 4, 0, 0, 0, 0xf4],
+            &[],
+        );
+        assert_eq!(result.state.rax() as u32, 0);
+        assert!(result.state.flag(flags::CF));
+        assert!(result.state.flag(flags::OF));
+
+        let result = run(
+            &[0xb8, 0x02, 0, 0, 0, 0x69, 0xc0, 3, 0, 0, 0, 0xf4],
+            &[],
+        );
+        assert_eq!(result.state.rax() as u32, 6);
+        assert!(!result.state.flag(flags::CF));
+        assert!(!result.state.flag(flags::OF));
+
+        // imul eax, eax (0F AF) is the two-operand form.
+        let result = run(
+            &[0xb8, 0x00, 0x00, 0x00, 0x40, 0x0f, 0xaf, 0xc0, 0xf4],
+            &[],
+        );
+        assert!(result.state.flag(flags::CF));
+        assert!(result.state.flag(flags::OF));
+
+        let result = run(
+            &[0xb8, 0x03, 0, 0, 0, 0xb9, 0x04, 0, 0, 0, 0x0f, 0xaf, 0xc1, 0xf4],
+            &[],
+        );
+        assert_eq!(result.state.rax() as u32, 12);
+        assert!(!result.state.flag(flags::CF));
+        assert!(!result.state.flag(flags::OF));
+    }
+
+    #[test]
+    fn vex_rip_relative_address_includes_the_following_immediate() {
+        // vpxor xmm0,xmm0,xmm0; vshufps xmm0,xmm0,[rip+0xf3],0x40;
+        // vpextrd eax,xmm0,2; hlt. The memory operand is at 0x1100, not 0x10ff.
+        let code = [
+            0xc5, 0xf9, 0xef, 0xc0, 0xc5, 0xf8, 0xc6, 0x05, 0xf3, 0x00, 0x00, 0x00, 0x40,
+            0xc4, 0xe3, 0x79, 0x16, 0xc0, 0x02, 0xf4,
+        ];
+        let result = run(&code, &[(0x1100, pair(2.0, 3.0))]);
+        assert_eq!(result.state.rax() as u32, 2.0_f32.to_bits());
     }
 }

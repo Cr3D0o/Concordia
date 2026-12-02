@@ -196,6 +196,14 @@ impl HostCall for GdkImport {
         for (index, slot) in arguments.iter_mut().take(count.min(8)).enumerate() {
             *slot = read_argument(memory, state, index)?;
         }
+        if trace_enabled() && gdk::normalize_module(&self.module) == "xgameruntime" {
+            eprintln!(
+                "[CALLARGS] {}!{} {:x?}",
+                self.module,
+                self.function,
+                &arguments[..count.min(8)]
+            );
+        }
         if self.function == "RtlCaptureContext" {
             return capture_context(state, memory, arguments[0]);
         }
@@ -214,7 +222,11 @@ impl HostCall for GdkImport {
                 let value = runtime.call(&self.function, &arguments[..count], memory, &self.gdk)?;
                 state.registers[GuestState::RAX] = value;
                 if let Ok(mut gdk) = self.gdk.lock() {
-                    gdk.record(&self.module, &self.function, GdkStatus::Success);
+                    gdk.record(
+                        &self.module,
+                        &self.function,
+                        thread_call_status(&self.function, value),
+                    );
                 }
                 return Ok(());
             }
@@ -231,7 +243,10 @@ impl HostCall for GdkImport {
                 CpuError::Host(format!("{}!{}: {error}", self.module, self.function))
             })?;
         match call.status {
-            GdkStatus::Success | GdkStatus::InvalidParameter | GdkStatus::OutOfMemory => {
+            GdkStatus::Success
+            | GdkStatus::InvalidParameter
+            | GdkStatus::OutOfMemory
+            | GdkStatus::Failure => {
                 state.registers[GuestState::RAX] = call.value;
                 Ok(())
             }
@@ -380,10 +395,11 @@ impl GdkImport {
                     }
                 }
                 Err(error) => {
-                    outcome = Err(CpuError::Host(format!(
-                        "{}: initializer 0x{callback:x} stopped: {error}",
-                        self.function
-                    )));
+                    // Preserve a guest breakpoint's RIP and register snapshot; a `Host` string
+                    // would erase the state the breakpoint diagnostic reports.
+                    outcome = Err(error.with_context(|| {
+                        format!("{}: initializer 0x{callback:x} stopped", self.function)
+                    }));
                     break;
                 }
             }
@@ -593,6 +609,41 @@ impl XboxDispatch {
                 probe: false,
             });
         }
+        // The GDK static library resolves these six `xgameruntime.dll` entry points at run
+        // time. They are documented clean-room exports; `GetProcAddress` returns a token only
+        // because this layer has a handler for it.
+        const XGAMERUNTIME_EXPORTS: [&str; 6] = [
+            "InitializeApiImpl",
+            "InitializeApiImplEx",
+            "InitializeApiImplEx2",
+            "QueryApiImpl",
+            "UninitializeApiImpl",
+            "XErrorReport",
+        ];
+        for (index, function) in XGAMERUNTIME_EXPORTS.iter().enumerate() {
+            let token = DYNAMIC_TOKEN_BASE + 0x100 + (index as u64) * 0x10;
+            dynamic_exports.insert(
+                ("xgameruntime".to_owned(), (*function).to_owned()),
+                token,
+            );
+            routes.push(Route {
+                module: "xgameruntime.dll".to_owned(),
+                function: (*function).to_owned(),
+                token,
+                probe: false,
+            });
+        }
+        // The `XThreadingImpl` vtable stores the same kind of host token in place of a function
+        // pointer, so a guest indirect call through the object lands in this layer without any
+        // synthesized executable guest code.
+        for (index, method) in gdk::XTHREADING_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "xgameruntime.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::object_token(index),
+                probe: false,
+            });
+        }
         if let Ok(mut gdk) = self.gdk.lock() {
             gdk.set_dynamic_exports(dynamic_exports);
         }
@@ -798,6 +849,14 @@ impl ThreadRuntime {
             "CreateMutexW" | "CreateMutexA" => self.create_mutex(arguments),
             "ReleaseMutex" => self.release_mutex(arguments),
             "CreateSemaphoreExW" => self.create_semaphore(arguments),
+            "CreateSemaphoreW" => {
+                // Same object as the Ex form, without the flags/desired-access pair.
+                let attributes = arguments.first().copied().unwrap_or(0);
+                let initial = arguments.get(1).copied().unwrap_or(0);
+                let maximum = arguments.get(2).copied().unwrap_or(0);
+                let name = arguments.get(3).copied().unwrap_or(0);
+                self.create_semaphore(&[attributes, initial, maximum, name, 0, 0])
+            }
             "ReleaseSemaphore" => self.release_semaphore(arguments, memory),
             "SetEvent" => self.set_event(arguments),
             "ResetEvent" => self.reset_event(arguments),
@@ -1342,7 +1401,7 @@ impl ThreadRuntime {
     fn create_semaphore(&self, arguments: &[u64]) -> Result<u64, CpuError> {
         if arguments.get(3).copied().unwrap_or(0) != 0 {
             return Err(CpuError::Host(
-                "kernel32!CreateSemaphoreExW: named semaphores are not implemented".to_owned(),
+                "CreateSemaphore(W/ExW): named semaphores are not implemented".to_owned(),
             ));
         }
         let initial = arguments.get(1).copied().unwrap_or(0) as u32;
@@ -1713,6 +1772,7 @@ pub fn is_thread_export(module: &str, function: &str) -> bool {
                 | "CreateMutexA"
                 | "ReleaseMutex"
                 | "CreateSemaphoreExW"
+                | "CreateSemaphoreW"
                 | "ReleaseSemaphore"
                 | "SetEvent"
                 | "ResetEvent"
@@ -1722,6 +1782,32 @@ pub fn is_thread_export(module: &str, function: &str) -> bool {
                 | "GetCurrentThreadId"
                 | "Sleep"
         )
+}
+
+/// Records the API's own success/failure contract instead of assuming every non-panicking
+/// thread/service call succeeded. A guest can legitimately observe a failed handle or wait.
+fn thread_call_status(function: &str, value: u64) -> GdkStatus {
+    let failed = match function {
+        "CreateThread"
+        | "CreateEventW"
+        | "CreateEventA"
+        | "CreateMutexW"
+        | "CreateMutexA"
+        | "CreateSemaphoreExW"
+        | "CreateSemaphoreW"
+        | "CloseHandle"
+        | "SetEvent"
+        | "ResetEvent"
+        | "ReleaseMutex"
+        | "ReleaseSemaphore" => value == 0,
+        "WaitForSingleObject" | "WaitForSingleObjectEx" => value == u64::from(u32::MAX),
+        _ => false,
+    };
+    if failed {
+        GdkStatus::Failure
+    } else {
+        GdkStatus::Success
+    }
 }
 
 /// Floating-point CRT math uses the Microsoft x64 convention: arguments arrive in XMM0..XMM3
@@ -1799,6 +1885,7 @@ pub fn argument_count(module: &str, function: &str) -> usize {
             "CreateMutexW" | "CreateMutexA" => 3,
             "ReleaseMutex" => 1,
             "CreateSemaphoreExW" => 6,
+            "CreateSemaphoreW" => 4,
             "ReleaseSemaphore" => 3,
             "SetEvent" | "ResetEvent" => 1,
             "WaitForSingleObject" => 2,
@@ -1818,6 +1905,26 @@ pub fn argument_count(module: &str, function: &str) -> usize {
         ("xmem", "XMemVirtualFree") => 3,
         ("xmem", "XMemGetStats") => 1,
         ("xgameruntime", "XGameGetXboxTitleId") => 1,
+        ("xgameruntime", "InitializeApiImpl") => 2,
+        ("xgameruntime", "InitializeApiImplEx") => 3,
+        ("xgameruntime", "InitializeApiImplEx2") => 4,
+        ("xgameruntime", "QueryApiImpl") => 3,
+        ("xgameruntime", "UninitializeApiImpl") => 0,
+        ("xgameruntime", "XErrorReport") => 2,
+        ("xgameruntime", "QueryInterface") => 3,
+        ("xgameruntime", "AddRef") | ("xgameruntime", "Release") => 1,
+        ("xgameruntime", "XThreadSetTimeSensitive") => 2,
+        ("xgameruntime", "XThreadIsTimeSensitive")
+        | ("xgameruntime", "XThreadAssertNotTimeSensitive") => 1,
+        ("xgameruntime", "XTaskQueueCreate") => 4,
+        ("xgameruntime", "XTaskQueueGetPort") => 4,
+        ("xgameruntime", "XTaskQueueDuplicateHandle") => 3,
+        ("xgameruntime", "XTaskQueueDispatch") => 4,
+        ("xgameruntime", "XTaskQueueCloseHandle")
+        | ("xgameruntime", "XTaskQueueGetCurrentProcessTaskQueue")
+        | ("xgameruntime", "XTaskQueueSetCurrentProcessTaskQueue")
+        | ("xgameruntime", "XTaskQueueIsEmpty") => 2,
+        ("xgameruntime", "XTaskQueueTerminate") => 5,
         ("kernel32", "CreateThread") => 6,
         ("kernel32", "CreateEventW") | ("kernel32", "CreateEventA") => 4,
         ("kernel32", "SetEvent") | ("kernel32", "ResetEvent") => 1,
@@ -2039,6 +2146,141 @@ mod tests {
             .expect("handler");
         assert_eq!(state.rax(), 0, "S_OK returns zero");
         assert_eq!(&memory.0[0x40..0x44], &0x1234_5678_u32.to_le_bytes());
+    }
+
+    /// The resolver's ABI is exercised through the same host-call path the interpreter uses.
+    /// The `InitializeApiImplEx2` values are the exact four arguments from the preserved real-title
+    /// trace, and `QueryApiImpl` receives two guest GUID pointers plus an out pointer, so a
+    /// dispatcher argument-count or stack-slot mistake cannot hide behind direct handler tests.
+    #[test]
+    fn the_dispatch_layer_delivers_the_resolver_arguments_the_title_used() {
+        // The low region holds the GUIDs and out pointer; the heap starts at 0x1_0000, where
+        // `QueryApiImpl` writes the XThreadingImpl object and its vtable.
+        let mut memory = Bytes(vec![0_u8; 0x5_0000]);
+        let mut state = GuestState::at(0x145b_8a604);
+        let gdk = Arc::new(Mutex::new(Gdk::new(0x1234_5678, 0x1_0000, 0x4_0000)));
+        let mut initialize = GdkImport {
+            module: "xgameruntime.dll".to_owned(),
+            function: "InitializeApiImplEx2".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        state.registers[GuestState::RCX] = 0x6336_0000_2712;
+        state.registers[GuestState::RDX] = 0x65f4_0000_1edd;
+        state.registers[GuestState::R8] = 2;
+        state.registers[GuestState::R9] = 0;
+        initialize
+            .call_with_memory(0, &mut state, &mut memory)
+            .expect("InitializeApiImplEx2");
+        assert_eq!(state.rax(), 0, "S_OK returns zero");
+        assert_eq!(
+            gdk.lock().expect("gdk").api_impl_versions(),
+            Some((0x6336_0000_2712, 0x65f4_0000_1edd, 2))
+        );
+        assert_eq!(gdk.lock().expect("gdk").api_impl_options(), None);
+
+        memory
+            .write(0x100, &crate::gdk::XTHREADING_ID)
+            .expect("class id");
+        memory
+            .write(0x120, &crate::gdk::IID_IUNKNOWN)
+            .expect("interface id");
+        let mut query = GdkImport {
+            module: "xgameruntime.dll".to_owned(),
+            function: "QueryApiImpl".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        state.registers[GuestState::RCX] = 0x100;
+        state.registers[GuestState::RDX] = 0x120;
+        state.registers[GuestState::R8] = 0x200;
+        query
+            .call_with_memory(0, &mut state, &mut memory)
+            .expect("QueryApiImpl");
+        assert_eq!(state.rax(), 0, "S_OK returns zero");
+        let mut object_bytes = [0_u8; 8];
+        memory.read(0x200, &mut object_bytes).expect("object pointer");
+        let object = u64::from_le_bytes(object_bytes);
+        assert_ne!(object, 0, "XThreadingImpl is modelled");
+        let mut vtable_bytes = [0_u8; 8];
+        memory.read(object, &mut vtable_bytes).expect("vtable pointer");
+        let vtable = u64::from_le_bytes(vtable_bytes);
+        assert_eq!(vtable, object + 16, "the object points at its guest vtable");
+        let mut slot_bytes = [0_u8; 8];
+        memory.read(vtable, &mut slot_bytes).expect("first slot");
+        assert_eq!(
+            u64::from_le_bytes(slot_bytes),
+            crate::gdk::object_token(0),
+            "the first vtable slot is a host-call token"
+        );
+
+        let mut add_ref = GdkImport {
+            module: "xgameruntime.dll".to_owned(),
+            function: "AddRef".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        state.registers[GuestState::RCX] = object;
+        add_ref
+            .call_with_memory(0, &mut state, &mut memory)
+            .expect("AddRef");
+        assert_eq!(state.rax(), 2);
+        let mut release = GdkImport {
+            module: "xgameruntime.dll".to_owned(),
+            function: "Release".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        state.registers[GuestState::RCX] = object;
+        release
+            .call_with_memory(0, &mut state, &mut memory)
+            .expect("Release");
+        assert_eq!(state.rax(), 1);
+    }
+
+    #[test]
+    fn the_dispatch_layer_pins_the_two_and_three_argument_initializer_forms() {
+        let mut memory = Bytes(vec![0_u8; 0x1000]);
+        let mut state = GuestState::at(0x1000);
+        let gdk = Arc::new(Mutex::new(gdk()));
+        let mut plain = GdkImport {
+            module: "xgameruntime.dll".to_owned(),
+            function: "InitializeApiImpl".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        state.registers[GuestState::RCX] = 0x11;
+        state.registers[GuestState::RDX] = 0x22;
+        plain
+            .call_with_memory(0, &mut state, &mut memory)
+            .expect("InitializeApiImpl");
+        assert_eq!(state.rax(), 0);
+        assert_eq!(
+            gdk.lock().expect("gdk").api_impl_versions(),
+            Some((0x11, 0x22, 0))
+        );
+        let mut ex = GdkImport {
+            module: "xgameruntime.dll".to_owned(),
+            function: "InitializeApiImplEx".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        state.registers[GuestState::RCX] = 0x33;
+        state.registers[GuestState::RDX] = 0x44;
+        state.registers[GuestState::R8] = 0x55;
+        ex.call_with_memory(0, &mut state, &mut memory)
+            .expect("InitializeApiImplEx");
+        assert_eq!(state.rax(), 0);
+        assert_eq!(
+            gdk.lock().expect("gdk").api_impl_versions(),
+            Some((0x33, 0x44, 0x55))
+        );
     }
 
     #[test]
@@ -2571,6 +2813,23 @@ mod tests {
         assert_eq!(calls[0].function, "XGameRuntimeInitialize");
         assert!(calls[0].status.is_success());
         std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    #[test]
+    fn thread_call_status_follows_the_api_contract() {
+        assert_eq!(thread_call_status("CreateThread", 0), GdkStatus::Failure);
+        assert_eq!(thread_call_status("CreateThread", 0x101), GdkStatus::Success);
+        assert_eq!(thread_call_status("CloseHandle", 0), GdkStatus::Failure);
+        assert_eq!(thread_call_status("CloseHandle", 1), GdkStatus::Success);
+        assert_eq!(
+            thread_call_status("WaitForSingleObject", u64::from(u32::MAX)),
+            GdkStatus::Failure
+        );
+        assert_eq!(
+            thread_call_status("WaitForSingleObject", WAIT_TIMEOUT),
+            GdkStatus::Success
+        );
+        assert_eq!(thread_call_status("Sleep", 0), GdkStatus::Success);
     }
 
     #[test]

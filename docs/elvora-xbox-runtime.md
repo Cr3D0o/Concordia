@@ -1,14 +1,14 @@
 # Xbox runtime: mapper, x86-64 execution, GDK HLE, graphics and audio/input
 
-> **Current status (2026-12-01).** A retail `game_scarlett_master.exe` from the installed
+> **Current status (2026-12-02).** A retail `game_scarlett_master.exe` from the installed
 > `/Volumes/T7 Shield/PS5/GTA6` package is mapped read-only at `0x140000000`: 120,179,340 section
-> bytes, 598,282 DIR64 relocations, 45 bound imports and 542 unresolved imports across 68 modules.
+> bytes, 598,282 DIR64 relocations, 93 bound imports and 494 unresolved imports across 68 modules.
 > The TLS template is 5,248 bytes with two callbacks; TLS index 0 and the main thread's TEB slot
-> are now installed. Both TLS callbacks run, guest entry executes, and the trace reaches Windows
-> CRT/API-set startup calls (an earlier instrumented run also reached a `_initterm` initializer). It
-> then spins in a guest CRT lock wait on an event (`WaitForSingleObjectEx`, 100 ms timeouts) with
-> zero live guest threads, so no producer can signal it. No GDK service, graphics device or frame
-> has been reached. The `xbox-stages` command reports this staged state; it does not execute.
+> are installed. Both TLS callbacks run and guest entry executes under the diagnostic probe path.
+> The trace completes `_initterm_e`, passes the CRT stack-cookie check, and reaches initializer
+> `0x14271a3f0`, where a virtual call through vtable slot `+0x30` lands on the intentional `int3`
+> stub at `0x1422106e0`. No GDK service, graphics device or frame has been reached. The
+> `xbox-stages` command reports this staged state; it does not execute.
 >
 > Earlier text below that says “no GTA6 folder”, “TLS index written to 1”, “AVX/VEX unsupported”
 > or “PE IAT binding and relocations are missing” is superseded by this section and by the current
@@ -216,8 +216,8 @@ Every token the loader bound is registered with the interpreter as a host call. 
 guest register file and the same `Memory` the CPU is executing against, reads arguments with the
 Microsoft x64 convention (`RCX`, `RDX`, `R8`, `R9`, then the stack behind the 32-byte shadow
 space), calls the GDK layer and writes the result to `RAX`. An invalid guest pointer is an error
-naming the address; a bound export with no implementation (`D3D12X*`) stops the run with its
-reason instead of returning zero. The full coverage matrix is in
+naming the address. Graphics exports without an implementation are left unbound; a direct call
+returns an explicit refusal rather than a fake device. The full coverage matrix is in
 [`xbox-import-dispatch.md`](xbox-import-dispatch.md).
 
 ### Base relocations (`arcane-xbox::relocations`)
@@ -342,7 +342,7 @@ operand-size semantics generally.
 
 1. The title's CRT startup spins waiting for a guest lock/event with no live producer thread;
    per-thread CRT/TEB state and the missing producer path are the earliest current blocker.
-2. 542 imports remain unresolved across Windows CRT/API-set and console modules; every one is
+2. 494 imports remain unresolved across Windows CRT/API-set and console modules; every one is
    listed by `xbox-load`/`xbox-stages`, and no unresolved import is bound to a dummy.
 3. Per-thread TLS attach/detach callbacks, `ExitThread` and APC delivery are incomplete.
 4. `d3d12_xs` has no device, so no frame is ever produced by the title.
@@ -350,12 +350,15 @@ operand-size semantics generally.
 
 ## Next gates
 
-1. Diagnose the CRT lock/event wait: install per-thread CRT/TEB state and the producer that should
-   signal the event, rather than treating a timeout as success.
-2. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
-3. Replace the `d3d12_xs` refusal with a device object and a command-queue translation onto the
+1. Resolve the `int3` virtual thunk at `0x1422106e0` by determining whether the object at
+   `0x1471c1560` requires an initializer or a different vtable that is not reached yet. Do not patch
+   the stub or treat it as a return.
+2. Load the game-local support PEs and implement their required loader/dynamic-export interfaces;
+   this is the main path to reducing the 494 unresolved imports.
+3. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
+4. Replace the `d3d12_xs` refusal with a device object and a command-queue translation onto the
    existing `GpuBackend`, then add a real Metal backend behind that trait.
-4. Decode the RDNA instruction subset needed by the first translated shader with an authoritative
+5. Decode the RDNA instruction subset needed by the first translated shader with an authoritative
    ISA reference, then bind resources and root signatures.
-5. Wire output audio to `WavSink` and a CoreAudio unit, and poll a GameController source in the
+6. Wire output audio to `WavSink` and a CoreAudio unit, and poll a GameController source in the
    engine loop.

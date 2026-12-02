@@ -5,14 +5,14 @@ The short version: IAT binding alone was not execution. The dispatch layer now r
 handler per bound stub token, gives it the guest memory the instruction is running against, and
 applies the Microsoft x64 calling convention.
 
-> **Current startup coverage (2026-12-02).** The retail title now binds **47** imports and leaves
-> **540 unresolved** across 68 modules. The bound set is no longer only GDK: it includes the
+> **Current startup coverage (2026-12-02).** The retail title binds **93** imports and leaves
+> **494 unresolved** across 68 modules. The bound set is no longer only GDK: it includes the
 > Windows system-info, profile, library-loader, interlocked, synchronization and CRT runtime/stdio
-> exports listed below. `xbox-load --probe-unresolved` completes `_initterm_e`; `_initterm`'s
-> first non-null callback (index 1) gets past the synthetic OEM `ConsoleMode` guard and then
-> blocks on the condition-variable fallback event `0x1000`, which nothing signals. `GetProcAddress`
-> still returns `NULL` with `ERROR_PROC_NOT_FOUND`; implementing `SleepConditionVariableCS` and
-> `WakeAllConditionVariable` remains the semantic fix.
+> exports listed below. `xbox-load --probe-unresolved` completes `_initterm_e`; later static
+> constructors pass the synthetic OEM `ConsoleMode` guard and the stack-cookie check, then reach
+> initializer `0x14271a3f0`, which stops on an intentional `int3` virtual thunk at
+> `0x1422106e0`. `GetProcAddress` still returns `NULL` with `ERROR_PROC_NOT_FOUND` for names it
+> cannot resolve; refusal-only graphics exports are unresolved, not bound.
 
 ## Pipeline
 
@@ -26,8 +26,10 @@ applies the Microsoft x64 calling convention.
 4. The handler reads arguments (`RCX`, `RDX`, `R8`, `R9`; later ones behind the 32-byte shadow
    space). GDK exports go to [`Gdk::call`]; kernel32 thread exports go to the dispatch-level
    `ThreadRuntime`, which can allocate guest stacks, start host threads and wait on their handles.
-5. A bound export with a structured refusal (`D3D12X*`) fails with a `CpuError::Host` naming the
-   module, function and reason. It never reports a silent success.
+5. Graphics exports with no implementation are not bound at all, so a probe call stops at the
+   unresolved IAT. `D3D12ConfigureVirtualMemoryX` is bound only as a policy check and never
+   creates a device; a direct call to an unsupported D3D12.X export is an explicit refusal, never
+   a silent success.
 
 ## Coverage matrix
 
@@ -40,7 +42,7 @@ applies the Microsoft x64 calling convention.
 | `xgameruntime` | `XGameIsCurrentGameActive` | 0 | `GdkImport` | implemented | no | through `Gdk` tests |
 | `xgameruntime` | `XGameActivate` | 0 | `GdkImport` | implemented | no | through `Gdk` tests |
 | `xgameruntime` | `XGameDeactivate` | 0 | `GdkImport` | implemented | no | through `Gdk` tests |
-| `xmem` | `XMemVirtualAlloc` | 4 | `GdkImport` | implemented in the loaded guest space, 64 KiB granularity | yes | unit + guest store to returned pointer |
+| `xmem` | `XMemVirtualAlloc` | 5 | `GdkImport` | implemented in the loaded guest space, 64 KiB granularity | yes | unit + guest store to returned pointer |
 | `xmem` | `XMemVirtualFree` | 3 | `GdkImport` | implemented | yes | unit |
 | `xmem` | `XMemGetStats` | 1 | `GdkImport` | implemented; writes guest memory | no | unit |
 | `kernel32` | `CreateThread` | 6 | `ThreadRuntime` | real host thread, guest stack and `hlt` return sentinel; parameter in `RCX` | yes for multithreaded titles | dispatch + thread body writes guest memory |
@@ -59,13 +61,19 @@ applies the Microsoft x64 calling convention.
 | `api-ms-win-crt-runtime/stdio/locale` | `_initterm`, `_initterm_e`, `_set_app_type`, `_configure_narrow_argv`, `_initialize_narrow_environment`, `_set_fmode`, `_get_fmode`, `__p__commode`, `__p__fmode`, `_register_onexit_function`, `_configthreadlocale` | varies | dispatch + `Gdk` | re-entrant initializer execution, guest-backed globals, onexit registry, locale state | yes | guest trace + unit |
 | `vcruntime140` / CRT string | `memset`, `memcpy`, `memmove`, `memcmp`, `strlen` | 3/1 | `windows` | bounded/chunked guest-memory semantics; 256 MiB per-call safety limit and explicit refusal above it | yes | unit |
 | `advapi32` | `RegOpenKeyW`, `RegQueryValueExW`, `RegCloseKey` | 3, 6, 1 | `GdkImport` | synthetic monotonic handles for predefined hives; HKLM OEM `ConsoleMode` is a synthetic `0x60` DWORD (the lowest value whose returned status the caller accepts; zero trips its assertion), every other value is `ERROR_FILE_NOT_FOUND`, a closed handle is invalid | yes | unit |
-| `d3d12_xs` | `D3D12X*` | 3 | `GdkImport` | bound, then explicit `NotSupported` | yes for graphics | refusal test |
+| `d3d12_xs` | `D3D12ConfigureVirtualMemoryX` | 1 | `GdkImport` | policy validation only; no device | no | unit |
+| `d3d12_xs` | `D3D12XboxCreateDevice` | 3 | `GdkImport` | **unresolved**, direct call is an explicit `NotSupported`; no fake object | yes for graphics | refusal test |
+| `d3d12_xs` | `D3D12SerializeVersionedRootSignature` | 0 (see note) | `GdkImport` | **unresolved**, direct call is an explicit `NotSupported`; no fake object | yes for graphics | refusal test |
+
+`D3D12SerializeVersionedRootSignature` is not in the `D3D12X*` prefix group in
+`argument_count`, so it currently reads 0 arguments; that is harmless only because the import is
+unresolved and cannot be called. Implementing it requires an explicit 3-argument ABI row first.
 
 Everything else in `xgameruntime` or `xmem` is `Unresolved` at load time rather than bound to a
 guess. Modules outside the GDK surface are `MissingModule`; a Windows module imported by mistake is
 never silently zero-filled with a different function.
 
-The 540 remaining unresolved imports are listed individually by `xbox-load`; the first one reached
+The 494 remaining unresolved imports are listed individually by `xbox-load`; the first one reached
 is whichever the guest calls next, not a whitelist. Dynamic `GetProcAddress` exports, named events,
 contended critical sections and alertable/APC waits are explicit limitations, not success paths.
 

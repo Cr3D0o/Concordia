@@ -61,6 +61,7 @@ pub struct MemoryPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanError {
     NotX86_64(u16),
+    NotPe32Plus(u16),
     InvalidBase(u64),
     InvalidImageSize,
     AddressOverflow,
@@ -75,6 +76,10 @@ impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotX86_64(machine) => write!(f, "PE machine 0x{machine:04x} is not x86-64"),
+            Self::NotPe32Plus(machine) => write!(
+                f,
+                "PE machine 0x{machine:04x} is x86-64 but the optional header is not PE32+"
+            ),
             Self::InvalidBase(base) => {
                 write!(f, "preferred base 0x{base:x} is not 64 KiB aligned")
             }
@@ -124,6 +129,9 @@ fn protection(section: &pe::Section) -> Result<Protection, PlanError> {
 pub fn plan(image: &pe::Image) -> Result<MemoryPlan, PlanError> {
     if !image.is_x86_64() {
         return Err(PlanError::NotX86_64(image.machine));
+    }
+    if !image.is_64_bit {
+        return Err(PlanError::NotPe32Plus(image.machine));
     }
     if image.image_base % ALLOCATION_GRANULARITY != 0 {
         return Err(PlanError::InvalidBase(image.image_base));
@@ -333,6 +341,13 @@ mod tests {
         assert_eq!(plan.regions[1].file_size, 0x800);
         assert_eq!(plan.regions[1].zero_fill, 0);
         assert_eq!(plan.tls_directory, Some((0x1_4000_3100, 0x40)));
+    }
+
+    #[test]
+    fn rejects_a_non_pe32_plus_image() {
+        let mut image = image();
+        image.is_64_bit = false;
+        assert!(matches!(plan(&image), Err(PlanError::NotPe32Plus(_))));
     }
 
     #[test]

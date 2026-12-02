@@ -152,7 +152,10 @@ impl LoadedXbox {
     /// expects at a function entry. There is no guard page yet; the region is exactly the pages
     /// asked for.
     pub fn allocate_stack(&mut self, pages: u64) -> Result<u64, LoadError> {
-        let len = pages.max(1) * arcane_mem::GUEST_PAGE;
+        let len = pages
+            .max(1)
+            .checked_mul(arcane_mem::GUEST_PAGE)
+            .ok_or_else(|| LoadError::Plan("the requested stack size overflows".to_owned()))?;
         let region = self.with_space(|space| {
             space.allocate(
                 len,
@@ -198,6 +201,207 @@ impl LoadedXbox {
     pub fn read_guest_u64(&self, address: u64) -> Option<u64> {
         let bytes = self.read_guest(address, 8)?;
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    /// Names the mapped section that contains a guest address. The loader maps only the title, so
+    /// an address outside its sections is reported as such rather than attributed to a module.
+    pub fn describe_guest_address(&self, address: u64) -> String {
+        match self
+            .sections
+            .iter()
+            .find(|section| section.contains(address))
+        {
+            Some(section) => format!(
+                "main image {} (0x{:x}-0x{:x}, {})",
+                section.label,
+                section.start,
+                section.end(),
+                section.protection.label()
+            ),
+            None => "outside the main image's mapped sections".to_owned(),
+        }
+    }
+
+    fn hex_bytes(&self, address: u64, length: usize) -> String {
+        match self.read_guest(address, length) {
+            Some(bytes) => bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            None => "unreadable".to_owned(),
+        }
+    }
+
+    /// Classifies the instruction that ends at `return_address` as a direct `E8` call or an
+    /// `FF /2` indirect call, using only guest bytes. `None` means no call encoding ends exactly
+    /// at that address, which is what a jump or an unusual entry sequence looks like.
+    fn describe_call_site(&self, return_address: u64) -> Option<String> {
+        // Longest encoding first: a shorter suffix of a real instruction can otherwise look like
+        // a call by accident.
+        for length in (2..=8_u64).rev() {
+            let Some(start) = return_address.checked_sub(length) else {
+                continue;
+            };
+            let Some(bytes) = self.read_guest(start, usize::try_from(length).ok()?) else {
+                continue;
+            };
+            let mut index = 0_usize;
+            while index < bytes.len() && matches!(bytes[index], 0x40..=0x4f) {
+                index += 1;
+            }
+            if index >= bytes.len() {
+                continue;
+            }
+            if bytes[index] == 0xe8 {
+                if bytes.len() == index + 5 {
+                    let displacement = i32::from_le_bytes([
+                        bytes[index + 1],
+                        bytes[index + 2],
+                        bytes[index + 3],
+                        bytes[index + 4],
+                    ]);
+                    let target = return_address.wrapping_add_signed(i64::from(displacement));
+                    return Some(format!(
+                        "direct call (E8 rel32) at 0x{start:x} targeting 0x{target:x}"
+                    ));
+                }
+                continue;
+            }
+            if bytes[index] != 0xff || bytes.len() < index + 2 {
+                continue;
+            }
+            let modrm = bytes[index + 1];
+            if (modrm >> 3) & 7 != 2 {
+                continue;
+            }
+            let mode = modrm >> 6;
+            let rm = modrm & 7;
+            let mut expected = index + 2;
+            if mode == 3 {
+                // `call r64`.
+            } else {
+                if rm == 4 {
+                    if bytes.len() <= expected {
+                        continue;
+                    }
+                    expected += 1; // SIB
+                    if mode == 0 && bytes[expected - 1] & 7 == 5 {
+                        expected += 4; // SIB base 5 means a 32-bit displacement.
+                    }
+                } else if mode == 0 && rm == 5 {
+                    expected += 4; // RIP-relative displacement.
+                }
+                match mode {
+                    0 => {}
+                    1 => expected += 1,
+                    2 => expected += 4,
+                    _ => continue,
+                }
+            }
+            if bytes.len() == expected {
+                return Some(format!("indirect call (FF /2) at 0x{start:x}"));
+            }
+        }
+        None
+    }
+
+    /// A structured report for a guest breakpoint. It reads guest memory only; it never changes
+    /// register or memory state, and the CPU has already stopped at the `int3`.
+    pub fn render_breakpoint(
+        &self,
+        rip: u64,
+        registers: &GuestState,
+        thread: &str,
+        stage: &str,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let rsp = registers.rsp();
+        let return_address = self.read_guest_u64(rsp);
+        let _ = writeln!(out, "breakpoint: guest int3 (#BP) at 0x{rip:x}");
+        let _ = writeln!(
+            out,
+            "  classification: guest breakpoint; x86 raises #BP and this runtime has no guest IDT or exception model, so execution stops without advancing RIP"
+        );
+        let _ = writeln!(out, "  thread: {thread}");
+        let _ = writeln!(out, "  stage: {stage}");
+        let _ = writeln!(out, "  address: {}", self.describe_guest_address(rip));
+        let _ = writeln!(
+            out,
+            "  rip=0x{rip:x} rsp=0x{rsp:x} rflags=0x{:x}",
+            registers.rflags
+        );
+        let names = [
+            "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10",
+            "r11", "r12", "r13", "r14", "r15",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            let _ = write!(out, "  {name}=0x{:x}", registers.registers[index]);
+            if index % 4 == 3 {
+                out.push('\n');
+            }
+        }
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let _ = writeln!(
+            out,
+            "  gs_base=0x{:x} fs_base=0x{:x}",
+            registers.gs_base, registers.fs_base
+        );
+        let _ = writeln!(
+            out,
+            "  xmm0=0x{:032x} xmm1=0x{:032x}",
+            registers.xmm[0], registers.xmm[1]
+        );
+        for offset in [0_u64, 8, 0x10, 0x18] {
+            let value = self.read_guest_u64(rsp.wrapping_add(offset));
+            let _ = writeln!(
+                out,
+                "  stack[rsp+0x{offset:x}] = {}",
+                value.map_or_else(
+                    || "unreadable".to_owned(),
+                    |value| format!("0x{value:x}")
+                )
+            );
+        }
+        match return_address {
+            Some(address) => {
+                let _ = writeln!(
+                    out,
+                    "  caller: return address 0x{address:x} ({})",
+                    self.describe_guest_address(address)
+                );
+                match self.describe_call_site(address) {
+                    Some(description) => {
+                        let _ = writeln!(out, "  call site: {description}");
+                    }
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "  call site: no E8/FF /2 call encoding ends at the return address (entered by a jump or a non-standard call sequence)"
+                        );
+                    }
+                }
+            }
+            None => {
+                let _ = writeln!(out, "  caller: the return address at [rsp] is unreadable");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "  preceding bytes: {}",
+            self.hex_bytes(rip.saturating_sub(16), 16)
+        );
+        let _ = writeln!(out, "  instruction bytes: {}", self.hex_bytes(rip, 16));
+        if self.read_guest(rip, 2).as_deref() == Some(&[0xcc, 0xc3]) {
+            let _ = writeln!(
+                out,
+                "  destination: a two-byte int3; ret leaf, which is a deliberately unreachable trap rather than a function that returns"
+            );
+        }
+        out
     }
 
     /// A snapshot of the unified space's committed memory and allocator health. Returns `None`
@@ -499,7 +703,12 @@ pub fn load(
             }
             _ => None,
         };
-        let guest = actual_base + (region.start - plan.image_base);
+        let offset = region.start.checked_sub(plan.image_base).ok_or_else(|| {
+            LoadError::Plan(format!("region {} starts below the image base", region.name))
+        })?;
+        let guest = actual_base.checked_add(offset).ok_or_else(|| {
+            LoadError::Plan(format!("region {} overflows the guest address", region.name))
+        })?;
         let mapped = space.map(
             guest,
             len,
@@ -630,7 +839,11 @@ pub fn load(
         .collect();
 
     Ok(LoadedXbox {
-        entry: actual_base + (plan.entry - plan.image_base),
+        entry: actual_base
+            .checked_add(plan.entry.checked_sub(plan.image_base).ok_or_else(|| {
+                LoadError::Plan("the entry point is below the image base".to_owned())
+            })?)
+            .ok_or_else(|| LoadError::Plan("the entry point overflows".to_owned()))?,
         image_base: actual_base,
         preferred_base: plan.image_base,
         image_size: plan.image_size,
@@ -702,7 +915,7 @@ pub(crate) mod tests {
         put32(&mut bytes, optional + 108, 16);
         // Directories: import (1), base relocations (5), TLS (9).
         put32(&mut bytes, optional + 112 + 8, 0x2200);
-        put32(&mut bytes, optional + 112 + 12, 60);
+        put32(&mut bytes, optional + 112 + 12, 80);
         put32(&mut bytes, optional + 112 + 40, 0x3000);
         put32(&mut bytes, optional + 112 + 44, 12);
         put32(&mut bytes, optional + 112 + 72, 0x2300);
@@ -882,6 +1095,130 @@ pub(crate) mod tests {
         assert_eq!(run.state.rax(), 9);
         assert_eq!(run.instructions, 2);
         std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn loads_at_an_alternate_base_and_relocates_every_address() {
+        let _guard = space_guard();
+        let (path, bytes) = write_fixture();
+        let image = xbox_detect::pe::read_path(&path)
+            .expect("pe")
+            .expect("image");
+        let plan = xbox_detect::memory::plan(&image).expect("plan");
+        let alternate = BASE + 0x1_0000;
+        let loaded = load(
+            &bytes,
+            &image,
+            &plan,
+            LoadOptions {
+                image_base: Some(alternate),
+                ..LoadOptions::default()
+            },
+        )
+        .expect("alternate load");
+        assert_eq!(loaded.image_base, alternate);
+        assert_eq!(loaded.entry, alternate + 0x1000);
+        assert_eq!(
+            loaded.read_guest_u64(alternate + 0x2108).expect("relocated"),
+            alternate + 0x1000
+        );
+        assert_eq!(loaded.tls.as_ref().expect("tls").index_slot, alternate + 0x2100);
+        assert_ne!(loaded.read_guest_u64(alternate + 0x2000).expect("iat"), 0);
+        assert!(loaded.startable(), "{}", loaded.render());
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_breakpoint_report_names_the_section_caller_and_state() {
+        let _guard = space_guard();
+        let (path, bytes) = write_fixture();
+        let image = xbox_detect::pe::read_path(&path)
+            .expect("pe")
+            .expect("image");
+        let plan = xbox_detect::memory::plan(&image).expect("plan");
+        let mut loaded = load(&bytes, &image, &plan, LoadOptions::default()).expect("load");
+        let entry = loaded.entry;
+        let stack = loaded.allocate_stack(1).expect("stack");
+        // A direct E8 call in writable data: its return address is the byte after the encoding.
+        let call_site = loaded.image_base + 0x2010;
+        loaded
+            .with_space(|space| space.write(call_site, &[0xe8, 0, 0, 0, 0]))
+            .expect("call site");
+        let return_address = call_site + 5;
+        loaded
+            .with_space(|space| space.write(stack - 8, &return_address.to_le_bytes()))
+            .expect("return address");
+        let mut registers = GuestState::at(entry);
+        registers.registers[GuestState::RSP] = stack - 8;
+        registers.registers[GuestState::RCX] = 0x2800;
+        let report = loaded.render_breakpoint(entry, &registers, "main", "unit test");
+        assert!(report.contains("guest int3"), "{report}");
+        assert!(report.contains("main image .text"), "{report}");
+        assert!(report.contains("return address 0x"), "{report}");
+        assert!(report.contains("direct call (E8 rel32)"), "{report}");
+        assert!(report.contains("rcx=0x2800"), "{report}");
+        assert!(report.contains("thread: main"), "{report}");
+        assert!(report.contains("stage: unit test"), "{report}");
+        // Rendering is read-only: the image byte the report described is unchanged.
+        assert_eq!(loaded.read_guest(entry, 1), Some(vec![0xb8]));
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn a_short_import_directory_is_malformed_not_empty() {
+        let _guard = space_guard();
+        let mut bytes = fixture();
+        // The import directory exists but is shorter than one descriptor.
+        put32(&mut bytes, 0x98 + 112 + 12, 10);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("arcane-short-import-{stamp}"));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let path = folder.join("game_scarlett_master.exe");
+        std::fs::write(&path, &bytes).expect("write");
+        let error = load_path(&path, LoadOptions::default()).expect_err("must reject");
+        assert!(matches!(error, LoadError::Import(_)), "{error}");
+        std::fs::remove_dir_all(&folder).expect("cleanup");
+    }
+
+    #[test]
+    fn an_iat_inside_executable_code_is_rejected() {
+        let _guard = space_guard();
+        let mut bytes = fixture();
+        // First descriptor: make both the lookup table and the IAT point at .text.
+        put32(&mut bytes, 0x600, 0x1000);
+        put32(&mut bytes, 0x610, 0x1000);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("arcane-bad-iat-{stamp}"));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let path = folder.join("game_scarlett_master.exe");
+        std::fs::write(&path, &bytes).expect("write");
+        let error = load_path(&path, LoadOptions::default()).expect_err("IAT must be rejected");
+        assert!(matches!(error, LoadError::Import(_)), "{error}");
+        std::fs::remove_dir_all(&folder).expect("cleanup");
+    }
+
+    #[test]
+    fn a_tls_index_inside_read_only_code_is_rejected() {
+        let _guard = space_guard();
+        let mut bytes = fixture();
+        put64(&mut bytes, 0x710, BASE + 0x1000);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("arcane-bad-tls-{stamp}"));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let path = folder.join("game_scarlett_master.exe");
+        std::fs::write(&path, &bytes).expect("write");
+        let error = load_path(&path, LoadOptions::default()).expect_err("TLS index must be rejected");
+        assert!(matches!(error, LoadError::Tls(_)), "{error}");
+        std::fs::remove_dir_all(&folder).expect("cleanup");
     }
 
     #[test]

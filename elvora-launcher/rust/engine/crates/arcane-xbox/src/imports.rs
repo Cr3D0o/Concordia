@@ -20,6 +20,9 @@ const MAX_DESCRIPTORS: usize = 4096;
 const MAX_THUNKS: usize = 16384;
 /// Module and function names are short; a longer one is unreadable.
 const MAX_NAME: usize = 256;
+/// Total imports across all descriptors. This is independent of the per-table limits so many
+/// descriptors cannot reuse one table to amplify a small PE into millions of host allocations.
+const MAX_IMPORTS: usize = 65_536;
 /// The spacing between two import stubs.
 pub const STUB_STRIDE: u64 = 16;
 
@@ -100,9 +103,10 @@ pub struct ImportReport {
 }
 
 impl ImportReport {
-    /// Every import has a host implementation.
+    /// Every import has a host implementation and the table was read completely. A truncated
+    /// table cannot prove that no later import was missed.
     pub fn all_resolved(&self) -> bool {
-        self.unresolved == 0
+        self.unresolved == 0 && !self.truncated
     }
 
     pub fn by_module(&self, module: &str) -> Vec<&ImportSymbol> {
@@ -205,20 +209,45 @@ pub fn stub_bytes(view: &PeView<'_>) -> Result<u64, ImportError> {
         return Ok(0);
     };
     if directory_size < 20 {
-        return Ok(0);
+        return Err(ImportError::Malformed(format!(
+            "the import directory is {directory_size} bytes, shorter than one 20-byte descriptor"
+        )));
     }
-    let descriptor_limit = (directory_size as usize / 20).min(MAX_DESCRIPTORS);
+    let descriptor_limit = directory_size as usize / 20;
+    if descriptor_limit > MAX_DESCRIPTORS {
+        return Err(ImportError::Malformed(format!(
+            "the import directory declares {descriptor_limit} descriptors, over the {MAX_DESCRIPTORS} limit"
+        )));
+    }
     let mut symbols = 0_u64;
+    let mut terminated = false;
     for index in 0..descriptor_limit {
         let at = directory_rva
             .checked_add((index * 20) as u32)
             .ok_or_else(|| ImportError::Malformed("the import directory overflows".to_owned()))?;
-        let Some(name_rva) = view.u32(at + 12) else {
-            break;
-        };
-        let lookup = view.u32(at).unwrap_or(0);
-        let first_thunk = view.u32(at + 16).unwrap_or(0);
+        let name_at = at.checked_add(12).ok_or_else(|| {
+            ImportError::Malformed("an import descriptor overflows".to_owned())
+        })?;
+        let first_thunk_at = at.checked_add(16).ok_or_else(|| {
+            ImportError::Malformed("an import descriptor overflows".to_owned())
+        })?;
+        let name_rva = view.u32(name_at).ok_or_else(|| {
+            ImportError::Malformed(format!(
+                "import descriptor {index} is truncated at RVA 0x{at:x}"
+            ))
+        })?;
+        let lookup = view.u32(at).ok_or_else(|| {
+            ImportError::Malformed(format!(
+                "import descriptor {index} has no readable lookup table"
+            ))
+        })?;
+        let first_thunk = view.u32(first_thunk_at).ok_or_else(|| {
+            ImportError::Malformed(format!(
+                "import descriptor {index} has no readable IAT"
+            ))
+        })?;
         if name_rva == 0 && lookup == 0 && first_thunk == 0 {
+            terminated = true;
             break;
         }
         let thunks = if lookup != 0 { lookup } else { first_thunk };
@@ -227,22 +256,69 @@ pub fn stub_bytes(view: &PeView<'_>) -> Result<u64, ImportError> {
                 "import descriptor {index} has no thunk table"
             )));
         }
+        let mut thunk_terminated = false;
         for thunk in 0..MAX_THUNKS {
-            let Some(at) = thunks.checked_add((thunk * 8) as u32) else {
-                break;
-            };
-            let Some(entry) = view.u64(at) else {
-                break;
-            };
+            let at = thunks
+                .checked_add((thunk * 8) as u32)
+                .ok_or_else(|| {
+                    ImportError::Malformed(format!(
+                        "the thunk table for descriptor {index} overflows"
+                    ))
+                })?;
+            let entry = view.u64(at).ok_or_else(|| {
+                ImportError::Malformed(format!(
+                    "the thunk table for descriptor {index} is truncated at RVA 0x{at:x}"
+                ))
+            })?;
             if entry == 0 {
+                thunk_terminated = true;
                 break;
             }
-            symbols = symbols.saturating_add(1);
+            symbols = symbols.checked_add(1).ok_or_else(|| {
+                ImportError::Malformed("the import count overflows".to_owned())
+            })?;
+            if symbols > MAX_IMPORTS as u64 {
+                return Err(ImportError::Malformed(format!(
+                    "the image imports more than {MAX_IMPORTS} symbols"
+                )));
+            }
         }
+        if !thunk_terminated {
+            return Err(ImportError::Malformed(format!(
+                "the thunk table for descriptor {index} has no terminator within {MAX_THUNKS} entries"
+            )));
+        }
+    }
+    if !terminated {
+        return Err(ImportError::Malformed(
+            "the import descriptor table has no terminator".to_owned(),
+        ));
     }
     symbols
         .checked_mul(STUB_STRIDE)
         .ok_or_else(|| ImportError::Malformed("the import stub size overflows".to_owned()))
+}
+
+fn stub_token(stub_base: u64, stub_len: u64, index: u64) -> Result<u64, ImportError> {
+    let offset = index
+        .checked_mul(STUB_STRIDE)
+        .ok_or_else(|| ImportError::Malformed("the import stub offset overflows".to_owned()))?;
+    let token = stub_base
+        .checked_add(offset)
+        .ok_or_else(|| ImportError::Malformed("the import stub address overflows".to_owned()))?;
+    let end = token
+        .checked_add(STUB_STRIDE)
+        .ok_or_else(|| ImportError::Malformed("the import stub end overflows".to_owned()))?;
+    let stub_end = stub_base
+        .checked_add(stub_len)
+        .ok_or_else(|| ImportError::Malformed("the import stub page overflows".to_owned()))?;
+    if end > stub_end {
+        return Err(ImportError::StubSpaceTooSmall {
+            needed: index.saturating_add(1).saturating_mul(STUB_STRIDE),
+            available: stub_len,
+        });
+    }
+    Ok(token)
 }
 
 /// Resolves and patches every import.
@@ -263,21 +339,43 @@ pub fn bind(
         return Ok(report);
     };
     if directory_size < 20 {
-        return Ok(report);
+        return Err(ImportError::Malformed(format!(
+            "the import directory is {directory_size} bytes, shorter than one 20-byte descriptor"
+        )));
     }
 
-    let descriptor_limit = (directory_size as usize / 20).min(MAX_DESCRIPTORS);
+    let descriptor_limit = directory_size as usize / 20;
+    if descriptor_limit > MAX_DESCRIPTORS {
+        return Err(ImportError::Malformed(format!(
+            "the import directory declares {descriptor_limit} descriptors, over the {MAX_DESCRIPTORS} limit"
+        )));
+    }
     let mut descriptors = Vec::new();
+    let mut descriptors_terminated = false;
     for index in 0..descriptor_limit {
         let at = directory_rva
             .checked_add((index * 20) as u32)
             .ok_or_else(|| ImportError::Malformed("the import directory overflows".to_owned()))?;
-        let Some(name_rva) = view.u32(at + 12) else {
+        let name_at = at
+            .checked_add(12)
+            .ok_or_else(|| ImportError::Malformed("an import descriptor overflows".to_owned()))?;
+        let first_thunk_at = at
+            .checked_add(16)
+            .ok_or_else(|| ImportError::Malformed("an import descriptor overflows".to_owned()))?;
+        let Some(name_rva) = view.u32(name_at) else {
+            report.truncated = true;
             break;
         };
-        let lookup = view.u32(at).unwrap_or(0);
-        let first_thunk = view.u32(at + 16).unwrap_or(0);
+        let Some(lookup) = view.u32(at) else {
+            report.truncated = true;
+            break;
+        };
+        let Some(first_thunk) = view.u32(first_thunk_at) else {
+            report.truncated = true;
+            break;
+        };
         if name_rva == 0 && lookup == 0 && first_thunk == 0 {
+            descriptors_terminated = true;
             break;
         }
         if first_thunk == 0 {
@@ -294,6 +392,9 @@ pub fn bind(
             first_thunk,
         });
     }
+    if !descriptors_terminated {
+        report.truncated = true;
+    }
 
     let mut index = 0_u64;
     for descriptor in descriptors {
@@ -303,7 +404,13 @@ pub fn bind(
         } else {
             descriptor.first_thunk
         };
+        let mut thunks_terminated = false;
         for thunk in 0..MAX_THUNKS {
+            if report.symbols.len() >= MAX_IMPORTS {
+                return Err(ImportError::Malformed(format!(
+                    "the image imports more than {MAX_IMPORTS} symbols"
+                )));
+            }
             let at = match thunks_rva.checked_add((thunk * 8) as u32) {
                 Some(at) => at,
                 None => {
@@ -312,9 +419,11 @@ pub fn bind(
                 }
             };
             let Some(entry) = view.u64(at) else {
+                report.truncated = true;
                 break;
             };
             if entry == 0 {
+                thunks_terminated = true;
                 break;
             }
             let slot_rva = descriptor
@@ -323,10 +432,26 @@ pub fn bind(
                 .ok_or_else(|| {
                     ImportError::Malformed("the import address table overflows".to_owned())
                 })?;
-            let slot = actual_base + u64::from(slot_rva);
+            // PE import fixups are applied before final protections, so a read-only `.rdata`
+            // IAT is valid. The target must still be wholly inside the image and outside code.
+            if !view.patchable_image_range(slot_rva, 8) {
+                return Err(ImportError::Malformed(format!(
+                    "the IAT slot at RVA 0x{slot_rva:x} is outside the image or inside an executable section"
+                )));
+            }
+            let slot = actual_base.checked_add(u64::from(slot_rva)).ok_or_else(|| {
+                ImportError::Malformed("the IAT guest address overflows".to_owned())
+            })?;
             let ordinal = (entry & 0x8000_0000_0000_0000 != 0).then_some(entry as u16);
-            let (name, invalid) = if ordinal.is_some() {
-                (None, None)
+            // An ordinal-only import is still an import with an identity. Providers that
+            // publish an ordinal table (ws2_32 does, and its numbers are stable across Windows
+            // versions) map it to the export name before the normal name-based resolution, so
+            // the binding is decided by the provider rather than by a guessed dummy.
+            let (name, invalid) = if let Some(ordinal) = ordinal {
+                (
+                    gdk::ordinal_export(&descriptor.module, ordinal).map(str::to_owned),
+                    None,
+                )
             } else {
                 let name_rva = u32::try_from(entry & 0x7fff_ffff).unwrap_or(u32::MAX);
                 match name_rva
@@ -340,10 +465,11 @@ pub fn bind(
 
             let (status, mut token) = if let Some(reason) = invalid {
                 (ImportStatus::Invalid(reason), None)
-            } else if let Some(ordinal) = ordinal {
+            } else if name.is_none() && ordinal.is_some() {
                 (
                     ImportStatus::Unresolved(format!(
-                        "ordinal import #{ordinal} cannot be bound: GDK exports are matched by name"
+                        "ordinal import #{} has no provider mapping",
+                        ordinal.unwrap_or(0)
                     )),
                     None,
                 )
@@ -353,13 +479,7 @@ pub fn bind(
                 let function = name.as_deref().unwrap_or_default();
                 match gdk::resolve_export(&descriptor.module, function) {
                     Ok(()) => {
-                        let token = stub_base + index * STUB_STRIDE;
-                        if token + STUB_STRIDE > stub_base + stub_len {
-                            return Err(ImportError::StubSpaceTooSmall {
-                                needed: (index + 1) * STUB_STRIDE,
-                                available: stub_len,
-                            });
-                        }
+                        let token = stub_token(stub_base, stub_len, index)?;
                         (ImportStatus::Bound, Some(token))
                     }
                     Err(reason) => (ImportStatus::Unresolved(reason), None),
@@ -367,14 +487,7 @@ pub fn bind(
             };
             let mut probe = false;
             if token.is_none() && options.probe_unresolved {
-                let probe_token = stub_base + index * STUB_STRIDE;
-                if probe_token + STUB_STRIDE > stub_base + stub_len {
-                    return Err(ImportError::StubSpaceTooSmall {
-                        needed: (index + 1) * STUB_STRIDE,
-                        available: stub_len,
-                    });
-                }
-                token = Some(probe_token);
+                token = Some(stub_token(stub_base, stub_len, index)?);
                 probe = true;
             }
             if token.is_some() {
@@ -401,6 +514,9 @@ pub fn bind(
                 probe,
                 status,
             });
+        }
+        if !thunks_terminated {
+            report.truncated = true;
         }
     }
     Ok(report)
@@ -433,6 +549,15 @@ mod tests {
         assert!(report.all_resolved());
         assert!(report.render().contains("token 0x150000000"));
         assert_eq!(report.by_module("xgameruntime").len(), 1);
+    }
+
+    #[test]
+    fn a_truncated_table_is_not_resolved_even_with_no_known_failures() {
+        let report = ImportReport {
+            truncated: true,
+            ..ImportReport::default()
+        };
+        assert!(!report.all_resolved());
     }
 
     #[test]

@@ -13,6 +13,9 @@ const MAX_SECTIONS: usize = 96;
 const MAX_DESCRIPTORS: usize = 4096;
 /// Functions listed for one module.
 const MAX_THUNKS: usize = 8192;
+/// Total functions across every module. This bounds the scanner independently of the per-table
+/// limit, since several descriptors can point at one large thunk table.
+const MAX_TOTAL_IMPORTS: usize = 65_536;
 /// Module and function names are short; a longer one is treated as unreadable.
 const MAX_NAME: u64 = 256;
 
@@ -79,6 +82,7 @@ impl Image {
 struct Descriptor {
     name: u32,
     lookup: u32,
+    first_thunk: u32,
 }
 
 struct Parsed {
@@ -129,8 +133,17 @@ fn read_name<S: Read + Seek>(
     sections: &[Section],
     rva: u32,
 ) -> Option<String> {
+    let section = sections.iter().find(|section| {
+        rva >= section.virtual_address && rva - section.virtual_address < section.raw_size
+    })?;
+    let within = u64::from(rva - section.virtual_address);
+    let section_left = u64::from(section.raw_size).checked_sub(within)?;
     let offset = rva_to_offset(sections, rva)?;
-    let available = reader.len().saturating_sub(offset).min(MAX_NAME);
+    let available = reader
+        .len()
+        .saturating_sub(offset)
+        .min(MAX_NAME)
+        .min(section_left);
     if available == 0 {
         return None;
     }
@@ -162,8 +175,29 @@ fn parse<S: Read + Seek>(reader: &mut BinaryReader<S>) -> Result<Option<Parsed>,
         0x10B => false,
         _ => return Ok(None),
     };
+    // PE32 with the x86-64 machine field is malformed: the loader would otherwise bind 8-byte
+    // thunks and read a PE32+ data-directory layout from a 32-bit image.
+    if machine == 0x8664 && !is_64_bit {
+        return Ok(None);
+    }
+    let minimum_optional = if is_64_bit { 240 } else { 224 };
+    if optional_size < minimum_optional {
+        return Ok(None);
+    }
     let directories = optional + if is_64_bit { 112 } else { 96 };
     let directory_count = reader.u32_le_at(directories - 4)?;
+    if directory_count > 16 {
+        return Ok(None);
+    }
+    let Some(directory_end) = directories.checked_add(u64::from(directory_count) * 8) else {
+        return Ok(None);
+    };
+    let Some(optional_end) = optional.checked_add(optional_size) else {
+        return Ok(None);
+    };
+    if directory_end > optional_end {
+        return Ok(None);
+    }
     let import = read_directory(reader, directories, directory_count, 1)?.unwrap_or((0, 0));
     let relocation_directory = read_directory(reader, directories, directory_count, 5)?;
     let tls_directory = read_directory(reader, directories, directory_count, 9)?;
@@ -203,27 +237,53 @@ fn parse<S: Read + Seek>(reader: &mut BinaryReader<S>) -> Result<Option<Parsed>,
     let mut truncated = false;
     if import.1 != 0 {
         if let Some(mut at) = rva_to_offset(&sections, import.0) {
-            for _ in 0..MAX_DESCRIPTORS {
+            let section_left = sections
+                .iter()
+                .find(|section| {
+                    import.0 >= section.virtual_address
+                        && import.0 - section.virtual_address < section.raw_size
+                })
+                .map(|section| {
+                    u64::from(section.raw_size)
+                        - u64::from(import.0 - section.virtual_address)
+                })
+                .unwrap_or(0);
+            let limit = (u64::from(import.1).min(section_left) / 20)
+                .min(MAX_DESCRIPTORS as u64) as usize;
+            let mut terminated = false;
+            for _ in 0..limit {
                 if !reader.contains(at, 20) {
                     truncated = true;
                     break;
                 }
                 let raw: [u8; 20] = reader.array_at(at)?;
                 if raw.iter().all(|byte| *byte == 0) {
+                    terminated = true;
                     break;
                 }
                 let lookup = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
                 let name = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+                let first_thunk = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
                 if read_name(reader, &sections, name).is_some() {
-                    descriptors.push(Descriptor { name, lookup });
+                    descriptors.push(Descriptor {
+                        name,
+                        lookup,
+                        first_thunk,
+                    });
                 } else {
                     unreadable += 1;
                 }
-                at += 20;
+                let Some(next) = at.checked_add(20) else {
+                    truncated = true;
+                    break;
+                };
+                at = next;
             }
-            if descriptors.len() + unreadable == MAX_DESCRIPTORS {
+            if !terminated {
                 truncated = true;
             }
+        } else {
+            truncated = true;
         }
     }
 
@@ -292,6 +352,7 @@ pub fn functions<S: Read + Seek>(
         0x8000_0000u64
     };
     let mut modules = Vec::with_capacity(parsed.descriptors.len());
+    let mut total = 0_usize;
     for descriptor in &parsed.descriptors {
         let Some(module) = read_name(reader, &parsed.sections, descriptor.name) else {
             continue;
@@ -300,8 +361,26 @@ pub fn functions<S: Read + Seek>(
         let mut ordinals = 0;
         let mut unreadable = 0;
         let mut truncated = false;
-        if let Some(mut at) = rva_to_offset(&parsed.sections, descriptor.lookup) {
-            for _ in 0..MAX_THUNKS {
+        let thunks = if descriptor.lookup != 0 {
+            descriptor.lookup
+        } else {
+            descriptor.first_thunk
+        };
+        if let Some(mut at) = rva_to_offset(&parsed.sections, thunks) {
+            let section_left = parsed
+                .sections
+                .iter()
+                .find(|section| {
+                    thunks >= section.virtual_address
+                        && thunks - section.virtual_address < section.raw_size
+                })
+                .map(|section| {
+                    u64::from(section.raw_size) - u64::from(thunks - section.virtual_address)
+                })
+                .unwrap_or(0);
+            let limit = (section_left / entry_size).min(MAX_THUNKS as u64) as usize;
+            let mut terminated = false;
+            for _ in 0..limit {
                 if !reader.contains(at, entry_size) {
                     truncated = true;
                     break;
@@ -312,22 +391,35 @@ pub fn functions<S: Read + Seek>(
                     u64::from(reader.u32_le_at(at)?)
                 };
                 if value == 0 {
+                    terminated = true;
                     break;
                 }
+                if total >= MAX_TOTAL_IMPORTS {
+                    truncated = true;
+                    break;
+                }
+                total += 1;
                 if value & ordinal_bit != 0 {
                     ordinals += 1;
-                } else if value <= u64::from(u32::MAX) {
+                } else if let Ok(name_rva) = u32::try_from(value & 0x7fff_ffff) {
                     // A hint/name record starts with a 16-bit hint; the name follows it.
-                    match read_name(reader, &parsed.sections, value as u32 + 2) {
+                    match name_rva
+                        .checked_add(2)
+                        .and_then(|rva| read_name(reader, &parsed.sections, rva))
+                    {
                         Some(name) => names.push(name),
                         None => unreadable += 1,
                     }
                 } else {
                     unreadable += 1;
                 }
-                at += entry_size;
+                let Some(next) = at.checked_add(entry_size) else {
+                    truncated = true;
+                    break;
+                };
+                at = next;
             }
-            if names.len() + ordinals + unreadable == MAX_THUNKS {
+            if !terminated {
                 truncated = true;
             }
         }
@@ -466,6 +558,38 @@ pub(crate) mod tests {
         assert!(read_bytes(b"MZ").is_none());
         assert!(read_bytes(b"PK\x03\x04").is_none());
         assert!(read_bytes(&[]).is_none());
+    }
+
+    #[test]
+    fn rejects_a_pe32_header_that_claims_the_x86_64_machine() {
+        let mut bytes = synthetic_pe(&["KERNEL32.dll"]);
+        bytes[0x98..0x9A].copy_from_slice(&0x10Bu16.to_le_bytes());
+        assert!(read_bytes(&bytes).is_none());
+    }
+
+    #[test]
+    fn rejects_a_truncated_optional_header() {
+        let mut bytes = synthetic_pe(&["KERNEL32.dll"]);
+        bytes[0x94..0x96].copy_from_slice(&0u16.to_le_bytes());
+        assert!(read_bytes(&bytes).is_none());
+    }
+
+    #[test]
+    fn a_thunk_with_an_overflowing_name_rva_is_unreadable_not_a_panic() {
+        let mut bytes = synthetic_pe(&["KERNEL32.dll"]);
+        bytes[0x500..0x508].copy_from_slice(&0xffff_ffffu64.to_le_bytes());
+        let modules = functions_of(&bytes);
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].unreadable, 1);
+    }
+
+    #[test]
+    fn a_short_import_directory_is_marked_truncated() {
+        let mut bytes = synthetic_pe(&["KERNEL32.dll", "USER32.dll"]);
+        bytes[0x114..0x118].copy_from_slice(&20u32.to_le_bytes());
+        let image = read_bytes(&bytes).expect("a PE image");
+        assert_eq!(image.imports, ["KERNEL32.dll"]);
+        assert!(image.truncated_imports);
     }
 
     #[test]

@@ -15,8 +15,11 @@ use std::fmt;
 
 /// A template larger than this is treated as a corrupt directory.
 const MAX_TEMPLATE: u64 = 1 << 20;
-/// Callback arrays longer than this are truncated rather than trusted forever.
+/// Callback arrays longer than this are rejected unless a terminator follows within the bound.
 const MAX_CALLBACKS: usize = 64;
+/// The complete per-thread block (template plus zero-fill) is capped so a malformed TLS
+/// directory cannot request a multi-gigabyte host allocation. The retail title's block is 5 KiB.
+const MAX_TLS_BLOCK: u64 = 16 * 1024 * 1024;
 /// Windows TLS indices are zero-based; the first module receives slot 0.
 pub const FIRST_INDEX: u32 = 0;
 
@@ -38,7 +41,18 @@ pub struct TlsLayout {
 impl TlsLayout {
     /// The size of one thread's block: the template plus its zero-fill tail.
     pub fn block_len(&self) -> u64 {
-        self.template_len + u64::from(self.zero_fill)
+        self.template_len.saturating_add(u64::from(self.zero_fill))
+    }
+
+    fn checked_block_len(&self) -> Result<u64, TlsError> {
+        let block = self
+            .template_len
+            .checked_add(u64::from(self.zero_fill))
+            .ok_or(TlsError::TooLarge(u64::MAX))?;
+        if block > MAX_TLS_BLOCK {
+            return Err(TlsError::TooLarge(block));
+        }
+        Ok(block)
     }
 
     /// Allocates one thread's TLS block and initialises it from the template.
@@ -47,8 +61,9 @@ impl TlsLayout {
         space: &mut GuestSpace,
         label: &str,
     ) -> Result<Region, TlsError> {
+        let block_len = self.checked_block_len()?.max(1);
         let block = space.allocate(
-            self.block_len().max(1),
+            block_len,
             16,
             Protection::ReadWrite,
             RegionKind::Tls,
@@ -58,11 +73,9 @@ impl TlsLayout {
         let owned = template.to_vec();
         // GuestSpace may reuse a freed TLS region. Clear the complete block first so the
         // directory's zero-fill tail never exposes stale guest data.
-        let zeroes = vec![
-            0_u8;
-            usize::try_from(self.block_len().max(1))
-                .map_err(|_| { TlsError::TooLarge(self.block_len()) })?
-        ];
+        let zeroes = vec![0_u8; usize::try_from(block_len).map_err(|_| {
+            TlsError::TooLarge(block_len)
+        })?];
         space.write(block.start, &zeroes)?;
         space.write(block.start, &owned)?;
         Ok(block)
@@ -176,14 +189,19 @@ pub fn install(
     let template_bytes = if template_len == 0 {
         &[][..]
     } else {
-        let offset = view.offset(template_rva).ok_or_else(|| {
-            TlsError::Malformed("the TLS template has no file backing".to_owned())
-        })?;
-        view.slice(offset, template_len as usize)
-            .ok_or_else(|| TlsError::Malformed("the TLS template runs past the file".to_owned()))?
+        let length = usize::try_from(template_len)
+            .map_err(|_| TlsError::TooLarge(template_len))?;
+        view.range(template_rva, length).ok_or_else(|| {
+            TlsError::Malformed("the TLS template crosses a section boundary or the file".to_owned())
+        })?
     };
 
-    let block_len = template_len + u64::from(zero_fill);
+    let block_len = template_len
+        .checked_add(u64::from(zero_fill))
+        .ok_or(TlsError::TooLarge(u64::MAX))?;
+    if block_len > MAX_TLS_BLOCK {
+        return Err(TlsError::TooLarge(block_len));
+    }
     let template = space.allocate(
         block_len.max(1),
         16,
@@ -197,51 +215,109 @@ pub fn install(
     // loader allocates one; an address that is outside the image or not writable is malformed,
     // not silently replaced, because the guest would keep reading its original slot.
     let (index_slot, index_allocated) = if index_va != 0 {
-        match index_va.checked_sub(preferred_base) {
-            Some(rva) if rva < u64::from(u32::MAX) => {
-                let guest = actual_base + rva;
-                space.write_u32(guest, FIRST_INDEX).map_err(|_| {
-                    TlsError::Malformed(format!(
-                        "the TLS index 0x{index_va:x} is not in a writable image region"
-                    ))
-                })?;
-                (guest, false)
-            }
-            _ => {
-                return Err(TlsError::Malformed(format!(
+        let rva = index_va
+            .checked_sub(preferred_base)
+            .and_then(|rva| u32::try_from(rva).ok())
+            .ok_or_else(|| {
+                TlsError::Malformed(format!(
                     "the TLS index 0x{index_va:x} is outside the image"
-                )))
-            }
+                ))
+            })?;
+        if !view.writable_image_range(rva, 4) {
+            return Err(TlsError::Malformed(format!(
+                "the TLS index 0x{index_va:x} is not in a writable image section"
+            )));
         }
+        let guest = actual_base.checked_add(u64::from(rva)).ok_or_else(|| {
+            TlsError::Malformed("the TLS index guest address overflows".to_owned())
+        })?;
+        space.write_u32(guest, FIRST_INDEX).map_err(|_| {
+            TlsError::Malformed(format!(
+                "the TLS index 0x{index_va:x} is not in a writable image region"
+            ))
+        })?;
+        (guest, false)
     } else {
         allocate_index(space)?
     };
 
     let mut callbacks = Vec::new();
     if callbacks_va != 0 {
-        let guest = callbacks_va
+        let rva = callbacks_va
             .checked_sub(preferred_base)
-            .filter(|rva| *rva < u64::from(u32::MAX))
-            .map(|rva| actual_base + rva)
+            .and_then(|rva| u32::try_from(rva).ok())
             .ok_or_else(|| {
                 TlsError::Malformed(format!(
                     "the TLS callback table 0x{callbacks_va:x} is outside the image"
                 ))
             })?;
-        for index in 0..MAX_CALLBACKS {
-            let at = guest + (index * 8) as u64;
+        if !view.image_range(rva, 8) {
+            return Err(TlsError::Malformed(format!(
+                "the TLS callback table 0x{callbacks_va:x} is not in one image section"
+            )));
+        }
+        let guest = actual_base.checked_add(u64::from(rva)).ok_or_else(|| {
+            TlsError::Malformed("the TLS callback table guest address overflows".to_owned())
+        })?;
+        let mut terminated = false;
+        for index in 0..=MAX_CALLBACKS {
+            let entry_rva = rva
+                .checked_add((index * 8) as u32)
+                .ok_or_else(|| {
+                    TlsError::Malformed("the TLS callback table RVA overflows".to_owned())
+                })?;
+            if !view.image_range(entry_rva, 8) {
+                return Err(TlsError::Malformed(format!(
+                    "the TLS callback table leaves its image section at entry {index}"
+                )));
+            }
+            let at = guest
+                .checked_add((index * 8) as u64)
+                .ok_or_else(|| {
+                    TlsError::Malformed("the TLS callback table address overflows".to_owned())
+                })?;
             let callback = space.read_u64(at).map_err(|_| {
                 TlsError::Malformed(format!(
                     "the TLS callback table ends outside mapped memory at 0x{at:x}"
                 ))
             })?;
             if callback == 0 {
+                terminated = true;
                 break;
             }
-            let callback = callback
-                .checked_sub(preferred_base)
-                .map_or(callback, |rva| actual_base + rva);
+            if callbacks.len() == MAX_CALLBACKS {
+                return Err(TlsError::Malformed(format!(
+                    "the TLS callback table has more than {MAX_CALLBACKS} entries"
+                )));
+            }
+            // The callback table lives in the image and is read after relocations, so every
+            // entry already contains `actual_base + RVA`. An image loaded away from its preferred
+            // base must have a DIR64 relocation for the table; accepting a preferred-base value
+            // here would silently execute a different address (or translate twice).
+            let callback_rva = callback
+                .checked_sub(actual_base)
+                .and_then(|rva| u32::try_from(rva).ok())
+                .ok_or_else(|| {
+                    TlsError::Malformed(format!(
+                        "TLS callback 0x{callback:x} is outside the image"
+                    ))
+                })?;
+            if !view.executable_image_range(callback_rva, 1) {
+                return Err(TlsError::Malformed(format!(
+                    "TLS callback 0x{callback:x} is not in an executable image section"
+                )));
+            }
+            let callback = actual_base
+                .checked_add(u64::from(callback_rva))
+                .ok_or_else(|| {
+                    TlsError::Malformed("the TLS callback guest address overflows".to_owned())
+                })?;
             callbacks.push(callback);
+        }
+        if !terminated {
+            return Err(TlsError::Malformed(
+                "the TLS callback table has no terminator".to_owned(),
+            ));
         }
     }
 
@@ -282,14 +358,32 @@ mod tests {
             dll_characteristics: 0,
             tls_directory: Some((DIR, 40)),
             relocation_directory: None,
-            sections: vec![pe::Section {
-                name: ".rdata".to_owned(),
-                virtual_address: 0x2000,
-                virtual_size: 0x1000,
-                raw_pointer: 0x200,
-                raw_size: 0x1000,
-                characteristics: 0x4000_0040,
-            }],
+            sections: vec![
+                pe::Section {
+                    name: ".text".to_owned(),
+                    virtual_address: 0x1000,
+                    virtual_size: 0x1000,
+                    raw_pointer: 0x100,
+                    raw_size: 0,
+                    characteristics: 0x6000_0020,
+                },
+                pe::Section {
+                    name: ".rdata".to_owned(),
+                    virtual_address: 0x2000,
+                    virtual_size: 0x1000,
+                    raw_pointer: 0x200,
+                    raw_size: 0x1000,
+                    characteristics: 0x4000_0040,
+                },
+                pe::Section {
+                    name: ".data".to_owned(),
+                    virtual_address: 0x3000,
+                    virtual_size: 0x1000,
+                    raw_pointer: 0x1300,
+                    raw_size: 0x100,
+                    characteristics: 0xC000_0040,
+                },
+            ],
             imports: Vec::new(),
             unreadable_imports: 0,
             truncated_imports: false,
@@ -324,8 +418,8 @@ mod tests {
 
     #[test]
     fn installs_the_template_and_index() {
-        let image = image(8, BASE + 0x2100, 0);
-        let mut raw = raw(8, BASE + 0x2100, 0, 4);
+        let image = image(8, BASE + 0x3000, 0);
+        let mut raw = raw(8, BASE + 0x3000, 0, 4);
         raw[0xA00..0xA08].copy_from_slice(b"ABCDEFGH");
         let bytes = raw;
         let view = PeView::new(&bytes, &image);
@@ -336,9 +430,9 @@ mod tests {
         assert_eq!(tls.template_len, 8);
         assert_eq!(tls.zero_fill, 4);
         assert_eq!(tls.index, 0);
-        assert_eq!(tls.index_slot, BASE + 0x2100);
+        assert_eq!(tls.index_slot, BASE + 0x3000);
         assert!(!tls.index_allocated);
-        assert_eq!(space.read_u32(BASE + 0x2100).expect("index"), 0);
+        assert_eq!(space.read_u32(BASE + 0x3000).expect("index"), 0);
         assert_eq!(
             space.read(tls.template.start, 8).expect("template"),
             b"ABCDEFGH"
@@ -408,6 +502,41 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_tls_index_is_rejected() {
+        let image = image(8, BASE + 0x2000, 0);
+        let raw = raw(8, BASE + 0x2000, 0, 0);
+        let view = PeView::new(&raw, &image);
+        let mut space = space();
+        let error = install(&view, BASE, BASE, &mut space).unwrap_err();
+        assert!(matches!(error, TlsError::Malformed(_)));
+    }
+
+    #[test]
+    fn an_oversized_zero_fill_is_rejected_before_allocation() {
+        let image = image(8, 0, 0);
+        let raw = raw(8, 0, 0, u32::MAX);
+        let view = PeView::new(&raw, &image);
+        let mut space = space();
+        let error = install(&view, BASE, BASE, &mut space).unwrap_err();
+        assert!(matches!(error, TlsError::TooLarge(_)), "{error}");
+    }
+
+    #[test]
+    fn an_unterminated_callback_table_is_rejected() {
+        let image = image(0, 0, BASE + 0x2200);
+        let raw = raw(0, 0, BASE + 0x2200, 0);
+        let view = PeView::new(&raw, &image);
+        let mut space = space();
+        for index in 0..=MAX_CALLBACKS {
+            space
+                .write_u64(BASE + 0x2200 + (index * 8) as u64, BASE + 0x1000)
+                .expect("callback table");
+        }
+        let error = install(&view, BASE, BASE, &mut space).unwrap_err();
+        assert!(matches!(error, TlsError::Malformed(_)), "{error}");
+    }
+
+    #[test]
     fn callbacks_are_translated_to_their_guest_addresses() {
         let image = image(0, 0, BASE + 0x2200);
         let raw = raw(0, 0, BASE + 0x2200, 0);
@@ -421,5 +550,58 @@ mod tests {
             .expect("tls")
             .expect("directory");
         assert_eq!(tls.callbacks, vec![BASE + 0x1000]);
+    }
+
+    #[test]
+    fn a_relocated_callback_below_the_preferred_base_is_resolved_once() {
+        let alternate = BASE - 0x1_0000;
+        let image = image(0, 0, BASE + 0x2200);
+        let raw = raw(0, 0, BASE + 0x2200, 0);
+        let view = PeView::new(&raw, &image);
+        let mut space = GuestSpace::reserve(alternate, 0x4_0000).expect("space");
+        space
+            .map(
+                alternate,
+                0x4000,
+                Protection::ReadWrite,
+                RegionKind::Image,
+                "image",
+                None,
+            )
+            .expect("map");
+        space
+            .write_u64(alternate + 0x2200, alternate + 0x1000)
+            .expect("callback table");
+        let tls = install(&view, BASE, alternate, &mut space)
+            .expect("tls")
+            .expect("directory");
+        assert_eq!(tls.callbacks, vec![alternate + 0x1000]);
+    }
+
+    #[test]
+    fn a_relocated_callback_is_not_translated_twice() {
+        let alternate = BASE + 0x1_0000;
+        let image = image(0, 0, BASE + 0x2200);
+        let raw = raw(0, 0, BASE + 0x2200, 0);
+        let view = PeView::new(&raw, &image);
+        let mut space = GuestSpace::reserve(alternate, 0x4_0000).expect("space");
+        space
+            .map(
+                alternate,
+                0x4000,
+                Protection::ReadWrite,
+                RegionKind::Image,
+                "image",
+                None,
+            )
+            .expect("map");
+        // A relocated image carries an actual-base pointer in its callback table.
+        space
+            .write_u64(alternate + 0x2200, alternate + 0x1000)
+            .expect("callback table");
+        let tls = install(&view, BASE, alternate, &mut space)
+            .expect("tls")
+            .expect("directory");
+        assert_eq!(tls.callbacks, vec![alternate + 0x1000]);
     }
 }

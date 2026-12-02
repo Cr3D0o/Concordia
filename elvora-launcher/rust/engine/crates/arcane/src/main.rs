@@ -4,7 +4,7 @@
 //! downloaded C++ relinker, MoltenVK dylib, or toolkit. It can inspect an image, emit the
 //! protocol hello, or run a self-contained guest fixture through the Rust runtime.
 
-use arcane_cpu::Interpreter;
+use arcane_cpu::{CpuError, Interpreter};
 use arcane_elf::ElfInfo;
 use arcane_hle::Hle;
 use arcane_protocol::{
@@ -182,6 +182,53 @@ fn xbox_map(path: &Path, options: &[String]) -> ExitCode {
     }
 }
 
+fn parse_dump_spec(spec: &str) -> Result<(u64, usize), String> {
+    let (address, length) = spec
+        .split_once(':')
+        .ok_or_else(|| format!("--dump expects ADDRESS:LENGTH, not {spec}"))?;
+    let address = u64::from_str_radix(address.trim_start_matches("0x"), 16)
+        .map_err(|_| format!("--dump address {address} is not hexadecimal"))?;
+    let length = match length.strip_prefix("0x") {
+        Some(hex) => usize::from_str_radix(hex, 16),
+        None => length.parse(),
+    }
+    .map_err(|_| format!("--dump length {length} is not a number"))?;
+    if length == 0 || length > 0x10000 {
+        return Err("--dump length must be between 1 and 65536 bytes".to_owned());
+    }
+    Ok((address, length))
+}
+
+/// Prints a bounded guest range after a run. The dump is read-only and exists so a diagnostic
+/// stop can be inspected without changing the guest or adding title-specific probes.
+fn render_guest_dump(loaded: &arcane_xbox::loader::LoadedXbox, address: u64, length: usize) -> String {
+    let mut out = format!(
+        "dump: 0x{address:x} {length} byte(s) in {}\n",
+        loaded.describe_guest_address(address)
+    );
+    let mut offset = 0_usize;
+    while offset < length {
+        let line = (length - offset).min(16);
+        let at = address.wrapping_add(offset as u64);
+        match loaded.read_guest(at, line) {
+            Some(bytes) => {
+                let hex = bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push_str(&format!("  0x{at:x}: {hex}\n"));
+                offset += line;
+            }
+            None => {
+                out.push_str(&format!("  0x{at:x}: unreadable; stopped\n"));
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn print_gdk_heap(dispatch: &arcane_xbox::dispatch::XboxDispatch) {
     if let Ok(gdk) = dispatch.gdk().lock() {
         let stats = gdk.heap_stats();
@@ -203,6 +250,8 @@ fn print_gdk_heap(dispatch: &arcane_xbox::dispatch::XboxDispatch) {
 /// This is the loader path the runtime uses; `xbox-map` remains the mapping-only view.
 fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
     let mut limit = 0_u64;
+    let mut dumps: Vec<(u64, usize)> = Vec::new();
+    let mut trace_range: Option<(u64, u64)> = None;
     let mut load_options = arcane_xbox::loader::LoadOptions::default();
     let mut index = 0;
     while index < options.len() {
@@ -217,6 +266,43 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             }
             "--allow-unsupported-relocations" => load_options.allow_unsupported_relocations = true,
             "--probe-unresolved" => load_options.probe_unresolved = true,
+            "--trace-range" => {
+                index += 1;
+                let Some(spec) = options.get(index) else {
+                    eprintln!("ARCANE: --trace-range needs START:END");
+                    return ExitCode::from(2);
+                };
+                let Some((start_text, end_text)) = spec.split_once(':') else {
+                    eprintln!("ARCANE: --trace-range needs START:END");
+                    return ExitCode::from(2);
+                };
+                let parse = |value: &str| {
+                    u64::from_str_radix(value.trim_start_matches("0x"), 16).ok()
+                };
+                let (Some(start), Some(end)) = (parse(start_text), parse(end_text)) else {
+                    eprintln!("ARCANE: --trace-range bounds are hexadecimal");
+                    return ExitCode::from(2);
+                };
+                if start >= end {
+                    eprintln!("ARCANE: --trace-range START must be below END");
+                    return ExitCode::from(2);
+                }
+                trace_range = Some((start, end));
+            }
+            "--dump" => {
+                index += 1;
+                let Some(spec) = options.get(index) else {
+                    eprintln!("ARCANE: --dump needs ADDRESS:LENGTH");
+                    return ExitCode::from(2);
+                };
+                match parse_dump_spec(spec) {
+                    Ok(dump) => dumps.push(dump),
+                    Err(message) => {
+                        eprintln!("ARCANE: {message}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--base" => {
                 index += 1;
                 let Some(value) = options
@@ -286,11 +372,16 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
         usize::try_from(loaded.heap.len).unwrap_or(usize::MAX),
     );
     gdk.set_command_line(image_path.display().to_string());
+    gdk.set_image_path(image_path.display().to_string());
     let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
+    if let Some((start, end)) = trace_range {
+        arcane_cpu::set_trace_range(start, end, 20_000);
+    }
     let mut interpreter = Interpreter::new()
         .with_instruction_limit(limit)
         .with_stack_top(stack)
         .with_gs_base(loaded.teb);
+
     let installed = dispatch.install(&loaded, &mut interpreter);
     print!("{}", installed.render());
     if !loaded.startable() && !load_options.probe_unresolved {
@@ -322,7 +413,11 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
     if callback_failed && !load_options.probe_unresolved {
         return ExitCode::FAILURE;
     }
-    match interpreter.execute(&mut loaded, entry) {
+    let result = interpreter.execute(&mut loaded, entry);
+    for (address, length) in &dumps {
+        print!("{}", render_guest_dump(&loaded, *address, *length));
+    }
+    match result {
         Ok(run) => {
             println!(
                 "execute: entry=0x{:x} rip=0x{:x} rax=0x{:x} instructions={}",
@@ -349,6 +444,24 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
+            if let CpuError::Breakpoint {
+                rip,
+                registers,
+                context,
+            } = &error
+            {
+                print!(
+                    "{}",
+                    loaded.render_breakpoint(
+                        *rip,
+                        registers.as_ref(),
+                        "main",
+                        context
+                            .as_deref()
+                            .unwrap_or("guest entry / CRT static initializers")
+                    )
+                );
+            }
             println!("execute: stopped at entry=0x{entry:x}: {error}");
             for call in dispatch.calls() {
                 let reason = call.status.reason().unwrap_or("");
@@ -365,7 +478,7 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                 );
             }
             print_gdk_heap(&dispatch);
-            ExitCode::SUCCESS
+            ExitCode::FAILURE
         }
     }
 }
@@ -508,36 +621,99 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
         installed.registered,
         installed.skipped
     );
-    let d3d_imports = loaded
+    let d3d_symbols: Vec<_> = loaded
         .imports
         .symbols
         .iter()
         .filter(|symbol| arcane_xbox::gdk::normalize_module(&symbol.module) == "d3d12_xs")
+        .collect();
+    let d3d_bound = d3d_symbols
+        .iter()
+        .filter(|symbol| symbol.status == arcane_xbox::imports::ImportStatus::Bound)
         .count();
     println!(
-        "H GFX: BLOCKED — {d3d_imports} d3d12_xs import(s); no device exists and Metal device creation is not wired"
+        "H GFX: BLOCKED — {} d3d12_xs import(s), {d3d_bound} policy-only handler(s), {} unresolved; no device exists and Metal device creation is not wired",
+        d3d_symbols.len(),
+        d3d_symbols.len().saturating_sub(d3d_bound)
     );
-    let packages = std::fs::read_dir(image_path.parent().unwrap_or(Path::new(".")))
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    entry
-                        .path()
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case("rpf"))
-                })
-                .count()
-        })
-        .unwrap_or(0);
-    println!("I ASSET: NOT RUN — {packages} top-level RPF package(s); streaming is a separate read-only pipeline");
+    let package = scan_package(image_path.parent().unwrap_or(Path::new(".")));
+    println!(
+        "I ASSET: NOT RUN — {} RPF package(s), {} PE file(s) discovered read-only{}; streaming is a separate pipeline",
+        package.rpf,
+        package.pe,
+        if package.truncated {
+            " (scan capped)"
+        } else {
+            ""
+        }
+    );
     println!("J RENDER: BLOCKED — depends on H (graphics device) and a sustained guest run");
     println!(
         "verdict: execution has not reached game startup; earliest full-boot blockers are D ({} unresolved imports) and G/H",
         loaded.imports.unresolved
     );
     ExitCode::SUCCESS
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PackageScan {
+    rpf: usize,
+    pe: usize,
+    truncated: bool,
+}
+
+/// Counts package files without reading their contents. The walk is depth- and entry-bounded,
+/// skips AppleDouble `._*` sidecars and symlinks, and never touches a file's payload. This keeps
+/// the staged report honest about assets that live in the package's versioned subdirectory.
+fn scan_package(root: &Path) -> PackageScan {
+    const MAX_DEPTH: usize = 4;
+    const MAX_ENTRIES: usize = 4096;
+    let mut scan = PackageScan::default();
+    let mut pending = vec![(root.to_path_buf(), 0_usize)];
+    let mut seen = 0_usize;
+    while let Some((folder, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen = seen.saturating_add(1);
+            if seen > MAX_ENTRIES {
+                scan.truncated = true;
+                return scan;
+            }
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("._"))
+            {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                if depth < MAX_DEPTH {
+                    pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default();
+            if extension.eq_ignore_ascii_case("rpf") {
+                scan.rpf = scan.rpf.saturating_add(1);
+            } else if extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("dll")
+            {
+                scan.pe = scan.pe.saturating_add(1);
+            }
+        }
+    }
+    scan
 }
 
 fn inspect(path: &Path) -> ExitCode {
@@ -844,4 +1020,36 @@ fn tiny_fixture() -> Vec<u8> {
     bytes[header + 40..header + 48].copy_from_slice(&6_u64.to_le_bytes());
     bytes[0x100..0x106].copy_from_slice(&[0xb8, 42, 0, 0, 0, 0xf4]);
     bytes
+}
+
+#[cfg(test)]
+mod package_scan_tests {
+    use super::*;
+
+    #[test]
+    fn finds_assets_in_a_versioned_subdirectory_without_reading_payloads() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "elvora-package-scan-{}-{stamp}",
+            std::process::id()
+        ));
+        let versioned = root.join("GTA6.Xbox.v1");
+        std::fs::create_dir_all(versioned.join("nested")).expect("fixture dirs");
+        std::fs::write(root.join("game_scarlett_master.exe"), b"PE").expect("exe");
+        std::fs::write(versioned.join("data.rpf"), b"RPF").expect("rpf");
+        std::fs::write(versioned.join("._data.rpf"), b"sidecar").expect("sidecar");
+        std::fs::write(versioned.join("support.dll"), b"PE").expect("dll");
+        std::fs::write(versioned.join("nested").join("extra.rpf"), b"RPF")
+            .expect("nested rpf");
+        std::fs::write(versioned.join("notes.txt"), b"ignored").expect("text");
+
+        let scan = scan_package(&root);
+        assert_eq!(scan.rpf, 2);
+        assert_eq!(scan.pe, 2);
+        assert!(!scan.truncated);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
 }

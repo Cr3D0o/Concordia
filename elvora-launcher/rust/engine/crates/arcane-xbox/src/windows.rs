@@ -19,6 +19,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// later. Keeping the constant here makes the conversion testable without a clock abstraction.
 const UNIX_TO_FILETIME_SECONDS: u64 = 11_644_473_600;
 const QPC_TICKS_PER_SECOND: u64 = 10_000_000;
+/// `sizeof(STARTUPINFOW)` on 64-bit Windows, the `cb` a console-less process reports.
+const STARTUPINFOW_BYTES: usize = 0x68;
+/// A guest format cannot make the host allocate an arbitrary field or output. These limits are
+/// far above normal printf use but small enough to keep a malicious `%2147483647d` bounded.
+const MAX_PRINTF_FIELD: usize = 4_096;
+const MAX_PRINTF_OUTPUT: usize = 1 << 20;
 
 thread_local! {
     static LAST_ERROR: Cell<u32> = const { Cell::new(0) };
@@ -137,6 +143,8 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "__p__commode"
                 | "__p__fmode"
                 | "_crt_atexit"
+                | "_register_thread_local_exe_atexit_callback"
+                | "_get_narrow_winmain_command_line"
                 | "_register_onexit_function"
                 | "GetCommandLineA"
                 | "GetCommandLineW"
@@ -147,12 +155,25 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "GetModuleHandleW"
                 | "GetModuleHandleA"
                 | "GetProcAddress"
+                | "GetStartupInfoW"
+                | "AcquireSRWLockExclusive"
+                | "AcquireSRWLockShared"
+                | "ReleaseSRWLockExclusive"
+                | "ReleaseSRWLockShared"
+                | "TryAcquireSRWLockExclusive"
+                | "TryAcquireSRWLockShared"
+                | "GetModuleFileNameW"
+                | "GetModuleFileNameA"
+                | "LoadLibraryExW"
+                | "LoadLibraryW"
+                | "LoadLibraryA"
                 | "CreateEventW"
                 | "CreateEventA"
                 | "CreateMutexW"
                 | "CreateMutexA"
                 | "ReleaseMutex"
                 | "CreateSemaphoreExW"
+                | "CreateSemaphoreW"
                 | "ReleaseSemaphore"
                 | "SetEvent"
                 | "ResetEvent"
@@ -165,6 +186,7 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "strncmp"
                 | "_stricmp"
                 | "_strnicmp"
+                | "wcsrchr"
                 | "EnterCriticalSection"
                 | "LeaveCriticalSection"
                 | "DeleteCriticalSection"
@@ -179,6 +201,16 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "RtlCaptureContext"
                 | "RtlLookupFunctionEntry"
                 | "UnhandledExceptionFilter"
+                | "RegisterAppStateChangeNotification"
+                | "UnregisterAppStateChangeNotification"
+                | "RegisterAppConstrainedChangeNotification"
+                | "UnregisterAppConstrainedChangeNotification"
+                | "__p___argv"
+                | "__p___argc"
+                | "WSAStartup"
+                | "WSACleanup"
+                | "WSAGetLastError"
+                | "WSASetLastError"
         )
 }
 
@@ -190,9 +222,19 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "_set_app_type" | "_configure_narrow_argv" => 1,
         "_set_fmode" => 1,
         "_get_fmode" => 1,
+        "RegisterAppStateChangeNotification" => 3,
+        "UnregisterAppStateChangeNotification" => 1,
+        "RegisterAppConstrainedChangeNotification" => 3,
+        "UnregisterAppConstrainedChangeNotification" => 1,
+        "__p___argv" | "__p___argc" => 0,
+        "WSAStartup" => 2,
+        "WSACleanup" => 0,
+        "WSAGetLastError" => 0,
+        "WSASetLastError" => 1,
         "_initialize_narrow_environment" => 0,
         "__p__commode" | "__p__fmode" => 0,
-        "_crt_atexit" => 1,
+        "_crt_atexit" | "_register_thread_local_exe_atexit_callback" => 1,
+        "_get_narrow_winmain_command_line" => 0,
         "_register_onexit_function" => 2,
         "GetCommandLineA" | "GetCommandLineW" => 0,
         "InitializeSListHead" => 1,
@@ -201,14 +243,26 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "InitializeCriticalSection" => 1,
         "GetModuleHandleW" | "GetModuleHandleA" => 1,
         "GetProcAddress" => 2,
+        "GetStartupInfoW" => 1,
+        "AcquireSRWLockExclusive"
+        | "AcquireSRWLockShared"
+        | "ReleaseSRWLockExclusive"
+        | "ReleaseSRWLockShared"
+        | "TryAcquireSRWLockExclusive"
+        | "TryAcquireSRWLockShared" => 1,
+        "GetModuleFileNameW" | "GetModuleFileNameA" => 3,
+        "LoadLibraryExW" => 3,
+        "LoadLibraryW" | "LoadLibraryA" => 1,
         "CreateEventW" | "CreateEventA" => 4,
         "CreateMutexW" | "CreateMutexA" => 3,
         "ReleaseMutex" => 1,
         "CreateSemaphoreExW" => 6,
+        "CreateSemaphoreW" => 4,
         "ReleaseSemaphore" => 3,
         "SetEvent" | "ResetEvent" => 1,
         "memset" | "memcpy" | "memmove" | "memcmp" => 3,
         "strlen" => 1,
+        "wcsrchr" => 2,
         "strcmp" | "_stricmp" => 2,
         "strncmp" | "_strnicmp" => 3,
         "EnterCriticalSection" | "LeaveCriticalSection" | "DeleteCriticalSection" => 1,
@@ -359,6 +413,11 @@ pub fn call(
             argument(arguments, 2),
         )?,
         "strlen" => strlen(memory, argument(arguments, 0))?,
+        "wcsrchr" => wide_character_search(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1) as u16,
+        )?,
         "strcmp" => ansi_compare(
             memory,
             argument(arguments, 0),
@@ -422,6 +481,22 @@ pub fn call(
                 2 | 3 | 7 | 9 | 11 | 13 | 14 | 23 | 37 | 38 | 39 | 40 | 41
             );
             (u64::from(supported), GdkStatus::Success)
+        }
+        "GetStartupInfoW" => {
+            // A console-less GUI process has no title, window placement, character buffer or
+            // standard handles. Report exactly that: a zeroed STARTUPINFOW with cb set to the
+            // structure's 104-byte size, which is what the CRT validates before use.
+            let pointer = argument(arguments, 0);
+            if pointer == 0 {
+                (0, GdkStatus::InvalidParameter)
+            } else {
+                let mut info = [0_u8; STARTUPINFOW_BYTES];
+                info[..4].copy_from_slice(&(STARTUPINFOW_BYTES as u32).to_le_bytes());
+                memory
+                    .write(pointer, &info)
+                    .map_err(|_| GdkError::GuestMemory(pointer, STARTUPINFOW_BYTES))?;
+                (0, GdkStatus::Success)
+            }
         }
         "RtlLookupFunctionEntry" => {
             // This runtime does not publish a frame table for the guest image, so every lookup
@@ -545,7 +620,9 @@ fn write_u32(
 /// form. The guest `va_list` is a pointer to the first variadic slot in the Microsoft x64 calling
 /// convention; integer and pointer arguments are eight-byte slots there. Conversion follows the
 /// C printf grammar and checks every guest read, so a malformed format reports a guest-memory
-/// error instead of formatting host data.
+/// error instead of formatting host data. Legacy and internal options-0 destinations stop the
+/// format engine once the buffer is full, so conversions past the truncation point neither read
+/// their arguments nor store through `%n`.
 fn stdio_common_vsprintf(
     memory: &mut dyn Memory,
     arguments: &[u64],
@@ -553,22 +630,56 @@ fn stdio_common_vsprintf(
     let buffer = argument(arguments, 1);
     let capacity = argument(arguments, 2) as usize;
     let format_pointer = argument(arguments, 3);
+    let options = argument(arguments, 4);
     let mut argument_pointer = argument(arguments, 5);
-    if capacity == 0 {
-        return Ok(0);
+    // UCRT options used by the sprintf family. `_snprintf` passes the legacy flag,
+    // `vsnprintf` passes the standard flag, and the internal options-0 form has its own
+    // overflow result (-2).
+    const LEGACY_VSPRINTF_NULL_TERMINATION: u64 = 0x0001;
+    const STANDARD_SNPRINTF_BEHAVIOR: u64 = 0x0002;
+    let legacy = options & LEGACY_VSPRINTF_NULL_TERMINATION != 0;
+    let standard = options & STANDARD_SNPRINTF_BEHAVIOR != 0;
+    if buffer == 0 && capacity != 0 {
+        return Ok(printf_result(-1));
     }
+    // A legacy `_snprintf` destination holds at most `capacity` bytes and the internal options-0
+    // form holds `capacity - 1` bytes plus its terminator. Once either is full the format engine
+    // stops, so later conversions must neither consume arguments nor store through `%n`.
+    // Standard `vsnprintf` keeps formatting because it reports the untruncated length, and a null
+    // destination has nothing to fill.
+    let stop_at = if buffer == 0 || standard {
+        None
+    } else if legacy {
+        Some(capacity)
+    } else {
+        Some(capacity.saturating_sub(1))
+    };
+    let mut truncated = false;
     let format = read_guest_string(memory, format_pointer, 4096)?;
     let mut output = String::new();
     let mut index = 0_usize;
     while index < format.len() {
+        // The conversion that produces the last storable bytes still runs; once any output has
+        // reached the limit, every later item is skipped without reading arguments or storing
+        // through `%n`. Skipping an item that writes no destination bytes (`%n`) does not itself
+        // lose output, so it does not count as truncation.
+        let stopped = stop_at.is_some_and(|limit| !output.is_empty() && output.len() >= limit);
         let byte = format[index];
         index += 1;
         if byte != b'%' {
-            output.push(char::from(byte));
+            if stopped {
+                truncated = true;
+            } else {
+                output.push(char::from(byte));
+            }
             continue;
         }
         if index < format.len() && format[index] == b'%' {
-            output.push('%');
+            if stopped {
+                truncated = true;
+            } else {
+                output.push('%');
+            }
             index += 1;
             continue;
         }
@@ -591,12 +702,15 @@ fn stdio_common_vsprintf(
         let mut width = 0_usize;
         if index < format.len() && format[index] == b'*' {
             index += 1;
-            let raw = read_guest_argument(memory, &mut argument_pointer)? as i32;
-            if raw < 0 {
-                left = true;
-                width = (-i64::from(raw)) as usize;
-            } else {
-                width = raw as usize;
+            // A stopped engine does not consume the `*` width argument either.
+            if !stopped {
+                let raw = read_guest_argument(memory, &mut argument_pointer)? as i32;
+                if raw < 0 {
+                    left = true;
+                    width = (-i64::from(raw)) as usize;
+                } else {
+                    width = raw as usize;
+                }
             }
         } else {
             while index < format.len() && format[index].is_ascii_digit() {
@@ -606,6 +720,13 @@ fn stdio_common_vsprintf(
                 index += 1;
             }
         }
+        // A stopped engine produces no more output, so it no longer rejects an oversized field:
+        // real `_snprintf` reports the truncation instead of inspecting a spec it will not use.
+        if width > MAX_PRINTF_FIELD && !stopped {
+            return Err(GdkError::InvalidParameter(format!(
+                "printf width {width} exceeds the {MAX_PRINTF_FIELD}-character limit"
+            )));
+        }
         let mut precision = None;
         if index < format.len() && format[index] == b'.' {
             index += 1;
@@ -613,12 +734,16 @@ fn stdio_common_vsprintf(
             let mut omitted = false;
             if index < format.len() && format[index] == b'*' {
                 index += 1;
-                let raw = read_guest_argument(memory, &mut argument_pointer)? as i32;
-                if raw >= 0 {
-                    value = raw as usize;
-                    precision = Some(value);
-                } else {
+                if stopped {
                     omitted = true;
+                } else {
+                    let raw = read_guest_argument(memory, &mut argument_pointer)? as i32;
+                    if raw >= 0 {
+                        value = raw as usize;
+                        precision = Some(value);
+                    } else {
+                        omitted = true;
+                    }
                 }
             } else {
                 while index < format.len() && format[index].is_ascii_digit() {
@@ -630,6 +755,13 @@ fn stdio_common_vsprintf(
             }
             if !omitted && precision.is_none() {
                 precision = Some(value);
+            }
+        }
+        if let Some(value) = precision {
+            if value > MAX_PRINTF_FIELD && !stopped {
+                return Err(GdkError::InvalidParameter(format!(
+                    "printf precision {value} exceeds the {MAX_PRINTF_FIELD}-character limit"
+                )));
             }
         }
         let mut length = 0_u8;
@@ -673,11 +805,24 @@ fn stdio_common_vsprintf(
             }
         }
         if index >= format.len() {
-            output.push('%');
+            if stopped {
+                truncated = true;
+            } else {
+                output.push('%');
+            }
             break;
         }
         let conversion = format[index];
         index += 1;
+        if stopped {
+            // Destination full: skip the conversion, so no further argument is read and the
+            // snprintf family never stores through `%n` past the truncated point. `%n` writes no
+            // destination bytes, so skipping it leaves an exact fit a success.
+            if conversion != b'n' {
+                truncated = true;
+            }
+            continue;
+        }
         let mut text = String::new();
         match conversion {
             b'c' => {
@@ -770,6 +915,8 @@ fn stdio_common_vsprintf(
                 }
             }
             b'n' => {
+                // `%n` stores the destination bytes produced so far. A stopped engine never
+                // reaches this arm, so the count is always what fits.
                 let pointer = read_guest_argument(memory, &mut argument_pointer)?;
                 if pointer != 0 {
                     let count = output.len() as i32;
@@ -783,6 +930,10 @@ fn stdio_common_vsprintf(
                 output.push(char::from(other));
                 continue;
             }
+        }
+        if conversion == b'n' {
+            // `%n` stores only the count; flags, width and precision produce no destination text.
+            continue;
         }
         if let Some(precision) = precision {
             if matches!(conversion, b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'p') {
@@ -832,16 +983,93 @@ fn stdio_common_vsprintf(
         } else {
             output.push_str(&text);
         }
+        if output.len() > MAX_PRINTF_OUTPUT {
+            return Err(GdkError::InvalidParameter(format!(
+                "printf output exceeds the {MAX_PRINTF_OUTPUT}-byte limit"
+            )));
+        }
     }
     let bytes = output.as_bytes();
-    let written = bytes.len().min(capacity.saturating_sub(1));
+    let required = bytes.len();
+    if buffer == 0 {
+        // No destination: UCRT still returns the required length and writes nothing.
+        return Ok(required as u64);
+    }
+    if capacity == 0 {
+        // With no destination space, the return value still describes the format:
+        // standard snprintf returns the required length, legacy _snprintf returns -1 for a
+        // non-empty format, and the options-0 form returns -1.
+        if standard {
+            return Ok(required as u64);
+        }
+        if legacy && required == 0 && !truncated {
+            return Ok(0);
+        }
+        return Ok(printf_result(-1));
+    }
+    if legacy {
+        if truncated || required > capacity {
+            // _snprintf fills the buffer but does not terminate a truncated result.
+            let written = capacity.min(required);
+            memory
+                .write(buffer, &bytes[..written])
+                .map_err(|_| GdkError::GuestMemory(buffer, capacity))?;
+            return Ok(printf_result(-1));
+        }
+        memory
+            .write(buffer, bytes)
+            .map_err(|_| GdkError::GuestMemory(buffer, required))?;
+        if required < capacity {
+            let terminator = buffer.checked_add(required as u64).ok_or_else(|| {
+                GdkError::InvalidParameter("printf destination address overflows".to_owned())
+            })?;
+            memory
+                .write(terminator, &[0_u8])
+                .map_err(|_| GdkError::GuestMemory(terminator, 1))?;
+        }
+        return Ok(required as u64);
+    }
+    if standard {
+        let written = required.min(capacity - 1);
+        memory
+            .write(buffer, &bytes[..written])
+            .map_err(|_| GdkError::GuestMemory(buffer, written))?;
+        let terminator = buffer.checked_add(written as u64).ok_or_else(|| {
+            GdkError::InvalidParameter("printf destination address overflows".to_owned())
+        })?;
+        memory
+            .write(terminator, &[0_u8])
+            .map_err(|_| GdkError::GuestMemory(terminator, 1))?;
+        return Ok(required as u64);
+    }
+    // Options 0 is the internal form: a full buffer terminates in place and reports -2.
+    if truncated || required >= capacity {
+        let written = (capacity - 1).min(required);
+        memory
+            .write(buffer, &bytes[..written])
+            .map_err(|_| GdkError::GuestMemory(buffer, written))?;
+        let terminator = buffer.checked_add(written as u64).ok_or_else(|| {
+            GdkError::InvalidParameter("printf destination address overflows".to_owned())
+        })?;
+        memory
+            .write(terminator, &[0_u8])
+            .map_err(|_| GdkError::GuestMemory(terminator, 1))?;
+        return Ok(printf_result(-2));
+    }
     memory
-        .write(buffer, &bytes[..written])
-        .map_err(|_| GdkError::GuestMemory(buffer, written))?;
+        .write(buffer, bytes)
+        .map_err(|_| GdkError::GuestMemory(buffer, required))?;
+    let terminator = buffer.checked_add(required as u64).ok_or_else(|| {
+        GdkError::InvalidParameter("printf destination address overflows".to_owned())
+    })?;
     memory
-        .write(buffer + written as u64, &[0_u8])
-        .map_err(|_| GdkError::GuestMemory(buffer + written as u64, 1))?;
-    Ok(written as u64)
+        .write(terminator, &[0_u8])
+        .map_err(|_| GdkError::GuestMemory(terminator, 1))?;
+    Ok(required as u64)
+}
+
+fn printf_result(value: i32) -> u64 {
+    u64::from(value as u32)
 }
 
 fn read_guest_argument(memory: &dyn Memory, pointer: &mut u64) -> Result<u64, GdkError> {
@@ -1137,6 +1365,32 @@ fn ansi_compare(
     Ok((0, GdkStatus::Success))
 }
 
+/// `wcsrchr`: the last occurrence of `needle` in a NUL-terminated UTF-16 string, or NULL.
+/// Passing 0 finds the terminator, as the C standard specifies.
+fn wide_character_search(
+    memory: &dyn Memory,
+    string: u64,
+    needle: u16,
+) -> Result<(u64, GdkStatus), GdkError> {
+    let mut found = 0_u64;
+    let mut offset = 0_u64;
+    loop {
+        let mut bytes = [0_u8; 2];
+        memory
+            .read(string.wrapping_add(offset), &mut bytes)
+            .map_err(|_| GdkError::GuestMemory(string.wrapping_add(offset), 2))?;
+        let unit = u16::from_le_bytes(bytes);
+        if unit == needle {
+            found = string.wrapping_add(offset);
+        }
+        if unit == 0 {
+            break;
+        }
+        offset = offset.wrapping_add(2);
+    }
+    Ok((found, GdkStatus::Success))
+}
+
 fn current_last_error() -> u32 {
     LAST_ERROR.with(Cell::get)
 }
@@ -1145,7 +1399,7 @@ pub(crate) fn set_last_error(value: u32) {
     LAST_ERROR.with(|slot| slot.set(value));
 }
 
-fn current_thread_id() -> u32 {
+pub(crate) fn current_thread_id() -> u32 {
     THREAD_ID.with(|slot| {
         let current = slot.get();
         if current != 0 {
@@ -1313,6 +1567,59 @@ mod tests {
     }
 
     #[test]
+    fn wcsrchr_finds_the_last_occurrence_and_the_terminator() {
+        let mut memory = Buffer(vec![0_u8; 0x40]);
+        let text: Vec<u8> = "abcabc"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .chain([0, 0])
+            .collect();
+        memory.0[0x10..0x10 + text.len()].copy_from_slice(&text);
+        let module = "VCRUNTIME140.dll";
+        let (found, status) = call(&mut memory, module, "wcsrchr", &[0x10, u64::from(b'b')])
+            .expect("call")
+            .expect("implemented");
+        assert!(status.is_success());
+        assert_eq!(found, 0x10 + 4 * 2, "the second 'b', not the first");
+        let (found, _) = call(&mut memory, module, "wcsrchr", &[0x10, 0])
+            .expect("terminator")
+            .expect("implemented");
+        assert_eq!(found, 0x10 + 6 * 2);
+        let (found, _) = call(&mut memory, module, "wcsrchr", &[0x10, u64::from(b'z')])
+            .expect("missing")
+            .expect("implemented");
+        assert_eq!(found, 0, "an absent character reports NULL");
+    }
+
+    #[test]
+    fn startup_info_is_a_zeroed_structure_with_its_size() {
+        let mut memory = Buffer(vec![0xaa; 0x80]);
+        let (value, status) = call(
+            &mut memory,
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+            "GetStartupInfoW",
+            &[0x10],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(value, 0);
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(&memory.0[0x10..0x14], &0x68_u32.to_le_bytes());
+        assert!(memory.0[0x14..0x10 + STARTUPINFOW_BYTES]
+            .iter()
+            .all(|byte| *byte == 0));
+        let (_, status) = call(
+            &mut memory,
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+            "GetStartupInfoW",
+            &[0],
+        )
+        .expect("null")
+        .expect("implemented");
+        assert_eq!(status, GdkStatus::InvalidParameter);
+    }
+
+    #[test]
     fn an_unknown_export_stays_unimplemented() {
         let mut memory = Buffer(vec![0; 8]);
         assert!(call(
@@ -1379,6 +1686,279 @@ mod tests {
             .position(|byte| *byte == 0)
             .expect("terminator");
         String::from_utf8(memory.0[0x1000..0x1000 + end].to_vec()).expect("utf-8")
+    }
+
+    #[test]
+    fn printf_rejects_oversized_width_and_precision_before_allocating() {
+        let mut memory = Buffer(vec![0_u8; 0x4000]);
+        let format = b"%2147483647d";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        let error = stdio_common_vsprintf(
+            &mut memory,
+            &[0, 0x1000, 1, 0x10, 0, 0x200],
+        )
+        .expect_err("oversized literal width");
+        assert!(matches!(error, GdkError::InvalidParameter(_)), "{error:?}");
+
+        let format = b"%*d";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        memory
+            .write(0x200, &(i32::MAX as u64).to_le_bytes())
+            .expect("argument");
+        let error = stdio_common_vsprintf(
+            &mut memory,
+            &[0, 0x1000, 1, 0x10, 0, 0x200],
+        )
+        .expect_err("oversized star width");
+        assert!(matches!(error, GdkError::InvalidParameter(_)), "{error:?}");
+
+        let format = b"%.*f";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        memory
+            .write(0x200, &(i32::MAX as u64).to_le_bytes())
+            .expect("argument");
+        memory.write(0x208, &0.0_f64.to_bits().to_le_bytes()).expect("value");
+        let error = stdio_common_vsprintf(
+            &mut memory,
+            &[0, 0x1000, 1, 0x10, 0, 0x200],
+        )
+        .expect_err("oversized star precision");
+        assert!(matches!(error, GdkError::InvalidParameter(_)), "{error:?}");
+    }
+
+    #[test]
+    fn printf_with_one_byte_capacity_still_writes_only_a_terminator() {
+        let mut memory = Buffer(vec![0_u8; 0x4000]);
+        let format = b"%2147483647d";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        let error = stdio_common_vsprintf(
+            &mut memory,
+            &[0, 0x1000, 1, 0x10, 0, 0x200],
+        )
+        .expect_err("oversized field is rejected even with a one-byte buffer");
+        assert!(matches!(error, GdkError::InvalidParameter(_)), "{error:?}");
+
+        let format = b"%d";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        memory.write(0x200, &42_u64.to_le_bytes()).expect("argument");
+        let written = stdio_common_vsprintf(
+            &mut memory,
+            &[0, 0x1000, 1, 0x10, 0, 0x200],
+        )
+        .expect("small format");
+        assert_eq!(written, u64::from(u32::MAX - 1), "options-0 overflow is -2");
+        assert_eq!(memory.0[0x1000], 0);
+    }
+
+    #[test]
+    fn printf_zero_capacity_returns_the_mode_specific_result() {
+        let mut memory = Buffer(vec![0xAA_u8; 0x4000]);
+        let format = b"%d";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        memory.write(0x200, &42_u64.to_le_bytes()).expect("argument");
+
+        // Internal options 0: no destination and a non-empty format is an error.
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 0, 0x10, 0, 0x200])
+            .expect("zero capacity");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert_eq!(memory.0[0x1000], 0xAA, "capacity zero must not write");
+
+        // Standard snprintf (flag 0x2) still reports the required length.
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 0, 0x10, 2, 0x200])
+            .expect("standard zero capacity");
+        assert_eq!(written, 2);
+        assert_eq!(memory.0[0x1000], 0xAA, "capacity zero must not write");
+
+        // Legacy _snprintf (flag 0x1) returns -1 for a non-empty format.
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 0, 0x10, 1, 0x200])
+            .expect("legacy zero capacity");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert_eq!(memory.0[0x1000], 0xAA, "capacity zero must not write");
+    }
+
+    #[test]
+    fn printf_distinguishes_standard_truncation_from_legacy_truncation() {
+        let mut memory = Buffer(vec![0_u8; 0x4000]);
+        let format = b"%d";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        memory.write(0x200, &42_u64.to_le_bytes()).expect("argument");
+
+        // Standard: return the required length and always terminate.
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 1, 0x10, 2, 0x200])
+            .expect("standard truncation");
+        assert_eq!(written, 2);
+        assert_eq!(memory.0[0x1000], 0);
+
+        // Legacy: fill the buffer without a terminator and return -1.
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 1, 0x10, 1, 0x200])
+            .expect("legacy truncation");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert_eq!(memory.0[0x1000], b'4');
+    }
+
+    #[test]
+    fn printf_stops_a_full_legacy_buffer_before_later_n_and_arguments() {
+        // The `%n` argument slot lies past the end of guest memory. "abcd" fills the legacy
+        // destination exactly, so the store is skipped (proving no read) while the result stays a
+        // success: skipping a conversion that writes no destination bytes is not truncation.
+        let mut memory = Buffer(vec![0xAA_u8; 0x2000]);
+        let format = b"abcd%n";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x2000])
+            .expect("exact fit stops before %n");
+        assert_eq!(written, 4, "an exact fit is not a truncation");
+        assert_eq!(&memory.0[0x1000..0x1004], b"abcd");
+        assert_eq!(memory.0[0x1004], 0xAA, "an exact fit is not terminated");
+
+        // A conversion that overflows the destination also stops the engine: `%n` after it is
+        // neither read nor stored.
+        let mut memory = Buffer(vec![0xAA_u8; 0x2000]);
+        let format = b"%d%n";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        memory.write(0x200, &123_456_u64.to_le_bytes()).expect("value");
+        memory.write(0x208, &0x1800_u64.to_le_bytes()).expect("count pointer");
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x200])
+            .expect("overflowing conversion stops before %n");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert_eq!(&memory.0[0x1000..0x1004], b"1234");
+        assert_eq!(memory.0[0x1800], 0xAA, "%n must not store after truncation");
+
+        // An ordinary conversion after the truncation point is skipped too: the `va_list` ends
+        // after the first slot, so reading the second `%d` argument would fail the call.
+        let mut memory = Buffer(vec![0xAA_u8; 0x2000]);
+        let format = b"%d%d";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        memory
+            .write(0x1FF8, &123_456_u64.to_le_bytes())
+            .expect("first value");
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x1FF8])
+            .expect("second argument is not read after truncation");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert_eq!(&memory.0[0x1000..0x1004], b"1234");
+
+        // The `*` width of a later conversion is not read either: the next `va_list` slot is the
+        // width argument and lies past the end of guest memory.
+        let mut memory = Buffer(vec![0xAA_u8; 0x2000]);
+        let format = b"%d%*d";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        memory
+            .write(0x1FF8, &123_456_u64.to_le_bytes())
+            .expect("first value");
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x1FF8])
+            .expect("width argument is not read after truncation");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert_eq!(&memory.0[0x1000..0x1004], b"1234");
+
+        // A stopped engine does not inspect a later field's bound, so an oversized literal width
+        // after the stop reports the truncation result instead of a field error.
+        let mut memory = Buffer(vec![0xAA_u8; 0x2000]);
+        let format = b"abcd%9999d";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x2000])
+            .expect("stopped engine does not reject a later field");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert_eq!(&memory.0[0x1000..0x1004], b"abcd");
+
+        // A later `%s` argument is not read either. Its text could only be known to be empty by
+        // reading it, so the documented rule counts it as truncation.
+        let mut memory = Buffer(vec![0xAA_u8; 0x2000]);
+        let format = b"abcd%s";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x2000])
+            .expect("string argument is not read after truncation");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert_eq!(&memory.0[0x1000..0x1004], b"abcd");
+    }
+
+    #[test]
+    fn printf_n_writes_the_count_without_padding_text() {
+        let mut memory = Buffer(vec![0xAA_u8; 0x2000]);
+        let format = b"%5n%-5n%05n";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        for (index, pointer) in [0x1800_u64, 0x1810, 0x1820].iter().enumerate() {
+            memory
+                .write(0x200 + index as u64 * 8, &pointer.to_le_bytes())
+                .expect("pointer");
+        }
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 0x1000, 0x10, 0, 0x200])
+            .expect("percent n");
+        assert_eq!(written, 0, "%n produces no destination text");
+        assert_eq!(memory.0[0x1000], 0, "the destination stays empty");
+        for pointer in [0x1800_usize, 0x1810, 0x1820] {
+            let count =
+                u32::from_le_bytes(memory.0[pointer..pointer + 4].try_into().expect("count"));
+            assert_eq!(count, 0, "%n stores the produced byte count");
+        }
+    }
+
+    #[test]
+    fn printf_stops_a_full_options_zero_buffer_before_later_n_and_arguments() {
+        // Options 0 keeps one byte for the terminator, so a four-byte destination stops after
+        // three bytes. Both later argument slots are past the end of guest memory.
+        let mut memory = Buffer(vec![0xAA_u8; 0x2000]);
+        let format = b"abc%n%d";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 0, 0x2000])
+            .expect("options-0 truncation stops before %n");
+        assert_eq!(written, u64::from(u32::MAX - 1), "options-0 overflow is -2");
+        assert_eq!(&memory.0[0x1000..0x1004], b"abc\0");
+        assert_eq!(
+            memory.0[0x1004], 0xAA,
+            "only capacity - 1 bytes and the terminator are written"
+        );
+
+        // Filling the destination exactly and then meeting a skipped `%n` is still a success: the
+        // store writes no destination bytes, so nothing was lost.
+        let mut memory = Buffer(vec![0xAA_u8; 0x2000]);
+        let format = b"abc%n";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 0, 0x2000])
+            .expect("exact fit stops before %n");
+        assert_eq!(written, 3, "an exact fit is not an overflow");
+        assert_eq!(&memory.0[0x1000..0x1004], b"abc\0");
+    }
+
+    #[test]
+    fn printf_standard_truncation_still_formats_and_stores_the_count() {
+        // Standard snprintf reports the untruncated length, so it keeps formatting after the
+        // destination is full and `%n` records the full count.
+        let mut memory = Buffer(vec![0xAA_u8; 0x2000]);
+        let format = b"abcdef%n";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        memory.write(0x200, &0x1800_u64.to_le_bytes()).expect("count pointer");
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 2, 0x200])
+            .expect("standard truncation");
+        assert_eq!(written, 6, "standard snprintf reports the untruncated length");
+        assert_eq!(&memory.0[0x1000..0x1004], b"abc\0");
+        let count = u32::from_le_bytes(memory.0[0x1800..0x1804].try_into().expect("count"));
+        assert_eq!(count, 6, "%n records the length that would have been written");
+
+        // The standard form must still read later arguments to measure them, so a missing one is
+        // a guest-memory error rather than a silent short result.
+        let mut memory = Buffer(vec![0xAA_u8; 0x2000]);
+        let format = b"abcdef%d";
+        memory.write(0x10, format).expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        let error = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 2, 0x2000])
+            .expect_err("standard mode still reads later arguments");
+        assert!(matches!(error, GdkError::GuestMemory(_, 8)), "{error:?}");
     }
 
     #[test]

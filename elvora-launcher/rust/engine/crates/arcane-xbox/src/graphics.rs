@@ -136,6 +136,8 @@ impl RdnaProgram {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TranslateError {
     Shader(ShaderError),
+    /// The program contains only `s_endpgm`; there is no shader body to translate.
+    NoInstructions,
     /// The first word this translator cannot lower.
     Unsupported {
         index: usize,
@@ -147,6 +149,10 @@ impl fmt::Display for TranslateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Shader(error) => write!(f, "{error}"),
+            Self::NoInstructions => f.write_str(
+                "the RDNA program contains no instructions before s_endpgm; there is no shader \
+                 body to translate",
+            ),
             Self::Unsupported { index, word } => write!(
                 f,
                 "RDNA instruction {index} (0x{word:08x}) has no Metal lowering; this translator \
@@ -160,27 +166,17 @@ impl std::error::Error for TranslateError {}
 
 /// Emits Metal Shading Language for a parsed program.
 ///
-/// Only a program with no instructions before `s_endpgm` is accepted; every real instruction is
-/// reported by index and word value instead of being approximated.
+/// This translator does not decode RDNA instructions. A terminator-only program is rejected
+/// because it has no shader body to translate, and every real instruction is reported by index
+/// and word value instead of being approximated.
 pub fn translate_to_msl(program: &RdnaProgram) -> Result<String, TranslateError> {
-    if program.instruction_count() > 0 {
-        return Err(TranslateError::Unsupported {
-            index: 0,
-            word: program.words[0],
-        });
+    if program.instruction_count() == 0 {
+        return Err(TranslateError::NoInstructions);
     }
-    Ok(pass_through_msl())
-}
-
-fn pass_through_msl() -> String {
-    let mut out = String::from(
-        "#include <metal_stdlib>\nusing namespace metal;\n\n\
-         // Emitted by Elvora for an RDNA program with no ALU instructions.\n",
-    );
-    out.push_str(
-        "fragment float4 arcane_fragment(float4 colour [[stage_in]]) {\n    return colour;\n}\n",
-    );
-    out
+    Err(TranslateError::Unsupported {
+        index: 0,
+        word: program.words[0],
+    })
 }
 
 /// A tiny, explicit scalar shader: operations applied to the red channel of the input colour.
@@ -284,12 +280,13 @@ mod tests {
     }
 
     #[test]
-    fn a_terminator_only_program_lowers_to_a_pass_through_shader() {
+    fn a_terminator_only_program_has_no_shader_body() {
         let program = RdnaProgram::parse(&[S_ENDPGM]).expect("parse");
-        let msl = translate_to_msl(&program).expect("msl");
-        assert!(msl.contains("metal_stdlib"));
-        assert!(msl.contains("arcane_fragment"));
-        assert!(msl.contains("return colour;"));
+        assert_eq!(translate_to_msl(&program), Err(TranslateError::NoInstructions));
+        assert!(translate_to_msl(&program)
+            .unwrap_err()
+            .to_string()
+            .contains("no instructions"));
     }
 
     #[test]

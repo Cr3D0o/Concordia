@@ -1,12 +1,17 @@
 //! Host implementations of the Xbox GDK modules a title imports.
 //!
-//! Three modules are covered:
+//! The original three modules:
 //!
 //! | module | what is real | what is not |
 //! | --- | --- | --- |
 //! | `xgameruntime` | runtime state, title id, activation counters | Xbox Live, suspend/resume |
 //! | `xmem` | a bounded guest heap with 64 KiB allocation granularity and statistics | physical-page and GPU-memory APIs |
 //! | `d3d12_xs` | call accounting and a structured refusal | device, queues, swap chains |
+//!
+//! The same layer also provides the six documented `xgameruntime.dll` API-impl exports and an
+//! `XThreadingImpl` COM object, Winsock startup, app-state notification registration and the CRT
+//! `argv` globals. Those are provider implementations with their own tests, not module names
+//! counted as support.
 //!
 //! Nothing here fakes success. A call that has no implementation returns
 //! [`GdkStatus::NotSupported`] or [`GdkStatus::NotImplemented`] with a stable reason, and the
@@ -19,7 +24,7 @@
 
 use arcane_cpu::Memory;
 use arcane_mem::{Protection, RegionKind, SharedSpace};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::thread::ThreadId;
@@ -38,6 +43,74 @@ pub const ALLOCATION_GRANULARITY: u64 = 0x1_0000;
 /// allocations. The title asks for 16/24 GiB windows before device creation.
 const GPU_RESERVATION_THRESHOLD: u64 = 1024 * 1024 * 1024;
 
+/// `XThreadingImpl` class and interface ID (`073b7dcb-1fcf-4030-94be-e3c9eb623428`) from the
+/// clean-room xgameruntime documentation. A Windows GUID is stored as little-endian
+/// `data1`/`data2`/`data3` followed by the eight `data4` bytes.
+pub(crate) const XTHREADING_ID: [u8; 16] = [
+    0xcb, 0x7d, 0x3b, 0x07, 0xcf, 0x1f, 0x30, 0x40, 0x94, 0xbe, 0xe3, 0xc9, 0xeb, 0x62, 0x34, 0x28,
+];
+/// `IID_IUnknown`, the identity every COM object must answer.
+pub(crate) const IID_IUNKNOWN: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+/// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`, the documented refusal for an API class or
+/// initialization option this runtime does not provide.
+const ERROR_NOT_SUPPORTED: u64 = 0x8007_0032;
+/// `E_INVALIDARG`, returned for a malformed resolver argument or options record.
+const E_INVALIDARG: u64 = 0x8007_0057;
+
+/// The documented `InitializeApiImplEx2` options record. `unknown` is always 1; `is_inline` is
+/// set only for inline game configuration, and `game_config` is then the UTF-8 config pointer. A
+/// non-inline non-null pointer is a config file path, which this runtime also does not load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApiImplOptions {
+    pub unknown: u32,
+    pub is_inline: bool,
+    pub game_config: u64,
+}
+/// Tokens for the methods of the runtime's COM objects. The object vtable stores these in place
+/// of function pointers; the interpreter treats them as host calls, exactly like an IAT token.
+pub(crate) const OBJECT_TOKEN_BASE: u64 = 0xe1fd_0000_0000_0000;
+/// The documented `IXThreadingImpl` layout: IUnknown's three slots, then 28 methods in order.
+pub(crate) const XTHREADING_METHODS: [&str; 31] = [
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "XAsyncGetStatus",
+    "XAsyncGetResultSize",
+    "XAsyncCancel",
+    "XAsyncRun",
+    "XAsyncBegin",
+    "XAsyncBeginAlloc",
+    "XAsyncSchedule",
+    "XAsyncComplete",
+    "XAsyncGetResult",
+    "XTaskQueueCreate",
+    "XTaskQueueCreateComposite",
+    "XTaskQueueGetPort",
+    "XTaskQueueDuplicateHandle",
+    "XTaskQueueDispatch",
+    "XTaskQueueCloseHandle",
+    "XTaskQueueSubmitCallback",
+    "XTaskQueueSubmitDelayedCallback",
+    "XTaskQueueRegisterWaiter",
+    "XTaskQueueUnregisterWaiter",
+    "XTaskQueueTerminate",
+    "XTaskQueueRegisterMonitor",
+    "XTaskQueueUnregisterMonitor",
+    "XTaskQueueGetCurrentProcessTaskQueue",
+    "XTaskQueueSetCurrentProcessTaskQueue",
+    "XThreadSetTimeSensitive",
+    "XTaskQueueIsEmpty",
+    "XThreadAssertNotTimeSensitive",
+    "XThreadIsTimeSensitive",
+];
+
+/// The guest-callable token for one `XThreadingImpl` vtable slot.
+pub(crate) fn object_token(index: usize) -> u64 {
+    OBJECT_TOKEN_BASE + (index as u64) * 0x10
+}
+
 /// The modules this layer answers for, in import-table spelling.
 pub const GDK_MODULES: [&str; 4] = [
     "xgameruntime.dll",
@@ -53,11 +126,28 @@ pub const GDK_MODULES: [&str; 4] = [
 /// It is a synthetic value, not a reading of a real registry.
 pub const OEM_CONSOLE_MODE: u32 = 0x60;
 
+/// Bound the retained diagnostic history. Live allocations are never discarded because the
+/// guest must still be able to free them; only already-freed history is trimmed.
+const MAX_CALL_RECORDS: usize = 2_048;
+const MAX_ALLOCATION_RECORDS: usize = 2_048;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TaskQueueState {
+    work_mode: u32,
+    completion_mode: u32,
+    refs: u32,
+    work_port: u64,
+    completion_port: u64,
+    terminated: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GdkStatus {
     Success,
     InvalidParameter,
     OutOfMemory,
+    /// The call completed but the API contract says it failed (for example a null thread handle).
+    Failure,
     /// A real implementation is possible but is not written yet.
     NotSupported(&'static str),
     /// The export is not in this layer's table.
@@ -74,6 +164,7 @@ impl GdkStatus {
             Self::Success => "success",
             Self::InvalidParameter => "invalid-parameter",
             Self::OutOfMemory => "out-of-memory",
+            Self::Failure => "failure",
             Self::NotSupported(_) => "not-supported",
             Self::NotImplemented(_) => "not-implemented",
         }
@@ -82,6 +173,7 @@ impl GdkStatus {
     pub fn reason(self) -> Option<&'static str> {
         match self {
             Self::NotSupported(reason) | Self::NotImplemented(reason) => Some(reason),
+            // Failure is a real API result, not an unsupported export.
             _ => None,
         }
     }
@@ -135,6 +227,14 @@ struct CriticalSectionState {
     recursion: u32,
 }
 
+/// Host-side state for one `SRWLOCK`. The guest word stays zero: Windows treats the lock as
+/// opaque and requires callers to use the APIs, so ownership lives here.
+#[derive(Default)]
+struct SrwLockState {
+    exclusive: Option<ThreadId>,
+    shared: u32,
+}
+
 /// The result of one guest import call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdkCall {
@@ -146,6 +246,9 @@ pub struct GdkCall {
 pub enum GdkError {
     UnknownModule(String),
     GuestMemory(u64, usize),
+    /// A guest value is structurally valid but would make the host allocate or format an
+    /// unreasonable amount. The caller reports this as a provider error, never as success.
+    InvalidParameter(String),
 }
 
 impl fmt::Display for GdkError {
@@ -158,6 +261,7 @@ impl fmt::Display for GdkError {
                 f,
                 "the title passed guest address 0x{address:x}, which cannot supply {length} byte(s)"
             ),
+            Self::InvalidParameter(message) => f.write_str(message),
         }
     }
 }
@@ -171,6 +275,10 @@ pub struct Gdk {
     free: Vec<FreeRun>,
     allocations: Vec<Allocation>,
     calls: Vec<CallRecord>,
+    calls_dropped: u64,
+    allocation_history_dropped: u64,
+    unsupported_calls: u64,
+    used: u64,
     title_id: u32,
     initialized: bool,
     active: bool,
@@ -181,6 +289,9 @@ pub struct Gdk {
     commode: Option<u64>,
     fmode: Option<u64>,
     onexit: Vec<u64>,
+    /// Per-thread exit callbacks. They are separate from the process-exit list: Windows runs
+    /// them when the registering thread exits, not when the process does.
+    tls_atexit: Vec<u64>,
     thread_locale: u32,
     image_base: u64,
     modules: Vec<(String, u64)>,
@@ -189,14 +300,25 @@ pub struct Gdk {
     /// tokens; an unknown name still fails with ERROR_PROC_NOT_FOUND.
     dynamic_exports: HashMap<(String, String), u64>,
     critical_sections: HashMap<u64, CriticalSectionState>,
+    srw_locks: HashMap<u64, SrwLockState>,
     registry_requests: Vec<(u64, String)>,
     /// Synthetic registry handles mapped back to the key they were opened for.
     registry_handles: HashMap<u64, (u64, String)>,
     /// Next never-zero handle handed to the guest, independent of any output pointer.
     next_registry_handle: u64,
     command_line: String,
+    /// Path of the main image, returned by `GetModuleFileNameA/W`. It is separate from the
+    /// command line because a Windows process can be launched with arguments that are not part
+    /// of its module path.
+    image_path: Option<String>,
     command_line_a: Option<u64>,
     command_line_w: Option<u64>,
+    /// The ANSI command line with the program name removed, as the CRT hands it to WinMain.
+    winmain_command_line_a: Option<u64>,
+    /// The CRT's `argv` block: a `char**` array cell returned by `__p___argv`, and the `int`
+    /// returned by `__p___argc`. Both are materialised lazily from the command line.
+    argv_cell: Option<u64>,
+    argc_cell: Option<u64>,
     virtual_memory_config: Option<u32>,
     /// The unified guest space, used for reservations larger than the small GDK heap. The loader
     /// installs it once; a detached `Gdk` has none and refuses large requests instead of
@@ -204,6 +326,44 @@ pub struct Gdk {
     space: Option<Arc<SharedSpace>>,
     /// GPU-scale reservations made directly in the guest space, keyed by their guest base.
     virtual_allocations: Vec<(u64, u64)>,
+    /// The six `xgameruntime.dll` API-implementation exports. They are documented clean-room
+    /// entry points, not ordinary GDK functions: the initializers record the title's requested
+    /// runtime version and `QueryApiImpl` hands out COM objects for the classes this layer
+    /// actually models.
+    api_impl_initialized: bool,
+    api_impl_gdk_version: u64,
+    api_impl_gs_version: u64,
+    api_impl_flags: u64,
+    api_impl_options: Option<ApiImplOptions>,
+    /// Winsock startup state. `WSAStartup` reports a real Winsock 2.0 environment; no socket
+    /// provider is modelled yet, so the BSD socket exports stay explicitly unresolved.
+    winsock_started: u32,
+    wsa_last_error: u32,
+    threading_object: Option<u64>,
+    threading_refs: u32,
+    /// Guest threads whose thread-local time-sensitive bit is set. Guest threads run on real host
+    /// threads, and `windows::current_thread_id` assigns each host thread the same id the guest
+    /// observes through `GetCurrentThreadId`, so this matches the GDK's per-thread contract.
+    time_sensitive_threads: HashSet<u32>,
+    current_task_queue: u64,
+    /// Task queues created through the XThreading object, keyed by their opaque guest handle.
+    /// No worker threads or callback submissions exist yet, so an empty queue is the only
+    /// state a created queue can be in.
+    /// Ranges in the GDK heap owned by the runtime itself (the COM object, the CRT argv
+    /// block). The title can see their addresses but must not be able to free them back into
+    /// the heap and have them reused while a vtable or the argv array still points there.
+    internal_allocations: Vec<(u64, u64)>,
+    /// One queue object per created queue, keyed by an internal id, plus the guest handles that
+    /// refer to it. Duplicating a handle must not clone the queue: both handles have to observe
+    /// the same ports, termination state and lifetime.
+    task_queues: HashMap<u64, TaskQueueState>,
+    task_queue_handles: HashMap<u64, u64>,
+    next_task_queue_handle: u64,
+    /// App-state notification registrations. A desktop runtime has no suspend/resume state
+    /// machine, so the callback is recorded and never fired; the registration itself is real.
+    app_state_notifications: HashMap<u64, (u64, u64)>,
+    app_constrained_notifications: HashMap<u64, (u64, u64)>,
+    next_app_state_handle: u64,
 }
 
 impl Gdk {
@@ -231,6 +391,10 @@ impl Gdk {
             free,
             allocations: Vec::new(),
             calls: Vec::new(),
+            calls_dropped: 0,
+            allocation_history_dropped: 0,
+            unsupported_calls: 0,
+            used: 0,
             title_id,
             initialized: false,
             active: false,
@@ -241,21 +405,45 @@ impl Gdk {
             commode: None,
             fmode: None,
             onexit: Vec::new(),
+            tls_atexit: Vec::new(),
             thread_locale: 0,
             image_base: 0,
             modules: Vec::new(),
             dynamic_requests: Vec::new(),
             dynamic_exports: HashMap::new(),
             critical_sections: HashMap::new(),
+            srw_locks: HashMap::new(),
             registry_requests: Vec::new(),
             registry_handles: HashMap::new(),
             next_registry_handle: 1,
             command_line: String::new(),
+            image_path: None,
             command_line_a: None,
             command_line_w: None,
+            winmain_command_line_a: None,
+            argv_cell: None,
+            argc_cell: None,
             virtual_memory_config: None,
             space: None,
             virtual_allocations: Vec::new(),
+            api_impl_initialized: false,
+            api_impl_gdk_version: 0,
+            api_impl_gs_version: 0,
+            api_impl_flags: 0,
+            api_impl_options: None,
+            winsock_started: 0,
+            wsa_last_error: 0,
+            threading_object: None,
+            threading_refs: 0,
+            time_sensitive_threads: HashSet::new(),
+            current_task_queue: 0,
+            internal_allocations: Vec::new(),
+            task_queues: HashMap::new(),
+            task_queue_handles: HashMap::new(),
+            next_task_queue_handle: 0x6a00_0000_0000,
+            app_state_notifications: HashMap::new(),
+            app_constrained_notifications: HashMap::new(),
+            next_app_state_handle: 1,
         }
     }
 
@@ -272,10 +460,76 @@ impl Gdk {
         self.command_line = line.into();
         self.command_line_a = None;
         self.command_line_w = None;
+        self.winmain_command_line_a = None;
+        self.argv_cell = None;
+        self.argc_cell = None;
     }
 
     pub fn command_line(&self) -> &str {
         &self.command_line
+    }
+
+    /// Records the main image path used by `GetModuleFileNameA/W`.
+    pub fn set_image_path(&mut self, path: impl Into<String>) {
+        self.image_path = Some(path.into());
+    }
+
+    /// Writes the main image's path into the caller's buffer. Only the main image is a loaded
+    /// module here, so any other handle reports ERROR_MOD_NOT_FOUND rather than inventing a
+    /// path. Windows truncates to `nSize - 1` characters and returns `nSize` when the buffer is
+    /// too small; that exact convention is reproduced.
+    fn module_file_name(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+        wide: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const ERROR_MOD_NOT_FOUND: u32 = 126;
+        let module = arguments.first().copied().unwrap_or(0);
+        let buffer = arguments.get(1).copied().unwrap_or(0);
+        let size = arguments.get(2).copied().unwrap_or(0) as u32;
+        if buffer == 0 || size == 0 {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        let Some(path) = self.image_path.as_deref() else {
+            crate::windows::set_last_error(ERROR_MOD_NOT_FOUND);
+            return Ok((0, GdkStatus::Success));
+        };
+        if module != 0 && module != self.image_base {
+            crate::windows::set_last_error(ERROR_MOD_NOT_FOUND);
+            return Ok((0, GdkStatus::Success));
+        }
+        let capacity = size as usize;
+        if wide {
+            let units: Vec<u16> = path.encode_utf16().collect();
+            let count = units.len().min(capacity.saturating_sub(1));
+            let mut bytes = Vec::with_capacity(count * 2 + 2);
+            for unit in &units[..count] {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            bytes.extend_from_slice(&0_u16.to_le_bytes());
+            memory
+                .write(buffer, &bytes)
+                .map_err(|_| GdkError::GuestMemory(buffer, bytes.len()))?;
+            if units.len() < capacity {
+                Ok((count as u64, GdkStatus::Success))
+            } else {
+                Ok((u64::from(size), GdkStatus::Success))
+            }
+        } else {
+            let bytes = path.as_bytes();
+            let count = bytes.len().min(capacity.saturating_sub(1));
+            let mut out = bytes[..count].to_vec();
+            out.push(0);
+            memory
+                .write(buffer, &out)
+                .map_err(|_| GdkError::GuestMemory(buffer, out.len()))?;
+            if bytes.len() < capacity {
+                Ok((count as u64, GdkStatus::Success))
+            } else {
+                Ok((u64::from(size), GdkStatus::Success))
+            }
+        }
     }
 
     pub fn heap_range(&self) -> (u64, u64) {
@@ -298,29 +552,31 @@ impl Gdk {
         &self.calls
     }
 
+    /// Calls evicted from the bounded diagnostic history. The call counters still count every
+    /// dispatch; only the retained records are capped.
+    pub fn calls_dropped(&self) -> u64 {
+        self.calls_dropped
+    }
+
     pub fn allocations(&self) -> &[Allocation] {
         &self.allocations
     }
 
-    /// How many calls reached an export this layer does not implement.
+    pub fn allocation_history_dropped(&self) -> u64 {
+        self.allocation_history_dropped
+    }
+
+    /// How many calls reached an export this layer does not implement. This counts the whole
+    /// run, not only the retained diagnostic window.
     pub fn unsupported(&self) -> usize {
-        self.calls
-            .iter()
-            .filter(|call| call.status.reason().is_some())
-            .count()
+        usize::try_from(self.unsupported_calls).unwrap_or(usize::MAX)
     }
 
     pub fn heap_stats(&self) -> HeapStats {
-        let used: u64 = self
-            .allocations
-            .iter()
-            .filter(|allocation| !allocation.freed)
-            .map(|allocation| allocation.size)
-            .sum();
         let free: u64 = self.free.iter().map(|run| run.size).sum();
         HeapStats {
             total: self.heap_size,
-            used,
+            used: self.used,
             free,
             largest_free: self.free.iter().map(|run| run.size).max().unwrap_or(0),
             peak_used: self.peak_used,
@@ -362,6 +618,35 @@ impl Gdk {
                 (_, "__p__fmode") => self.crt_global(memory, false)?,
                 (_, "_register_onexit_function") => self.register_onexit(arguments),
                 (_, "_crt_atexit") => self.register_crt_atexit(arguments),
+                (_, "_register_thread_local_exe_atexit_callback") => {
+                    self.register_thread_local_exe_atexit(arguments)
+                }
+                (_, "_get_narrow_winmain_command_line") => {
+                    (self.winmain_command_line_pointer(memory)?, GdkStatus::Success)
+                }
+                (_, "AcquireSRWLockExclusive") => {
+                    self.acquire_srw_lock(arguments, true, false)
+                }
+                (_, "AcquireSRWLockShared") => {
+                    self.acquire_srw_lock(arguments, false, false)
+                }
+                (_, "TryAcquireSRWLockExclusive") => {
+                    self.acquire_srw_lock(arguments, true, true)
+                }
+                (_, "TryAcquireSRWLockShared") => {
+                    self.acquire_srw_lock(arguments, false, true)
+                }
+                (_, "ReleaseSRWLockExclusive") => self.release_srw_lock(arguments, true),
+                (_, "ReleaseSRWLockShared") => self.release_srw_lock(arguments, false),
+                (_, "GetModuleFileNameW") => {
+                    self.module_file_name(memory, arguments, true)?
+                }
+                (_, "GetModuleFileNameA") => {
+                    self.module_file_name(memory, arguments, false)?
+                }
+                (_, "LoadLibraryExW") => self.load_library_ex(memory, arguments)?,
+                (_, "LoadLibraryW") => self.load_library_w(memory, arguments)?,
+                (_, "LoadLibraryA") => self.load_library_a(memory, arguments)?,
                 (_, "GetCommandLineA") => {
                     (self.command_line_pointer(memory, false)?, GdkStatus::Success)
                 }
@@ -385,13 +670,13 @@ impl Gdk {
                 }
                 (_, "RegCloseKey") => self.reg_close_key(arguments)?,
                 ("xgameruntime", "XGameRuntimeInitialize") => {
+                    // The high-level entry point and `InitializeApiImpl*` must share one state:
+                    // `QueryApiImpl` gates on `api_impl_initialized`, not on the older flag.
+                    self.api_impl_initialized = true;
                     self.initialized = true;
                     (0, GdkStatus::Success)
                 }
-                ("xgameruntime", "XGameRuntimeUninitialize") => {
-                    self.initialized = false;
-                    (0, GdkStatus::Success)
-                }
+                ("xgameruntime", "XGameRuntimeUninitialize") => self.uninitialize_api_impl(),
                 ("xgameruntime", "XGameRuntimeIsInitialized") => {
                     (u64::from(self.initialized), GdkStatus::Success)
                 }
@@ -410,6 +695,73 @@ impl Gdk {
                     self.active = false;
                     (0, GdkStatus::Success)
                 }
+                ("xgameruntime", "InitializeApiImpl") => {
+                    self.initialize_api_impl(memory, arguments, false)
+                }
+                ("xgameruntime", "InitializeApiImplEx") => {
+                    self.initialize_api_impl(memory, arguments, false)
+                }
+                ("xgameruntime", "InitializeApiImplEx2") => {
+                    self.initialize_api_impl(memory, arguments, true)
+                }
+                ("xgameruntime", "UninitializeApiImpl") => self.uninitialize_api_impl(),
+                ("xgameruntime", "QueryApiImpl") => self.query_api_impl(memory, arguments)?,
+                ("xgameruntime", "XErrorReport") => self.xerror_report(memory, arguments),
+                ("xgameruntime", "QueryInterface") => {
+                    self.object_query_interface(memory, arguments)?
+                }
+                ("xgameruntime", "AddRef") => self.object_add_ref(arguments),
+                ("xgameruntime", "Release") => self.object_release(arguments),
+                ("xgameruntime", "XThreadSetTimeSensitive") => self.set_time_sensitive(arguments),
+                ("xgameruntime", "XThreadIsTimeSensitive") => {
+                    self.is_time_sensitive(arguments)
+                }
+                ("xgameruntime", "XThreadAssertNotTimeSensitive") => {
+                    self.assert_not_time_sensitive(arguments)
+                }
+                ("xgameruntime", "XTaskQueueCreate") => {
+                    self.task_queue_create(memory, arguments)?
+                }
+                ("xgameruntime", "XTaskQueueGetPort") => {
+                    self.task_queue_get_port(memory, arguments)?
+                }
+                ("xgameruntime", "XTaskQueueDuplicateHandle") => {
+                    self.task_queue_duplicate(memory, arguments)?
+                }
+                ("xgameruntime", "XTaskQueueDispatch") => self.task_queue_dispatch(arguments),
+                ("xgameruntime", "XTaskQueueCloseHandle") => self.task_queue_close(arguments),
+                ("xgameruntime", "XTaskQueueTerminate") => self.task_queue_terminate(arguments),
+                ("xgameruntime", "XTaskQueueGetCurrentProcessTaskQueue") => {
+                    self.current_task_queue(memory, arguments)?
+                }
+                ("xgameruntime", "XTaskQueueSetCurrentProcessTaskQueue") => {
+                    self.set_current_task_queue(arguments)
+                }
+                ("xgameruntime", "XTaskQueueIsEmpty") => self.task_queue_is_empty(arguments),
+                (_, "RegisterAppStateChangeNotification") => {
+                    self.register_app_state_notification(memory, arguments)?
+                }
+                (_, "UnregisterAppStateChangeNotification") => {
+                    self.unregister_app_state_notification(arguments)
+                }
+                (_, "RegisterAppConstrainedChangeNotification") => {
+                    self.register_app_constrained_notification(memory, arguments)?
+                }
+                (_, "UnregisterAppConstrainedChangeNotification") => {
+                    self.unregister_app_constrained_notification(arguments)
+                }
+                (_, "__p___argv") => (self.crt_argv(memory)?, GdkStatus::Success),
+                (_, "__p___argc") => (self.crt_argc(memory)?, GdkStatus::Success),
+                (_, "WSAStartup") => self.wsa_startup(memory, arguments)?,
+                (_, "WSACleanup") => self.wsa_cleanup(),
+                (_, "WSAGetLastError") => (u64::from(self.wsa_last_error), GdkStatus::Success),
+                (_, "WSASetLastError") => self.wsa_set_last_error(arguments),
+                ("xgameruntime", function) if XTHREADING_METHODS.contains(&function) => (
+                    0,
+                    GdkStatus::NotSupported(
+                        "the requested IXThreadingImpl method is not modelled",
+                    ),
+                ),
                 ("xmem", "XMemVirtualAlloc") => self.virtual_alloc(memory, arguments)?,
                 ("xmem", "XMemVirtualFree") => self.virtual_free(arguments),
                 ("xmem", "XMemGetStats") => self.get_stats(memory, arguments)?,
@@ -418,6 +770,20 @@ impl Gdk {
                     GdkStatus::NotSupported(
                         "no D3D12.X device, queue or swap chain exists; the Metal translation \
                      backend is not implemented",
+                    ),
+                ),
+                ("d3d12_xs", "D3D12SerializeVersionedRootSignature") => (
+                    0,
+                    GdkStatus::NotSupported(
+                        "D3D12 root-signature serialization is not implemented; no fake descriptor \
+                     is returned",
+                    ),
+                ),
+                ("d3d12_xs", "D3D12CreateRootSignatureDeserializer") => (
+                    0,
+                    GdkStatus::NotSupported(
+                        "D3D12 root-signature deserialization is not implemented; no fake object \
+                     is returned",
                     ),
                 ),
                 ("d3d12_xs", "D3D12ConfigureVirtualMemoryX") => {
@@ -430,12 +796,589 @@ impl Gdk {
             }
                 }
             };
-        self.calls.push(CallRecord {
-            module,
-            function: function.to_owned(),
-            status,
-        });
+        self.push_call(module, function.to_owned(), status);
         Ok(GdkCall { value, status })
+    }
+
+    /// `InitializeApiImpl`, `InitializeApiImplEx` and `InitializeApiImplEx2`. The versions are
+    /// recorded rather than validated: they describe the title's GDK build, and the surface this
+    /// runtime actually provides is decided by `QueryApiImpl`, one class at a time.
+    fn initialize_api_impl(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+        ex2: bool,
+    ) -> (u64, GdkStatus) {
+        let gdk_version = arguments.first().copied().unwrap_or(0);
+        let gs_version = arguments.get(1).copied().unwrap_or(0);
+        let flags = arguments.get(2).copied().unwrap_or(0);
+        let options = arguments.get(3).copied().unwrap_or(0);
+        // Ex2's fourth argument is the documented `{ unknown, isInline, gameConfig }` record.
+        // The default (non-inline, null config) needs no configuration and is accepted. Inline or
+        // file configuration is not implemented and is refused rather than silently ignored.
+        let mut parsed_options = None;
+        if ex2 && options != 0 {
+            let mut bytes = [0_u8; 16];
+            if memory.read(options, &mut bytes).is_err() {
+                return (E_INVALIDARG, GdkStatus::Success);
+            }
+            let unknown = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let is_inline = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) != 0;
+            let game_config = u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            if unknown != 1 {
+                return (E_INVALIDARG, GdkStatus::Success);
+            }
+            if is_inline || game_config != 0 {
+                return (ERROR_NOT_SUPPORTED, GdkStatus::Success);
+            }
+            parsed_options = Some(ApiImplOptions {
+                unknown,
+                is_inline,
+                game_config,
+            });
+        }
+        // The first two values are the GDK and GS version records from the public documentation.
+        // Their exact packing belongs to the title's build; they are recorded verbatim and never
+        // validated, because `QueryApiImpl` decides the surface this layer actually provides.
+        self.api_impl_gdk_version = gdk_version;
+        self.api_impl_gs_version = gs_version;
+        self.api_impl_flags = flags;
+        self.api_impl_options = parsed_options;
+        self.api_impl_initialized = true;
+        self.initialized = true;
+        if trace_enabled() {
+            eprintln!(
+                "[GDKAPI] InitializeApiImpl{} gdk=0x{gdk_version:x} gs=0x{gs_version:x} \
+                 flags=0x{flags:x} options=0x{options:x}",
+                if ex2 { "Ex2" } else { "" }
+            );
+        }
+        (0, GdkStatus::Success)
+    }
+
+    /// The versions and flags the title passed to the most recent initializer. Exposed so the
+    /// values are observable evidence, not write-only state.
+    pub fn api_impl_versions(&self) -> Option<(u64, u64, u64)> {
+        self.api_impl_initialized.then_some((
+            self.api_impl_gdk_version,
+            self.api_impl_gs_version,
+            self.api_impl_flags,
+        ))
+    }
+
+    /// The parsed options record passed to `InitializeApiImplEx2`, if that form used a non-null
+    /// pointer. `None` is the documented default configuration.
+    pub fn api_impl_options(&self) -> Option<ApiImplOptions> {
+        self.api_impl_options
+    }
+
+    /// The work/completion dispatch modes of a live task queue.
+    pub fn task_queue_modes(&self, handle: u64) -> Option<(u32, u32)> {
+        self.task_queue(handle)
+            .map(|queue| (queue.work_mode, queue.completion_mode))
+    }
+
+    /// Whether a live task queue has been terminated.
+    pub fn task_queue_terminated(&self, handle: u64) -> Option<bool> {
+        self.task_queue(handle).map(|queue| queue.terminated)
+    }
+
+    /// Number of live app-state and app-constrained-change registrations.
+    pub fn app_state_registration_counts(&self) -> (usize, usize) {
+        (
+            self.app_state_notifications.len(),
+            self.app_constrained_notifications.len(),
+        )
+    }
+
+    fn task_queue(&self, handle: u64) -> Option<&TaskQueueState> {
+        let id = self.task_queue_handles.get(&handle)?;
+        self.task_queues.get(id)
+    }
+
+    fn task_queue_mut(&mut self, handle: u64) -> Option<&mut TaskQueueState> {
+        let id = *self.task_queue_handles.get(&handle)?;
+        self.task_queues.get_mut(&id)
+    }
+
+    fn uninitialize_api_impl(&mut self) -> (u64, GdkStatus) {
+        self.api_impl_initialized = false;
+        self.initialized = false;
+        self.api_impl_options = None;
+        self.threading_object = None;
+        self.threading_refs = 0;
+        self.time_sensitive_threads.clear();
+        self.current_task_queue = 0;
+        self.task_queues.clear();
+        self.task_queue_handles.clear();
+        // The retired object page stays reserved for the life of the runtime; uninitialize is not
+        // a hot path, and zeroing threading_object makes every stale guest pointer fail validation.
+        (0, GdkStatus::Success)
+    }
+
+    /// `XErrorReport(status, message)`: returns the status unchanged and records the message
+    /// under `ARCANE_TRACE`. It deliberately does not read the message unless tracing is on.
+    fn xerror_report(&self, memory: &dyn Memory, arguments: &[u64]) -> (u64, GdkStatus) {
+        let status = arguments.first().copied().unwrap_or(0) as u32;
+        if trace_enabled() {
+            let message_pointer = arguments.get(1).copied().unwrap_or(0);
+            let message = if message_pointer == 0 {
+                String::new()
+            } else {
+                read_ansi_string(memory, message_pointer).unwrap_or_default()
+            };
+            eprintln!("[GDKAPI] XErrorReport hr=0x{status:08x} message={message}");
+        }
+        (u64::from(status), GdkStatus::Success)
+    }
+
+    /// `QueryApiImpl(classId, interfaceId, out)`. Only classes this layer models are handed out;
+    /// an unknown class returns the documented `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)` and a
+    /// null object, and an unknown interface on a known class returns `E_NOINTERFACE`.
+    fn query_api_impl(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const E_NOINTERFACE: u64 = 0x8000_4002;
+        let class_pointer = arguments.first().copied().unwrap_or(0);
+        let interface_pointer = arguments.get(1).copied().unwrap_or(0);
+        let out_pointer = arguments.get(2).copied().unwrap_or(0);
+        if class_pointer == 0 || interface_pointer == 0 || out_pointer == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let class_id = read_guid(memory, class_pointer)?;
+        let interface_id = read_guid(memory, interface_pointer)?;
+        if trace_enabled() {
+            eprintln!(
+                "[GDKAPI] QueryApiImpl class={} interface={}",
+                guid_text(&class_id),
+                guid_text(&interface_id)
+            );
+        }
+        if !self.api_impl_initialized {
+            write_pointer(memory, out_pointer, 0)?;
+            return Ok((ERROR_NOT_SUPPORTED, GdkStatus::Success));
+        }
+        if class_id != XTHREADING_ID {
+            write_pointer(memory, out_pointer, 0)?;
+            return Ok((ERROR_NOT_SUPPORTED, GdkStatus::Success));
+        }
+        if interface_id != XTHREADING_ID && interface_id != IID_IUNKNOWN {
+            write_pointer(memory, out_pointer, 0)?;
+            return Ok((E_NOINTERFACE, GdkStatus::Success));
+        }
+        let object = self.ensure_threading_object(memory)?;
+        self.threading_refs = self.threading_refs.saturating_add(1);
+        write_pointer(memory, out_pointer, object)?;
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Builds the single `XThreadingImpl` object and its vtable in the guest heap. The vtable
+    /// entries are host-call tokens, so a guest indirect call lands in this layer without any
+    /// executable guest page being synthesized.
+    fn ensure_threading_object(&mut self, memory: &mut dyn Memory) -> Result<u64, GdkError> {
+        if let Some(object) = self.threading_object {
+            return Ok(object);
+        }
+        let vtable_bytes = (XTHREADING_METHODS.len() as u64) * 8;
+        let (storage, status) = self.virtual_alloc(memory, &[0, 16 + vtable_bytes])?;
+        if !status.is_success() {
+            return Err(GdkError::InvalidParameter(
+                "the GDK heap cannot hold the XThreading object".to_owned(),
+            ));
+        }
+        let vtable = storage + 16;
+        for (index, _) in XTHREADING_METHODS.iter().enumerate() {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &object_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage, 8))?;
+        memory
+            .write(storage + 8, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
+        let page = (16 + vtable_bytes)
+            .saturating_add(ALLOCATION_GRANULARITY - 1)
+            & !(ALLOCATION_GRANULARITY - 1);
+        self.internal_allocations.push((storage, page));
+        self.threading_object = Some(storage);
+        self.threading_refs = 0;
+        Ok(storage)
+    }
+
+    fn threading_object_pointer(&self, arguments: &[u64]) -> Option<u64> {
+        let this = arguments.first().copied().unwrap_or(0);
+        (Some(this) == self.threading_object).then_some(this)
+    }
+
+    fn object_query_interface(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const E_NOINTERFACE: u64 = 0x8000_4002;
+        let Some(this) = self.threading_object_pointer(arguments) else {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        };
+        let interface_pointer = arguments.get(1).copied().unwrap_or(0);
+        let out_pointer = arguments.get(2).copied().unwrap_or(0);
+        if interface_pointer == 0 || out_pointer == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let interface_id = read_guid(memory, interface_pointer)?;
+        if interface_id != XTHREADING_ID && interface_id != IID_IUNKNOWN {
+            write_pointer(memory, out_pointer, 0)?;
+            return Ok((E_NOINTERFACE, GdkStatus::Success));
+        }
+        self.threading_refs = self.threading_refs.saturating_add(1);
+        write_pointer(memory, out_pointer, this)?;
+        Ok((0, GdkStatus::Success))
+    }
+
+    fn object_add_ref(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        if self.threading_object_pointer(arguments).is_none() {
+            return (E_INVALIDARG, GdkStatus::Success);
+        }
+        self.threading_refs = self.threading_refs.saturating_add(1);
+        (u64::from(self.threading_refs), GdkStatus::Success)
+    }
+
+    /// The object is a process-lifetime singleton, so a release to zero keeps the storage while
+    /// the documented uninitialize rules still allow a later release.
+    fn object_release(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        if self.threading_object_pointer(arguments).is_none() {
+            return (E_INVALIDARG, GdkStatus::Success);
+        }
+        self.threading_refs = self.threading_refs.saturating_sub(1);
+        (u64::from(self.threading_refs), GdkStatus::Success)
+    }
+
+    fn set_time_sensitive(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        // COM call: argument 0 is `this`, the boolean value is argument 1.
+        if self.threading_object_pointer(arguments).is_none() {
+            return (E_INVALIDARG, GdkStatus::Success);
+        }
+        let value = arguments.get(1).copied().unwrap_or(0) != 0;
+        self.set_time_sensitive_for(crate::windows::current_thread_id(), value);
+        (0, GdkStatus::Success)
+    }
+
+    fn is_time_sensitive(&self, arguments: &[u64]) -> (u64, GdkStatus) {
+        if self.threading_object_pointer(arguments).is_none() {
+            return (0, GdkStatus::InvalidParameter);
+        }
+        (
+            u64::from(self.time_sensitive_for(crate::windows::current_thread_id())),
+            GdkStatus::Success,
+        )
+    }
+
+    fn assert_not_time_sensitive(&self, arguments: &[u64]) -> (u64, GdkStatus) {
+        if self.threading_object_pointer(arguments).is_none() {
+            return (E_INVALIDARG, GdkStatus::Success);
+        }
+        if self.time_sensitive_for(crate::windows::current_thread_id()) {
+            (0x8000_ffff, GdkStatus::Success)
+        } else {
+            (0, GdkStatus::Success)
+        }
+    }
+
+    fn set_time_sensitive_for(&mut self, thread: u32, value: bool) {
+        if value {
+            self.time_sensitive_threads.insert(thread);
+        } else {
+            self.time_sensitive_threads.remove(&thread);
+        }
+    }
+
+    fn time_sensitive_for(&self, thread: u32) -> bool {
+        self.time_sensitive_threads.contains(&thread)
+    }
+
+    /// `XTaskQueueCreate(workMode, completionMode, &queue)`. The modes are recorded and an
+    /// opaque handle is returned; this runtime has no worker pool, so a queue starts empty and
+    /// can only be observed, duplicated or closed. Callback submission is refused explicitly.
+    fn task_queue_create(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        if self.threading_object_pointer(arguments).is_none() {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let work_mode = arguments.get(1).copied().unwrap_or(0);
+        let completion_mode = arguments.get(2).copied().unwrap_or(0);
+        let out_pointer = arguments.get(3).copied().unwrap_or(0);
+        if out_pointer == 0 || work_mode > 3 || completion_mode > 3 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        // Immediate (3) is a real enum value, but it runs the callback on the submitting
+        // thread and this runtime has no callback execution. Refuse it as unsupported rather
+        // than misreporting a valid mode as an invalid parameter.
+        if work_mode == 3 || completion_mode == 3 {
+            return Ok((
+                0,
+                GdkStatus::NotSupported(
+                    "the Immediate task-queue dispatch mode is not modelled",
+                ),
+            ));
+        }
+        let queue = self.next_task_queue_handle;
+        self.next_task_queue_handle = self.next_task_queue_handle.saturating_add(0x10);
+        self.task_queues.insert(
+            queue,
+            TaskQueueState {
+                work_mode: work_mode as u32,
+                completion_mode: completion_mode as u32,
+                refs: 1,
+                work_port: queue + 1,
+                completion_port: queue + 2,
+                terminated: false,
+            },
+        );
+        self.task_queue_handles.insert(queue, queue);
+        write_pointer(memory, out_pointer, queue)?;
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// `XTaskQueueGetPort(queue, port, &portHandle)`: port 0 is the work port, port 1 the
+    /// completion port, as in the GDK enumeration.
+    fn task_queue_get_port(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        if self.threading_object_pointer(arguments).is_none() {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let queue = arguments.get(1).copied().unwrap_or(0);
+        let port = arguments.get(2).copied().unwrap_or(0);
+        let out_pointer = arguments.get(3).copied().unwrap_or(0);
+        let Some(state) = self.task_queue(queue) else {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        };
+        let Some(handle) = (match port {
+            0 => Some(state.work_port),
+            1 => Some(state.completion_port),
+            _ => None,
+        }) else {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        };
+        if out_pointer == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        write_pointer(memory, out_pointer, handle)?;
+        Ok((0, GdkStatus::Success))
+    }
+
+    fn task_queue_duplicate(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        if self.threading_object_pointer(arguments).is_none() {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let queue = arguments.get(1).copied().unwrap_or(0);
+        let out_pointer = arguments.get(2).copied().unwrap_or(0);
+        let Some(id) = self.task_queue_handles.get(&queue).copied() else {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        };
+        if out_pointer == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let duplicate = self.next_task_queue_handle;
+        self.next_task_queue_handle = self.next_task_queue_handle.saturating_add(0x10);
+        if let Some(state) = self.task_queues.get_mut(&id) {
+            state.refs = state.refs.saturating_add(1);
+        }
+        self.task_queue_handles.insert(duplicate, id);
+        write_pointer(memory, out_pointer, duplicate)?;
+        Ok((0, GdkStatus::Success))
+    }
+
+    fn task_queue_dispatch(&self, arguments: &[u64]) -> (u64, GdkStatus) {
+        if self.threading_object_pointer(arguments).is_none() {
+            return (0, GdkStatus::InvalidParameter);
+        }
+        let queue = arguments.get(1).copied().unwrap_or(0);
+        let port = arguments.get(2).copied().unwrap_or(0);
+        if self.task_queue(queue).is_none() || port > 1 {
+            return (0, GdkStatus::InvalidParameter);
+        }
+        // A created queue has no submitted callbacks, so there is nothing to dispatch.
+        (0, GdkStatus::Success)
+    }
+
+    fn task_queue_close(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        if self.threading_object_pointer(arguments).is_none() {
+            return (E_INVALIDARG, GdkStatus::Success);
+        }
+        let queue = arguments.get(1).copied().unwrap_or(0);
+        let Some(id) = self.task_queue_handles.remove(&queue) else {
+            return (0, GdkStatus::Success);
+        };
+        let refs = self.task_queues.get_mut(&id).map(|state| {
+            state.refs = state.refs.saturating_sub(1);
+            state.refs
+        });
+        if refs == Some(0) {
+            self.task_queues.remove(&id);
+            self.task_queue_handles.retain(|_, target| *target != id);
+        }
+        if self.current_task_queue == queue {
+            self.current_task_queue = 0;
+        }
+        (0, GdkStatus::Success)
+    }
+
+    fn task_queue_terminate(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        if self.threading_object_pointer(arguments).is_none() {
+            return (E_INVALIDARG, GdkStatus::Success);
+        }
+        let queue = arguments.get(1).copied().unwrap_or(0);
+        // GDK order is `(queue, wait, callbackContext, callback)`, so argument 3 is the context
+        // and argument 4 is the callback.
+        let callback = arguments.get(4).copied().unwrap_or(0);
+        let Some(state) = self.task_queue_mut(queue) else {
+            return (
+                0,
+                GdkStatus::NotSupported("an unknown task queue handle cannot be terminated"),
+            );
+        };
+        if callback != 0 {
+            return (
+                0,
+                GdkStatus::NotSupported(
+                    "a task-queue termination callback cannot be dispatched",
+                ),
+            );
+        }
+        state.terminated = true;
+        (0, GdkStatus::Success)
+    }
+
+    fn current_task_queue(
+        &self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        // COM call: argument 0 is `this`, the out pointer is argument 1.
+        if self.threading_object_pointer(arguments).is_none() {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let out_pointer = arguments.get(1).copied().unwrap_or(0);
+        if out_pointer == 0 {
+            return Ok((0x8007_0057, GdkStatus::Success));
+        }
+        memory
+            .write(out_pointer, &self.current_task_queue.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(out_pointer, 8))?;
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// `RegisterAppStateChangeNotification(routine, context, &registration)` from the Process
+    /// State Manager API set. The registration is stored and can be unregistered; the routine is
+    /// never invoked because this runtime has no suspend, resume or terminate transitions.
+    fn register_app_state_notification(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const ERROR_INVALID_PARAMETER: u64 = 87;
+        let routine = arguments.first().copied().unwrap_or(0);
+        let context = arguments.get(1).copied().unwrap_or(0);
+        let out_pointer = arguments.get(2).copied().unwrap_or(0);
+        if routine == 0 || out_pointer == 0 {
+            return Ok((ERROR_INVALID_PARAMETER, GdkStatus::Success));
+        }
+        let registration = self.next_app_state_handle;
+        self.next_app_state_handle = self.next_app_state_handle.saturating_add(1).max(1);
+        self.app_state_notifications
+            .insert(registration, (routine, context));
+        write_pointer(memory, out_pointer, registration)?;
+        Ok((0, GdkStatus::Success))
+    }
+
+    fn unregister_app_state_notification(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        const ERROR_INVALID_PARAMETER: u64 = 87;
+        let registration = arguments.first().copied().unwrap_or(0);
+        if self.app_state_notifications.remove(&registration).is_none() {
+            return (ERROR_INVALID_PARAMETER, GdkStatus::Success);
+        }
+        (0, GdkStatus::Success)
+    }
+
+    /// `RegisterAppConstrainedChangeNotification(routine, context, &registration)`: the same
+    /// recorded-but-never-fired contract as the app-state notification, for the resource
+    /// constrained-mode transition a desktop runtime does not have.
+    fn register_app_constrained_notification(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const ERROR_INVALID_PARAMETER: u64 = 87;
+        let routine = arguments.first().copied().unwrap_or(0);
+        let context = arguments.get(1).copied().unwrap_or(0);
+        let out_pointer = arguments.get(2).copied().unwrap_or(0);
+        if routine == 0 || out_pointer == 0 {
+            return Ok((ERROR_INVALID_PARAMETER, GdkStatus::Success));
+        }
+        let registration = self.next_app_state_handle;
+        self.next_app_state_handle = self.next_app_state_handle.saturating_add(1).max(1);
+        self.app_constrained_notifications
+            .insert(registration, (routine, context));
+        write_pointer(memory, out_pointer, registration)?;
+        Ok((0, GdkStatus::Success))
+    }
+
+    fn unregister_app_constrained_notification(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        const ERROR_INVALID_PARAMETER: u64 = 87;
+        let registration = arguments.first().copied().unwrap_or(0);
+        if self
+            .app_constrained_notifications
+            .remove(&registration)
+            .is_none()
+        {
+            return (ERROR_INVALID_PARAMETER, GdkStatus::Success);
+        }
+        (0, GdkStatus::Success)
+    }
+
+    fn set_current_task_queue(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        // COM call: argument 0 is `this`, the queue handle is argument 1.
+        if self.threading_object_pointer(arguments).is_none() {
+            return (E_INVALIDARG, GdkStatus::Success);
+        }
+        let handle = arguments.get(1).copied().unwrap_or(0);
+        if handle != 0 && self.task_queue(handle).is_none() {
+            return (0x8007_0057, GdkStatus::Success);
+        }
+        self.current_task_queue = handle;
+        (0, GdkStatus::Success)
+    }
+
+    fn task_queue_is_empty(&self, arguments: &[u64]) -> (u64, GdkStatus) {
+        // COM call: argument 0 is `this`, the queue handle is argument 1.
+        if self.threading_object_pointer(arguments).is_none() {
+            return (0, GdkStatus::InvalidParameter);
+        }
+        let handle = arguments.get(1).copied().unwrap_or(0);
+        if handle != 0 && self.task_queue(handle).is_some() {
+            // A created queue has no submitted callbacks, so it is empty.
+            (1, GdkStatus::Success)
+        } else {
+            // A null or unknown handle is not an empty queue.
+            (0, GdkStatus::InvalidParameter)
+        }
     }
 
     fn write_title_id(
@@ -502,6 +1445,19 @@ impl Gdk {
         (0, GdkStatus::Success)
     }
 
+    /// Records a callback for the CRT's per-thread exit list. The runtime runs one guest thread
+    /// and has no thread-exit hook yet, so the address is retained and inspectable but the
+    /// callback is not invoked. It is deliberately kept out of `onexit`, which models the
+    /// process-exit list, because Windows invokes these on a different event.
+    fn register_thread_local_exe_atexit(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        let function = arguments.first().copied().unwrap_or(0);
+        if function == 0 {
+            return (0, GdkStatus::InvalidParameter);
+        }
+        self.tls_atexit.push(function);
+        (0, GdkStatus::Success)
+    }
+
     /// Materialises the command line in guest memory once and returns the stable pointer Windows
     /// callers expect. ANSI strings are NUL-terminated bytes; wide strings are UTF-16 code units.
     fn command_line_pointer(
@@ -547,6 +1503,215 @@ impl Gdk {
         Ok(pointer)
     }
 
+    /// Acquires an SRW lock in exclusive or shared mode. A conflicting holder would block on
+    /// Windows; this runtime cannot suspend a guest thread, so the blocking form reports that
+    /// instead of pretending the lock was granted. The try form correctly returns FALSE.
+    fn acquire_srw_lock(&mut self, arguments: &[u64], exclusive: bool, try_only: bool) -> (u64, GdkStatus) {
+        let pointer = arguments.first().copied().unwrap_or(0);
+        if pointer == 0 {
+            return (0, GdkStatus::InvalidParameter);
+        }
+        let current = std::thread::current().id();
+        let state = self.srw_locks.entry(pointer).or_default();
+        if exclusive {
+            if state.exclusive.is_some() || state.shared != 0 {
+                return if try_only {
+                    (0, GdkStatus::Success)
+                } else {
+                    (
+                        0,
+                        GdkStatus::NotSupported(
+                            "contended SRW lock cannot block in this single-process runtime",
+                        ),
+                    )
+                };
+            }
+            state.exclusive = Some(current);
+        } else {
+            if state.exclusive.is_some() {
+                return if try_only {
+                    (0, GdkStatus::Success)
+                } else {
+                    (
+                        0,
+                        GdkStatus::NotSupported(
+                            "contended SRW lock cannot block in this single-process runtime",
+                        ),
+                    )
+                };
+            }
+            state.shared = state.shared.saturating_add(1);
+        }
+        (u64::from(try_only), GdkStatus::Success)
+    }
+
+    /// Releases an SRW lock previously acquired by this host thread. Releasing a lock the
+    /// caller does not hold is an error, not a silent success.
+    fn release_srw_lock(&mut self, arguments: &[u64], exclusive: bool) -> (u64, GdkStatus) {
+        let pointer = arguments.first().copied().unwrap_or(0);
+        if pointer == 0 {
+            return (0, GdkStatus::InvalidParameter);
+        }
+        let current = std::thread::current().id();
+        let Some(state) = self.srw_locks.get_mut(&pointer) else {
+            return (0, GdkStatus::InvalidParameter);
+        };
+        if exclusive {
+            if state.exclusive != Some(current) {
+                return (0, GdkStatus::InvalidParameter);
+            }
+            state.exclusive = None;
+        } else {
+            if state.shared == 0 {
+                return (0, GdkStatus::InvalidParameter);
+            }
+            state.shared -= 1;
+        }
+        (0, GdkStatus::Success)
+    }
+
+    /// `WSAStartup(version, &WSADATA)`: reports the requested Winsock version, the highest
+    /// supported one (2.2), a description and status, and counts the startup. A version below
+    /// 2.0 is refused with `WSAVERNOTSUPPORTED`, exactly as Winsock does.
+    fn wsa_startup(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const WSAVERNOTSUPPORTED: u64 = 10092;
+        const WSAEFAULT: u64 = 10014;
+        let version = arguments.first().copied().unwrap_or(0) as u16;
+        let data_pointer = arguments.get(1).copied().unwrap_or(0);
+        if data_pointer == 0 {
+            return Ok((WSAEFAULT, GdkStatus::Success));
+        }
+        if version < 0x0002 {
+            return Ok((WSAVERNOTSUPPORTED, GdkStatus::Success));
+        }
+        // `WSADATA` is 408 bytes on x64: WORD wVersion, WORD wHighVersion, char
+        // szDescription[257], char szSystemStatus[129], u16 iMaxSockets, u16 iMaxUdpDg,
+        // padding, char* lpVendorInfo.
+        let mut data = [0_u8; 408];
+        data[0..2].copy_from_slice(&version.min(0x0202).to_le_bytes());
+        data[2..4].copy_from_slice(&0x0202_u16.to_le_bytes());
+        let description = b"Elvora Winsock 2.0\0";
+        data[4..4 + description.len()].copy_from_slice(description);
+        let status = b"Running\0";
+        data[261..261 + status.len()].copy_from_slice(status);
+        memory
+            .write(data_pointer, &data)
+            .map_err(|_| GdkError::GuestMemory(data_pointer, data.len()))?;
+        self.winsock_started = self.winsock_started.saturating_add(1);
+        Ok((0, GdkStatus::Success))
+    }
+
+    fn wsa_cleanup(&mut self) -> (u64, GdkStatus) {
+        const WSANOTINITIALISED: u32 = 10093;
+        if self.winsock_started == 0 {
+            self.wsa_last_error = WSANOTINITIALISED;
+            // Winsock returns SOCKET_ERROR (-1) and reports the reason through the last error;
+            // it does not return the error number itself.
+            return (u64::from(u32::MAX), GdkStatus::Success);
+        }
+        self.winsock_started -= 1;
+        (0, GdkStatus::Success)
+    }
+
+    fn wsa_set_last_error(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        self.wsa_last_error = arguments.first().copied().unwrap_or(0) as u32;
+        (0, GdkStatus::Success)
+    }
+
+    /// The CRT's `__p___argv`: a lazily materialised `char**` array in guest memory. The first
+    /// element is the program path, later elements are the command-line tail split on ASCII
+    /// whitespace (the runtime currently launches the image with no additional arguments).
+    fn crt_argv(&mut self, memory: &mut dyn Memory) -> Result<u64, GdkError> {
+        self.materialise_crt_argv(memory)?;
+        Ok(self.argv_cell.unwrap_or(0))
+    }
+
+    /// The CRT's `__p___argc`: a pointer to the 32-bit argument count next to the argv block.
+    fn crt_argc(&mut self, memory: &mut dyn Memory) -> Result<u64, GdkError> {
+        self.materialise_crt_argv(memory)?;
+        Ok(self.argc_cell.unwrap_or(0))
+    }
+
+    fn materialise_crt_argv(&mut self, memory: &mut dyn Memory) -> Result<(), GdkError> {
+        if self.argv_cell.is_some() && self.argc_cell.is_some() {
+            return Ok(());
+        }
+        let program = self
+            .image_path
+            .clone()
+            .unwrap_or_else(|| program_name(&self.command_line).to_owned());
+        let tail = winmain_arguments(&self.command_line).to_owned();
+        let arguments: Vec<String> = tail.split_ascii_whitespace().map(str::to_owned).collect();
+        let mut layout = Vec::with_capacity(1 + arguments.len());
+        let mut cursor = program.len() as u64 + 1;
+        layout.push(0_u64);
+        for argument in &arguments {
+            cursor = align_eight(cursor);
+            layout.push(cursor);
+            cursor += argument.len() as u64 + 1;
+        }
+        let array_offset = align_eight(cursor);
+        let cell_offset = array_offset + (layout.len() as u64 + 1) * 8;
+        let argc_offset = cell_offset + 8;
+        let total = argc_offset + 4;
+        let (base, status) = self.virtual_alloc(memory, &[0, total])?;
+        if !status.is_success() {
+            return Err(GdkError::InvalidParameter(
+                "the GDK heap cannot hold the CRT argv block".to_owned(),
+            ));
+        }
+        write_c_string(memory, base, &program)?;
+        for (index, argument) in arguments.iter().enumerate() {
+            let offset = layout[index + 1];
+            write_c_string(memory, base + offset, argument)?;
+        }
+        let array = base + array_offset;
+        write_pointer(memory, array, base)?;
+        for index in 0..arguments.len() {
+            write_pointer(memory, array + (index as u64 + 1) * 8, base + layout[index + 1])?;
+        }
+        write_pointer(memory, array + (arguments.len() as u64 + 1) * 8, 0)?;
+        let cell = base + cell_offset;
+        write_pointer(memory, cell, array)?;
+        let argc = base + argc_offset;
+        let count = u32::try_from(arguments.len() + 1).unwrap_or(u32::MAX);
+        memory
+            .write(argc, &count.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(argc, 4))?;
+        let page = total
+            .saturating_add(ALLOCATION_GRANULARITY - 1)
+            & !(ALLOCATION_GRANULARITY - 1);
+        self.internal_allocations.push((base, page));
+        self.argv_cell = Some(cell);
+        self.argc_cell = Some(argc);
+        Ok(())
+    }
+
+    /// Materialises the WinMain command line: the ANSI command line with the program name
+    /// removed, matching what `_get_narrow_winmain_command_line` returns. With the image path
+    /// and no guest arguments this is an empty string, not the program name again.
+    fn winmain_command_line_pointer(&mut self, memory: &mut dyn Memory) -> Result<u64, GdkError> {
+        if let Some(pointer) = self.winmain_command_line_a {
+            return Ok(pointer);
+        }
+        let mut bytes = winmain_arguments(&self.command_line).as_bytes().to_vec();
+        bytes.push(0);
+        let (pointer, status) =
+            self.virtual_alloc(memory, &[0, bytes.len() as u64, 0x3000, 0x04])?;
+        if !status.is_success() {
+            return Err(GdkError::GuestMemory(0, bytes.len()));
+        }
+        memory
+            .write(pointer, &bytes)
+            .map_err(|_| GdkError::GuestMemory(pointer, bytes.len()))?;
+        self.winmain_command_line_a = Some(pointer);
+        Ok(pointer)
+    }
+
     /// Records the GPU virtual-address policy the title requests before device creation. The
     /// caller supplies a 32-byte zeroed block whose only defined field is the 4 GiB segment count
     /// at +4. This is a real policy registration, not a device: unknown fields, a null pointer,
@@ -556,7 +1721,6 @@ impl Gdk {
         memory: &mut dyn Memory,
         arguments: &[u64],
     ) -> Result<(u64, GdkStatus), GdkError> {
-        const E_INVALIDARG: u64 = 0x8007_0057;
         let pointer = arguments.first().copied().unwrap_or(0);
         if pointer == 0 {
             return Ok((E_INVALIDARG, GdkStatus::Success));
@@ -588,6 +1752,12 @@ impl Gdk {
 
     pub fn onexit_functions(&self) -> &[u64] {
         &self.onexit
+    }
+
+    /// Callbacks registered through `_register_thread_local_exe_atexit_callback`. The runtime
+    /// does not model thread exit yet; this is what was registered, not what has run.
+    pub fn thread_exit_functions(&self) -> &[u64] {
+        &self.tls_atexit
     }
 
     fn config_thread_locale(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
@@ -628,22 +1798,7 @@ impl Gdk {
             read_ansi_string(memory, name_pointer)?
         };
         let lower = name.to_ascii_lowercase();
-        let recognised = lower == "kernel32.dll"
-            || lower == "kernel32"
-            || lower.starts_with("api-ms-win-")
-            || lower.starts_with("ext-ms-win-")
-            || matches!(
-                lower.as_str(),
-                "xgameruntime.dll"
-                    | "xmem.dll"
-                    | "d3d12_xs.dll"
-                    | "chad.dll"
-                    | "xg_xs.dll"
-                    | "xcrdapi.dll"
-                    | "xapu.dll"
-                    | "acphal.dll"
-            );
-        if !recognised {
+        if !is_provider_module(&lower) {
             crate::windows::set_last_error(126); // ERROR_MOD_NOT_FOUND
             return Ok((0, GdkStatus::Success));
         }
@@ -658,6 +1813,81 @@ impl Gdk {
         // memory, and deliberately outside the guest address ranges used by the loader.
         let handle = 0x7ff0_0000_0000_u64 + ((self.modules.len() as u64 + 1) * 0x1000);
         self.modules.push((lower, handle));
+        Ok((handle, GdkStatus::Success))
+    }
+
+    /// `LoadLibraryExW`: a provider module this runtime can answer for returns the same stable
+    /// handle `GetModuleHandleW` uses, which is what makes a following `GetProcAddress` work.
+    /// The main image resolves to its base. Anything else is not a loaded module and reports
+    /// ERROR_MOD_NOT_FOUND; this runtime does not map foreign PE files, so it never returns a
+    /// handle it cannot back with real exports.
+    fn load_library_ex(
+        &mut self,
+        memory: &dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        self.load_library(memory, arguments.first().copied().unwrap_or(0), true)
+    }
+
+    fn load_library_w(
+        &mut self,
+        memory: &dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        self.load_library(memory, arguments.first().copied().unwrap_or(0), true)
+    }
+
+    fn load_library_a(
+        &mut self,
+        memory: &dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        self.load_library(memory, arguments.first().copied().unwrap_or(0), false)
+    }
+
+    fn load_library(
+        &mut self,
+        memory: &dyn Memory,
+        name_pointer: u64,
+        wide: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const ERROR_MOD_NOT_FOUND: u32 = 126;
+        if name_pointer == 0 {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        let name = if wide {
+            read_wide_string(memory, name_pointer)?
+        } else {
+            read_ansi_string(memory, name_pointer)?
+        };
+        let lower = name.to_ascii_lowercase();
+        let basename = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+        if self.image_base != 0 {
+            if let Some(path) = self.image_path.as_deref() {
+                let image = path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(path)
+                    .to_ascii_lowercase();
+                if basename == image {
+                    return Ok((self.image_base, GdkStatus::Success));
+                }
+            }
+        }
+        if let Some((_, handle)) = self
+            .modules
+            .iter()
+            .find(|(module, _)| module.eq_ignore_ascii_case(basename))
+        {
+            return Ok((*handle, GdkStatus::Success));
+        }
+        if !is_provider_module(basename) {
+            crate::windows::set_last_error(ERROR_MOD_NOT_FOUND);
+            return Ok((0, GdkStatus::Success));
+        }
+        let handle = 0x7ff0_0000_0000_u64 + ((self.modules.len() as u64 + 1) * 0x1000);
+        self.modules.push((basename.to_owned(), handle));
+        crate::windows::set_last_error(0);
         Ok((handle, GdkStatus::Success))
     }
 
@@ -699,6 +1929,9 @@ impl Gdk {
             }
             crate::windows::set_last_error(0);
             return Ok((token, GdkStatus::Success));
+        }
+        if trace_enabled() {
+            eprintln!("[DYNAMIC] {}!{} -> no handler", module_name, name);
         }
         crate::windows::set_last_error(127); // ERROR_PROC_NOT_FOUND
         Ok((0, GdkStatus::Success))
@@ -942,11 +2175,34 @@ impl Gdk {
     /// Appends a call made outside this layer (kernel32 thread APIs), so diagnostics keep the
     /// guest's call order.
     pub fn record(&mut self, module: &str, function: &str, status: GdkStatus) {
+        self.push_call(normalize_module(module), function.to_owned(), status);
+    }
+
+    fn push_call(&mut self, module: String, function: String, status: GdkStatus) {
+        if status.reason().is_some() {
+            self.unsupported_calls = self.unsupported_calls.saturating_add(1);
+        }
+        if self.calls.len() >= MAX_CALL_RECORDS {
+            self.calls.remove(0);
+            self.calls_dropped = self.calls_dropped.saturating_add(1);
+        }
         self.calls.push(CallRecord {
-            module: normalize_module(module),
-            function: function.to_owned(),
+            module,
+            function,
             status,
         });
+    }
+
+    /// Keeps live allocations so they can still be freed, but bounds retained freed history.
+    fn push_allocation(&mut self, allocation: Allocation) {
+        if self.allocations.len() >= MAX_ALLOCATION_RECORDS {
+            if let Some(index) = self.allocations.iter().position(|entry| entry.freed) {
+                self.allocations.remove(index);
+                self.allocation_history_dropped =
+                    self.allocation_history_dropped.saturating_add(1);
+            }
+        }
+        self.allocations.push(allocation);
     }
 
     fn virtual_alloc(
@@ -1026,19 +2282,14 @@ impl Gdk {
             self.release_range(offset, aligned);
             return Err(error);
         }
-        self.allocations.push(Allocation {
+        self.push_allocation(Allocation {
             guest,
             offset,
             size: aligned,
             freed: false,
         });
-        let used: u64 = self
-            .allocations
-            .iter()
-            .filter(|allocation| !allocation.freed)
-            .map(|allocation| allocation.size)
-            .sum();
-        self.peak_used = self.peak_used.max(used);
+        self.used = self.used.saturating_add(aligned);
+        self.peak_used = self.peak_used.max(self.used);
         Ok((guest, GdkStatus::Success))
     }
 
@@ -1082,8 +2333,8 @@ impl Gdk {
                     );
                 }
                 self.virtual_allocations.push((region.start, region.len));
-                self.allocation_requests += 1;
-                self.peak_used = self.peak_used.max(region.len);
+                // GPU windows are virtual reservations, not GDK-heap allocations. Count the
+                // request once (the caller already counted it) and keep heap peak/used separate.
                 Ok((region.start, GdkStatus::Success))
             }
             Err(error) => {
@@ -1102,7 +2353,6 @@ impl Gdk {
             .iter()
             .position(|(base, _)| *base == address)
         {
-            let (_, _size) = self.virtual_allocations.remove(index);
             let unmapped = self.space.as_ref().map(|space| {
                 space
                     .with(|space| space.unmap(address))
@@ -1111,10 +2361,25 @@ impl Gdk {
                     .is_some()
             });
             if unmapped == Some(true) {
+                self.virtual_allocations.remove(index);
                 self.free_requests += 1;
                 return (1, GdkStatus::Success);
             }
+            // Keep the reservation tracked when the host refuses the unmap, so the guest can
+            // retry the correct free instead of losing the address.
             return (0, GdkStatus::Success);
+        }
+        if self
+            .internal_allocations
+            .iter()
+            .any(|(base, length)| address >= *base && address < base.saturating_add(*length))
+        {
+            return (
+                0,
+                GdkStatus::NotSupported(
+                    "runtime-owned guest memory cannot be freed by the title",
+                ),
+            );
         }
         let Some(offset) = address.checked_sub(self.heap_base) else {
             return (0, GdkStatus::InvalidParameter);
@@ -1128,6 +2393,7 @@ impl Gdk {
         };
         let size = allocation.size;
         allocation.freed = true;
+        self.used = self.used.saturating_sub(size);
         self.release_range(offset, size);
         self.free_requests += 1;
         (0, GdkStatus::Success)
@@ -1236,6 +2502,30 @@ pub fn is_gdk_module(module: &str) -> bool {
         || crate::windows::is_module(&module)
 }
 
+/// The stable `ws2_32.dll` ordinal table for the numbers this title imports. Windows has kept
+/// these assignments from Winsock 2 through Windows 11 (checked against the public
+/// `ws2_32.spec` and export tables); the loader uses this to give an ordinal-only import an
+/// identity before the ordinary name-based provider lookup. An ordinal outside the table stays
+/// unresolved rather than being bound to a guess.
+pub fn ordinal_export(module: &str, ordinal: u16) -> Option<&'static str> {
+    if normalize_module(module) != "ws2_32" {
+        return None;
+    }
+    Some(match ordinal {
+        1 => "accept",
+        2 => "bind",
+        3 => "closesocket",
+        4 => "connect",
+        52 => "gethostbyname",
+        111 => "WSAGetLastError",
+        112 => "WSASetLastError",
+        115 => "WSAStartup",
+        116 => "WSACleanup",
+        151 => "__WSAFDIsSet",
+        _ => return None,
+    })
+}
+
 /// Whether an export is implemented, so the loader can bind it or report why it cannot.
 ///
 /// `d3d12_xs` exports bind because the layer answers every `D3D12X*` call with a structured
@@ -1260,7 +2550,10 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
             function,
             "XMemVirtualAlloc" | "XMemVirtualFree" | "XMemGetStats"
         ),
-        "d3d12_xs" => function.starts_with("D3D12"),
+        // A refusal is not an implementation. Only the virtual-memory policy call has real
+        // behavior; device creation and root-signature serialization remain unresolved so the
+        // loader cannot report them as bound and `startable()` cannot count them as ready.
+        "d3d12_xs" => function == "D3D12ConfigureVirtualMemoryX",
         _ => crate::dispatch::is_thread_export(&module, function),
     };
     if known {
@@ -1274,6 +2567,92 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
 pub fn normalize_module(module: &str) -> String {
     let lower = module.to_ascii_lowercase();
     lower.strip_suffix(".dll").unwrap_or(&lower).to_owned()
+}
+
+/// Returns the command-line text after the program name, honouring a quoted program path. This
+/// is the `lpCmdLine` a Windows GUI process passes to WinMain.
+/// Module names this runtime can answer at least one export for. `GetModuleHandleW` and
+/// `LoadLibraryExW` must agree: a handle must never be handed out for a module with no
+/// provider behind it.
+fn is_provider_module(name: &str) -> bool {
+    name == "kernel32.dll"
+        || name == "kernel32"
+        || name.starts_with("api-ms-win-")
+        || name.starts_with("ext-ms-win-")
+        || matches!(
+            name,
+            "xgameruntime.dll"
+                | "xmem.dll"
+                | "d3d12_xs.dll"
+                | "chad.dll"
+                | "xg_xs.dll"
+                | "xcrdapi.dll"
+                | "xapu.dll"
+                | "acphal.dll"
+        )
+}
+
+fn winmain_arguments(command_line: &str) -> &str {
+    let trimmed = command_line.trim_start();
+    let rest = if let Some(quoted) = trimmed.strip_prefix('"') {
+        match quoted.find('"') {
+            Some(end) => &quoted[end + 1..],
+            None => "",
+        }
+    } else {
+        trimmed
+            .char_indices()
+            .find(|(_, character)| character.is_whitespace())
+            .map_or("", |(index, _)| &trimmed[index..])
+    };
+    rest.trim_start()
+}
+
+fn align_eight(value: u64) -> u64 {
+    value.saturating_add(7) & !7
+}
+
+fn program_name(command_line: &str) -> &str {
+    let trimmed = command_line.trim_start();
+    if let Some(quoted) = trimmed.strip_prefix('"') {
+        return quoted.split('"').next().unwrap_or("");
+    }
+    trimmed
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or(trimmed)
+}
+
+fn write_c_string(memory: &mut dyn Memory, pointer: u64, text: &str) -> Result<(), GdkError> {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    memory
+        .write(pointer, &bytes)
+        .map_err(|_| GdkError::GuestMemory(pointer, bytes.len()))
+}
+
+fn read_guid(memory: &dyn Memory, pointer: u64) -> Result<[u8; 16], GdkError> {
+    let mut bytes = [0_u8; 16];
+    memory
+        .read(pointer, &mut bytes)
+        .map_err(|_| GdkError::GuestMemory(pointer, 16))?;
+    Ok(bytes)
+}
+
+fn write_pointer(memory: &mut dyn Memory, pointer: u64, value: u64) -> Result<(), GdkError> {
+    memory
+        .write(pointer, &value.to_le_bytes())
+        .map_err(|_| GdkError::GuestMemory(pointer, 8))
+}
+
+fn guid_text(guid: &[u8; 16]) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u32::from_le_bytes([guid[0], guid[1], guid[2], guid[3]]),
+        u16::from_le_bytes([guid[4], guid[5]]),
+        u16::from_le_bytes([guid[6], guid[7]]),
+        guid[8], guid[9], guid[10], guid[11], guid[12], guid[13], guid[14], guid[15]
+    )
 }
 
 fn read_ansi_string(memory: &dyn Memory, pointer: u64) -> Result<String, GdkError> {
@@ -1407,6 +2786,138 @@ mod tests {
             .call(&mut image, "xgameruntime", "XGameGetXboxTitleId", &[0])
             .expect("null destination");
         assert_eq!(call.status, GdkStatus::InvalidParameter);
+    }
+
+    #[test]
+    fn module_file_name_reports_the_main_image_path() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x100, 0x4_0000);
+        gdk.set_image_path("C:\\Games\\Game.exe");
+        let module = "api-ms-win-core-libraryloader-l1-2-0.dll";
+        let call = gdk
+            .call(&mut image, module, "GetModuleFileNameW", &[0, 0x50, 32])
+            .expect("wide");
+        assert!(call.status.is_success());
+        assert_eq!(call.value, 17);
+        assert_eq!(&image.0[0x50..0x50 + 36], &wide("C:\\Games\\Game.exe")[..]);
+
+        let call = gdk
+            .call(&mut image, module, "GetModuleFileNameA", &[0, 0x100, 32])
+            .expect("ansi");
+        assert_eq!(call.value, 17);
+        assert_eq!(&image.0[0x100..0x100 + 18], b"C:\\Games\\Game.exe\0");
+
+        let call = gdk
+            .call(&mut image, module, "GetModuleFileNameW", &[0, 0x150, 8])
+            .expect("truncated");
+        assert_eq!(call.value, 8, "a short buffer reports its own size");
+        assert_eq!(&image.0[0x150..0x150 + 16], &wide("C:\\Game")[..]);
+
+        let call = gdk
+            .call(&mut image, module, "GetModuleFileNameW", &[0x1234, 0x150, 32])
+            .expect("unknown module");
+        assert_eq!(call.value, 0, "no other module is loaded");
+    }
+
+    #[test]
+    fn srw_locks_track_ownership_and_refuse_unmodellable_contention() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x100, 0x4_0000);
+        let module = "api-ms-win-core-synch-l1-1-0.dll";
+        let mut call = |function: &str| {
+            gdk.call(&mut image, module, function, &[0x40])
+                .expect("srw call")
+        };
+        assert!(call("AcquireSRWLockExclusive").status.is_success());
+        assert!(matches!(
+            call("AcquireSRWLockExclusive").status,
+            GdkStatus::NotSupported(_)
+        ));
+        let held = call("TryAcquireSRWLockExclusive");
+        assert!(held.status.is_success());
+        assert_eq!(held.value, 0, "a conflicting try-acquire reports FALSE");
+        assert!(call("ReleaseSRWLockExclusive").status.is_success());
+        assert_eq!(
+            call("ReleaseSRWLockExclusive").status,
+            GdkStatus::InvalidParameter
+        );
+        assert!(call("AcquireSRWLockShared").status.is_success());
+        assert!(call("AcquireSRWLockShared").status.is_success());
+        assert!(matches!(
+            call("AcquireSRWLockExclusive").status,
+            GdkStatus::NotSupported(_)
+        ));
+        assert!(call("ReleaseSRWLockShared").status.is_success());
+        assert!(call("ReleaseSRWLockShared").status.is_success());
+        assert_eq!(
+            call("ReleaseSRWLockShared").status,
+            GdkStatus::InvalidParameter
+        );
+        assert!(call("AcquireSRWLockExclusive").status.is_success());
+        assert!(call("ReleaseSRWLockExclusive").status.is_success());
+    }
+
+    #[test]
+    fn winmain_command_line_excludes_the_program_name() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x100, 0x4_0000);
+        gdk.set_command_line("\"C:\\Games\\Game.exe\" -windowed -novsync");
+        let call = gdk
+            .call(
+                &mut image,
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                "_get_narrow_winmain_command_line",
+                &[],
+            )
+            .expect("call");
+        assert!(call.status.is_success());
+        let mut buffer = [0_u8; 32];
+        image.read(call.value, &mut buffer).expect("read");
+        let end = buffer.iter().position(|byte| *byte == 0).expect("terminator");
+        assert_eq!(&buffer[..end], b"-windowed -novsync");
+
+        gdk.set_command_line("C:\\Games\\Game.exe");
+        let call = gdk
+            .call(
+                &mut image,
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                "_get_narrow_winmain_command_line",
+                &[],
+            )
+            .expect("no arguments");
+        assert!(call.status.is_success());
+        let mut buffer = [0xff_u8; 1];
+        image.read(call.value, &mut buffer).expect("read");
+        assert_eq!(buffer[0], 0, "an empty argument string, not the path");
+    }
+
+    #[test]
+    fn thread_local_exit_callbacks_stay_out_of_the_process_atexit_list() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x100, 0x4_0000);
+        let module = "api-ms-win-crt-runtime-l1-1-0.dll";
+        let call = gdk
+            .call(
+                &mut image,
+                module,
+                "_register_thread_local_exe_atexit_callback",
+                &[0x1010],
+            )
+            .expect("call");
+        assert!(call.status.is_success());
+        assert_eq!(gdk.thread_exit_functions(), &[0x1010]);
+        assert!(gdk.onexit_functions().is_empty());
+
+        let call = gdk
+            .call(
+                &mut image,
+                module,
+                "_register_thread_local_exe_atexit_callback",
+                &[0],
+            )
+            .expect("null callback");
+        assert_eq!(call.status, GdkStatus::InvalidParameter);
+        assert_eq!(gdk.thread_exit_functions(), &[0x1010]);
     }
 
     #[test]
@@ -1604,6 +3115,86 @@ mod tests {
         assert_eq!(gdk.unsupported(), 1);
         assert_eq!(gdk.calls().len(), 1);
         assert_eq!(gdk.calls()[0].module, "d3d12_xs");
+    }
+
+    #[test]
+    fn d3d12_binding_only_claims_the_implemented_policy_export() {
+        assert!(resolve_export("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX").is_ok());
+        for unimplemented in [
+            "D3D12XboxCreateDevice",
+            "D3D12SerializeVersionedRootSignature",
+            "D3D12CreateRootSignatureDeserializer",
+        ] {
+            assert!(
+                resolve_export("d3d12_xs.dll", unimplemented).is_err(),
+                "{unimplemented} must stay unresolved, not count as bound"
+            );
+        }
+
+        let mut gdk = gdk();
+        let mut image = Image::new(0x10, 0x4_0000);
+        for function in [
+            "D3D12XboxCreateDevice",
+            "D3D12SerializeVersionedRootSignature",
+            "D3D12CreateRootSignatureDeserializer",
+        ] {
+            let call = gdk
+                .call(&mut image, "d3d12_xs", function, &[0, 0, 0, 0])
+                .expect("explicit refusal");
+            assert_eq!(call.value, 0);
+            assert!(matches!(call.status, GdkStatus::NotSupported(_)));
+        }
+    }
+
+    #[test]
+    fn diagnostic_history_is_bounded_while_counters_remain_accurate() {
+        const CALLS: usize = 5_000;
+        const ALLOCATIONS: usize = 5_000;
+        let mut gdk = gdk();
+        let mut image = Image::new(0x10, 0x4_0000);
+        for _ in 0..CALLS {
+            gdk.call(&mut image, "kernel32", "GetTickCount", &[])
+                .expect("call");
+        }
+        assert_eq!(gdk.calls().len(), MAX_CALL_RECORDS);
+        assert_eq!(
+            gdk.calls_dropped(),
+            (CALLS - MAX_CALL_RECORDS) as u64
+        );
+
+        for _ in 0..ALLOCATIONS {
+            let allocated = gdk
+                .call(
+                    &mut image,
+                    "xmem",
+                    "XMemVirtualAlloc",
+                    &[0, ALLOCATION_GRANULARITY, 0, 0],
+                )
+                .expect("alloc");
+            assert!(allocated.status.is_success());
+            let freed = gdk
+                .call(&mut image, "xmem", "XMemVirtualFree", &[allocated.value, 0, 0])
+                .expect("free");
+            assert!(freed.status.is_success());
+        }
+        assert!(gdk.allocations().len() <= MAX_ALLOCATION_RECORDS);
+        assert!(gdk.allocation_history_dropped() > 0);
+        assert_eq!(gdk.heap_stats().used, 0);
+        assert_eq!(gdk.heap_stats().allocation_requests, ALLOCATIONS as u64);
+        assert_eq!(gdk.heap_stats().free_requests, ALLOCATIONS as u64);
+        assert_eq!(gdk.heap_stats().free_fragments, 1);
+    }
+
+    #[test]
+    fn unsupported_count_survives_call_history_eviction() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x10, 0x4_0000);
+        for _ in 0..(MAX_CALL_RECORDS + 17) {
+            gdk.call(&mut image, "xmem", "XMemUnknownThing", &[])
+                .expect("refusal");
+        }
+        assert_eq!(gdk.calls().len(), MAX_CALL_RECORDS);
+        assert_eq!(gdk.unsupported(), MAX_CALL_RECORDS + 17);
     }
 
     #[test]
@@ -1833,5 +3424,1001 @@ mod tests {
             1,
             "only the accepted open is recorded"
         );
+    }
+
+    fn read_u64(image: &Image, address: u64) -> u64 {
+        let mut bytes = [0_u8; 8];
+        image.read(address, &mut bytes).expect("qword");
+        u64::from_le_bytes(bytes)
+    }
+
+    /// Initializes the resolver and returns the real XThreadingImpl object. COM methods are only
+    /// reachable through this object, so tests must pass it as `this` instead of a synthetic word.
+    fn threading_object(gdk: &mut Gdk, image: &mut Image) -> u64 {
+        gdk.call(image, "xgameruntime", "InitializeApiImpl", &[1, 2])
+            .expect("initialize");
+        image.write(0x380, &XTHREADING_ID).expect("class");
+        image.write(0x3A0, &XTHREADING_ID).expect("interface");
+        gdk.call(
+            image,
+            "xgameruntime",
+            "QueryApiImpl",
+            &[0x380, 0x3A0, 0x3B0],
+        )
+        .expect("query");
+        read_u64(image, 0x3B0)
+    }
+
+    #[test]
+    fn query_api_impl_returns_a_real_threading_object_and_refuses_unknown_classes() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        gdk.call(
+            &mut image,
+            "xgameruntime.dll",
+            "InitializeApiImpl",
+            &[1, 2],
+        )
+        .expect("initialize");
+        image.write(0x100, &XTHREADING_ID).expect("class");
+        image.write(0x120, &XTHREADING_ID).expect("interface");
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime.dll",
+                "QueryApiImpl",
+                &[0x100, 0x120, 0x180],
+            )
+            .expect("query");
+        assert_eq!(call.value, 0, "S_OK");
+        let object = read_u64(&image, 0x180);
+        assert_ne!(object, 0, "a threading object is returned");
+        let vtable = read_u64(&image, object);
+        for index in [0_usize, 1, 2, 12] {
+            assert_eq!(
+                read_u64(&image, vtable + index as u64 * 8),
+                object_token(index),
+                "slot {index} is a host token"
+            );
+        }
+        image.write(0x200, &IID_IUNKNOWN).expect("iunknown");
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime.dll",
+                "QueryInterface",
+                &[object, 0x200, 0x220],
+            )
+            .expect("query interface");
+        assert_eq!(call.value, 0);
+        assert_eq!(read_u64(&image, 0x220), object);
+        assert_eq!(
+            gdk.call(&mut image, "xgameruntime.dll", "AddRef", &[object])
+                .expect("addref")
+                .value,
+            3
+        );
+        assert_eq!(
+            gdk.call(&mut image, "xgameruntime.dll", "Release", &[object])
+                .expect("release")
+                .value,
+            2
+        );
+        image.write(0x300, &[0xAA; 16]).expect("unknown class");
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime.dll",
+                "QueryApiImpl",
+                &[0x300, 0x120, 0x340],
+            )
+            .expect("unknown class query");
+        assert_eq!(call.value, 0x8007_0032, "ERROR_NOT_SUPPORTED as HRESULT");
+        assert_eq!(read_u64(&image, 0x340), 0, "no placeholder object");
+        image.write(0x360, &[0xBB; 16]).expect("unknown iid");
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime.dll",
+                "QueryApiImpl",
+                &[0x100, 0x360, 0x380],
+            )
+            .expect("unknown interface query");
+        assert_eq!(call.value, 0x8000_4002, "E_NOINTERFACE");
+        assert_eq!(read_u64(&image, 0x380), 0);
+    }
+
+    #[test]
+    fn task_queues_keep_real_ports_and_refuse_callback_submission() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        let object = threading_object(&mut gdk, &mut image);
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueCreate",
+                &[object, 1, 1, 0x100],
+            )
+            .expect("create");
+        assert_eq!(call.value, 0);
+        let queue = read_u64(&image, 0x100);
+        assert_ne!(queue, 0);
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueGetPort",
+                &[object, queue, 1, 0x120],
+            )
+            .expect("port");
+        assert_eq!(call.value, 0);
+        assert_ne!(read_u64(&image, 0x120), 0, "a completion port handle");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueIsEmpty",
+                &[object, queue]
+            )
+            .expect("empty")
+            .value,
+            1
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueDispatch",
+                &[object, queue, 0, 0]
+            )
+            .expect("dispatch")
+            .value,
+            0,
+            "an empty queue dispatches nothing"
+        );
+        let null = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueIsEmpty",
+                &[object, 0],
+            )
+            .expect("null queue");
+        assert_eq!(null.value, 0, "a null handle is not an empty queue");
+        assert_eq!(null.status, GdkStatus::InvalidParameter);
+        let unknown = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueIsEmpty",
+                &[object, 0xDEAD],
+            )
+            .expect("unknown queue");
+        assert_eq!(unknown.value, 0);
+        assert_eq!(unknown.status, GdkStatus::InvalidParameter);
+        let bad_port = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueDispatch",
+                &[object, queue, 2, 0],
+            )
+            .expect("invalid port");
+        assert_eq!(bad_port.value, 0);
+        assert_eq!(bad_port.status, GdkStatus::InvalidParameter);
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueSubmitCallback",
+                &[object, queue, 0, 0, 0],
+            )
+            .expect("submit");
+        assert!(
+            matches!(call.status, GdkStatus::NotSupported(_)),
+            "callback submission must refuse, not pretend to run"
+        );
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueCloseHandle",
+            &[object, queue],
+        )
+        .expect("close");
+    }
+
+    #[test]
+    fn winsock_startup_fills_the_documented_wsadata_and_cleanup_balances() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        let call = gdk
+            .call(&mut image, "ws2_32.dll", "WSAStartup", &[2, 0x100])
+            .expect("startup");
+        assert_eq!(call.value, 0);
+        let mut data = [0_u8; 408];
+        image.read(0x100, &mut data).expect("wsadata");
+        assert_eq!(u16::from_le_bytes([data[0], data[1]]), 2);
+        assert_eq!(u16::from_le_bytes([data[2], data[3]]), 0x0202);
+        assert!(data[4..].starts_with(b"Elvora Winsock 2.0"));
+        assert_eq!(
+            gdk.call(&mut image, "ws2_32.dll", "WSACleanup", &[])
+                .expect("cleanup")
+                .value,
+            0
+        );
+        assert_eq!(
+            gdk.call(&mut image, "ws2_32.dll", "WSACleanup", &[])
+                .expect("second cleanup")
+                .value,
+            0xFFFF_FFFF,
+            "SOCKET_ERROR"
+        );
+        assert_eq!(
+            gdk.call(&mut image, "ws2_32.dll", "WSAGetLastError", &[])
+                .expect("last error")
+                .value,
+            10093,
+            "WSANOTINITIALISED is reported through the last error"
+        );
+    }
+
+    #[test]
+    fn initialize_api_impl_records_the_documented_versions_and_flags() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x100, 0x4_0000);
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "InitializeApiImplEx2",
+                &[0x6336_0000_2712, 0x65f4_0000_1edd, 2, 0],
+            )
+            .expect("initialize");
+        assert_eq!(call.value, 0);
+        assert_eq!(
+            gdk.api_impl_versions(),
+            Some((0x6336_0000_2712, 0x65f4_0000_1edd, 2))
+        );
+        assert!(gdk.initialized());
+    }
+
+    #[test]
+    fn time_sensitive_state_is_per_thread() {
+        let mut gdk = gdk();
+        gdk.set_time_sensitive_for(7, true);
+        assert!(gdk.time_sensitive_for(7));
+        assert!(!gdk.time_sensitive_for(8), "another thread is unaffected");
+        gdk.set_time_sensitive_for(7, false);
+        assert!(!gdk.time_sensitive_for(7));
+    }
+
+    #[test]
+    fn ex2_options_accept_default_configuration_and_refuse_inline_or_file() {
+        let mut image = Image::new(0x400, 0x4_0000);
+        let write_options = |image: &mut Image, pointer: u64, unknown: u32, inline: u32, config: u64| {
+            image.write(pointer, &unknown.to_le_bytes()).expect("unknown");
+            image
+                .write(pointer + 4, &inline.to_le_bytes())
+                .expect("inline");
+            image
+                .write(pointer + 8, &config.to_le_bytes())
+                .expect("config");
+        };
+        // The default record (unknown=1, non-inline, null config) is accepted.
+        let mut default = gdk();
+        write_options(&mut image, 0x100, 1, 0, 0);
+        let call = default
+            .call(
+                &mut image,
+                "xgameruntime",
+                "InitializeApiImplEx2",
+                &[1, 2, 3, 0x100],
+            )
+            .expect("initialize");
+        assert_eq!(call.value, 0);
+        assert_eq!(
+            default.api_impl_options(),
+            Some(ApiImplOptions {
+                unknown: 1,
+                is_inline: false,
+                game_config: 0,
+            })
+        );
+        // Inline game configuration is not implemented.
+        let mut inline = gdk();
+        write_options(&mut image, 0x120, 1, 1, 0x200);
+        let call = inline
+            .call(
+                &mut image,
+                "xgameruntime",
+                "InitializeApiImplEx2",
+                &[1, 2, 3, 0x120],
+            )
+            .expect("initialize");
+        assert_eq!(call.value, ERROR_NOT_SUPPORTED);
+        assert!(inline.api_impl_versions().is_none());
+        assert_eq!(inline.api_impl_options(), None);
+        // A non-inline pointer to a config file is also not implemented.
+        let mut file = gdk();
+        write_options(&mut image, 0x140, 1, 0, 0x200);
+        let call = file
+            .call(
+                &mut image,
+                "xgameruntime",
+                "InitializeApiImplEx2",
+                &[1, 2, 3, 0x140],
+            )
+            .expect("initialize");
+        assert_eq!(call.value, ERROR_NOT_SUPPORTED);
+        // A record whose version is not 1 is malformed.
+        let mut malformed = gdk();
+        write_options(&mut image, 0x160, 2, 0, 0);
+        let call = malformed
+            .call(
+                &mut image,
+                "xgameruntime",
+                "InitializeApiImplEx2",
+                &[1, 2, 3, 0x160],
+            )
+            .expect("initialize");
+        assert_eq!(call.value, E_INVALIDARG);
+    }
+
+    #[test]
+    fn reinitialization_after_uninitialize_allocates_a_fresh_object() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        let initialize = || [1_u64, 2, 3, 0];
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "InitializeApiImplEx2",
+            &initialize(),
+        )
+        .expect("first initialize");
+        image.write(0x100, &XTHREADING_ID).expect("class");
+        image.write(0x120, &XTHREADING_ID).expect("interface");
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "QueryApiImpl",
+            &[0x100, 0x120, 0x180],
+        )
+        .expect("first query");
+        let first = read_u64(&image, 0x180);
+        gdk.call(&mut image, "xgameruntime", "UninitializeApiImpl", &[])
+            .expect("uninitialize");
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "InitializeApiImplEx2",
+            &initialize(),
+        )
+        .expect("second initialize");
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "QueryApiImpl",
+            &[0x100, 0x120, 0x1A0],
+        )
+        .expect("second query");
+        let second = read_u64(&image, 0x1A0);
+        assert_ne!(first, second, "the retired object is not handed out again");
+        let stale = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "AddRef",
+                &[first],
+            )
+            .expect("stale addref");
+        assert_eq!(stale.value, E_INVALIDARG);
+        let live = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "AddRef",
+                &[second],
+            )
+            .expect("live addref");
+        assert_eq!(live.value, 2);
+    }
+
+    #[test]
+    fn uninitialize_clears_process_task_queue_state() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        let object = threading_object(&mut gdk, &mut image);
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueCreate",
+            &[object, 1, 1, 0x200],
+        )
+        .expect("create");
+        let queue = read_u64(&image, 0x200);
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueSetCurrentProcessTaskQueue",
+            &[object, queue],
+        )
+        .expect("set current");
+        gdk.call(&mut image, "xgameruntime", "UninitializeApiImpl", &[])
+            .expect("uninitialize");
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "InitializeApiImpl",
+            &[1, 2],
+        )
+        .expect("reinitialize");
+        image.write(0x100, &XTHREADING_ID).expect("class");
+        image.write(0x120, &XTHREADING_ID).expect("interface");
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "QueryApiImpl",
+            &[0x100, 0x120, 0x180],
+        )
+        .expect("query");
+        let second = read_u64(&image, 0x180);
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueGetCurrentProcessTaskQueue",
+            &[second, 0x240],
+        )
+        .expect("get current");
+        assert_eq!(read_u64(&image, 0x240), 0, "no stale current queue");
+        assert_eq!(gdk.task_queue_modes(queue), None, "queues are retired");
+    }
+
+    #[test]
+    fn high_level_initialize_and_uninitialize_drive_the_resolver_state() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        let initialize = gdk
+            .call(
+                &mut image,
+                "xgameruntime.dll",
+                "XGameRuntimeInitialize",
+                &[],
+            )
+            .expect("high-level initialize");
+        assert_eq!(initialize.value, 0);
+        image.write(0x100, &XTHREADING_ID).expect("class");
+        image.write(0x120, &XTHREADING_ID).expect("interface");
+        let query = gdk
+            .call(
+                &mut image,
+                "xgameruntime.dll",
+                "QueryApiImpl",
+                &[0x100, 0x120, 0x180],
+            )
+            .expect("query after high-level initialize");
+        assert_eq!(query.value, 0, "the high-level path enables the resolver");
+        assert_ne!(read_u64(&image, 0x180), 0);
+        let uninitialize = gdk
+            .call(
+                &mut image,
+                "xgameruntime.dll",
+                "XGameRuntimeUninitialize",
+                &[],
+            )
+            .expect("high-level uninitialize");
+        assert_eq!(uninitialize.value, 0);
+        let query = gdk
+            .call(
+                &mut image,
+                "xgameruntime.dll",
+                "QueryApiImpl",
+                &[0x100, 0x120, 0x1A0],
+            )
+            .expect("query after high-level uninitialize");
+        assert_eq!(query.value, ERROR_NOT_SUPPORTED);
+        assert_eq!(read_u64(&image, 0x1A0), 0);
+        let state = gdk
+            .call(
+                &mut image,
+                "xgameruntime.dll",
+                "XGameRuntimeIsInitialized",
+                &[],
+            )
+            .expect("is initialized");
+        assert_eq!(state.value, 0);
+    }
+
+    #[test]
+    fn all_three_initializer_forms_record_their_arguments() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        let plain = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "InitializeApiImpl",
+                &[0x11, 0x22],
+            )
+            .expect("plain initialize");
+        assert_eq!(plain.value, 0);
+        assert_eq!(gdk.api_impl_versions(), Some((0x11, 0x22, 0)));
+        let ex = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "InitializeApiImplEx",
+                &[0x33, 0x44, 0x55],
+            )
+            .expect("Ex initialize");
+        assert_eq!(ex.value, 0);
+        assert_eq!(gdk.api_impl_versions(), Some((0x33, 0x44, 0x55)));
+        assert_eq!(gdk.api_impl_options(), None);
+    }
+
+    #[test]
+    fn uninitialize_invalidates_the_object_and_later_queries_are_refused() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "InitializeApiImplEx2",
+            &[1, 2, 3, 0],
+        )
+        .expect("initialize");
+        image.write(0x100, &XTHREADING_ID).expect("class");
+        image.write(0x120, &XTHREADING_ID).expect("interface");
+        let query = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "QueryApiImpl",
+                &[0x100, 0x120, 0x180],
+            )
+            .expect("query");
+        assert_eq!(query.value, 0);
+        assert_ne!(read_u64(&image, 0x180), 0);
+        let uninitialize = gdk
+            .call(&mut image, "xgameruntime", "UninitializeApiImpl", &[])
+            .expect("uninitialize");
+        assert_eq!(uninitialize.value, 0);
+        let query = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "QueryApiImpl",
+                &[0x100, 0x120, 0x1A0],
+            )
+            .expect("post-uninitialize query");
+        assert_eq!(query.value, ERROR_NOT_SUPPORTED);
+        assert_eq!(read_u64(&image, 0x1A0), 0, "no object after uninitialize");
+        assert!(gdk.api_impl_versions().is_none());
+        assert_eq!(gdk.api_impl_options(), None);
+    }
+
+    #[test]
+    fn task_queue_terminate_reads_the_callback_after_the_context() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        let object = threading_object(&mut gdk, &mut image);
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueCreate",
+                &[object, 1, 1, 0x100],
+            )
+            .expect("create");
+        assert_eq!(call.value, 0);
+        let queue = read_u64(&image, 0x100);
+        assert_eq!(gdk.task_queue_modes(queue), Some((1, 1)));
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueTerminate",
+                &[object, queue, 0, 0, 0x1234],
+            )
+            .expect("terminate with callback");
+        assert!(
+            matches!(call.status, GdkStatus::NotSupported(_)),
+            "a non-null callback at argument 4 must not be ignored"
+        );
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueTerminate",
+                &[object, queue, 0, 0, 0],
+            )
+            .expect("terminate");
+        assert_eq!(call.value, 0);
+        assert_eq!(gdk.task_queue_terminated(queue), Some(true));
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueTerminate",
+                &[object, 0xDEAD, 0, 0, 0],
+            )
+            .expect("terminate unknown");
+        assert!(
+            matches!(call.status, GdkStatus::NotSupported(_)),
+            "an unknown queue must not report success"
+        );
+    }
+
+    #[test]
+    fn duplicated_task_queues_share_one_queue_and_one_refcount() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        let object = threading_object(&mut gdk, &mut image);
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueCreate",
+                &[object, 1, 1, 0x100],
+            )
+            .expect("create");
+        assert_eq!(call.value, 0);
+        let queue = read_u64(&image, 0x100);
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueGetPort",
+            &[object, queue, 0, 0x120],
+        )
+        .expect("work port");
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueGetPort",
+            &[object, queue, 1, 0x140],
+        )
+        .expect("completion port");
+        let work_port = read_u64(&image, 0x120);
+        let completion_port = read_u64(&image, 0x140);
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueDuplicateHandle",
+            &[object, queue, 0x160],
+        )
+        .expect("duplicate");
+        let duplicate = read_u64(&image, 0x160);
+        assert_ne!(duplicate, queue);
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueGetPort",
+            &[object, duplicate, 0, 0x180],
+        )
+        .expect("duplicate work port");
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueGetPort",
+            &[object, duplicate, 1, 0x1A0],
+        )
+        .expect("duplicate completion port");
+        assert_eq!(read_u64(&image, 0x180), work_port, "one work port per queue");
+        assert_eq!(
+            read_u64(&image, 0x1A0),
+            completion_port,
+            "one completion port per queue"
+        );
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueCloseHandle",
+            &[object, queue],
+        )
+        .expect("close original");
+        assert_eq!(
+            gdk.task_queue_modes(duplicate),
+            Some((1, 1)),
+            "the duplicate keeps the queue alive"
+        );
+        assert_eq!(gdk.task_queue_modes(queue), None);
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueCloseHandle",
+            &[object, duplicate],
+        )
+        .expect("close duplicate");
+        assert_eq!(
+            gdk.task_queue_modes(duplicate),
+            None,
+            "the last handle releases the queue"
+        );
+    }
+
+    #[test]
+    fn thread_and_task_queue_com_accessors_read_their_arguments_not_this() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "InitializeApiImpl",
+            &[1, 2],
+        )
+        .expect("initialize");
+        image.write(0x100, &XTHREADING_ID).expect("class");
+        image.write(0x120, &XTHREADING_ID).expect("interface");
+        gdk.call(
+            &mut image,
+            "xgameruntime.dll",
+            "QueryApiImpl",
+            &[0x100, 0x120, 0x180],
+        )
+        .expect("query");
+        let object = read_u64(&image, 0x180);
+        let vtable = read_u64(&image, object);
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueGetCurrentProcessTaskQueue",
+                &[object, 0x200],
+            )
+            .expect("get process queue");
+        assert_eq!(call.value, 0);
+        assert_eq!(read_u64(&image, 0x200), 0, "no queue is current yet");
+        assert_eq!(
+            read_u64(&image, object),
+            vtable,
+            "argument 0 is this, not the out pointer"
+        );
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueCreate",
+            &[object, 1, 1, 0x220],
+        )
+        .expect("create");
+        let queue = read_u64(&image, 0x220);
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueSetCurrentProcessTaskQueue",
+                &[object, queue],
+            )
+            .expect("set process queue");
+        assert_eq!(call.value, 0);
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XTaskQueueGetCurrentProcessTaskQueue",
+            &[object, 0x240],
+        )
+        .expect("get process queue");
+        assert_eq!(read_u64(&image, 0x240), queue);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueIsEmpty",
+                &[object, queue]
+            )
+            .expect("empty")
+            .value,
+            1
+        );
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XThreadSetTimeSensitive",
+            &[object, 1],
+        )
+        .expect("sensitive");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "xgameruntime",
+                "XThreadIsTimeSensitive",
+                &[object]
+            )
+            .expect("is sensitive")
+            .value,
+            1
+        );
+        gdk.call(
+            &mut image,
+            "xgameruntime",
+            "XThreadSetTimeSensitive",
+            &[object, 0],
+        )
+        .expect("not sensitive");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "xgameruntime",
+                "XThreadIsTimeSensitive",
+                &[object]
+            )
+            .expect("is sensitive")
+            .value,
+            0
+        );
+    }
+
+    #[test]
+    fn app_state_registrations_are_recorded_and_unregistered() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        let call = gdk
+            .call(
+                &mut image,
+                "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+                "RegisterAppStateChangeNotification",
+                &[0x1000, 0x2000, 0x300],
+            )
+            .expect("register state");
+        assert_eq!(call.value, 0);
+        let state = read_u64(&image, 0x300);
+        assert_ne!(state, 0);
+        let call = gdk
+            .call(
+                &mut image,
+                "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+                "RegisterAppConstrainedChangeNotification",
+                &[0x1400, 0x2400, 0x320],
+            )
+            .expect("register constrained");
+        assert_eq!(call.value, 0);
+        let constrained = read_u64(&image, 0x320);
+        assert_ne!(constrained, state, "registrations get distinct handles");
+        assert_eq!(gdk.app_state_registration_counts(), (1, 1));
+        gdk.call(
+            &mut image,
+            "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+            "UnregisterAppStateChangeNotification",
+            &[state],
+        )
+        .expect("unregister state");
+        gdk.call(
+            &mut image,
+            "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+            "UnregisterAppConstrainedChangeNotification",
+            &[constrained],
+        )
+        .expect("unregister constrained");
+        assert_eq!(gdk.app_state_registration_counts(), (0, 0));
+        let again = gdk
+            .call(
+                &mut image,
+                "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+                "UnregisterAppStateChangeNotification",
+                &[state],
+            )
+            .expect("second unregister");
+        assert_eq!(again.value, 87, "ERROR_INVALID_PARAMETER");
+    }
+
+    #[test]
+    fn task_queue_immediate_mode_is_unsupported_not_invalid() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        let object = threading_object(&mut gdk, &mut image);
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueCreate",
+                &[object, 3, 1, 0x100],
+            )
+            .expect("immediate");
+        assert!(matches!(call.status, GdkStatus::NotSupported(_)));
+        let call = gdk
+            .call(
+                &mut image,
+                "xgameruntime",
+                "XTaskQueueCreate",
+                &[object, 4, 1, 0x100],
+            )
+            .expect("invalid mode");
+        assert_eq!(call.value, 0x8007_0057);
+    }
+
+    #[test]
+    fn the_title_cannot_free_the_runtime_threading_object() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x4_0000);
+        gdk.call(
+            &mut image,
+            "xgameruntime.dll",
+            "InitializeApiImpl",
+            &[1, 2],
+        )
+        .expect("initialize");
+        image.write(0x100, &XTHREADING_ID).expect("class");
+        image.write(0x120, &XTHREADING_ID).expect("interface");
+        gdk.call(
+            &mut image,
+            "xgameruntime.dll",
+            "QueryApiImpl",
+            &[0x100, 0x120, 0x180],
+        )
+        .expect("query");
+        let object = read_u64(&image, 0x180);
+        let call = gdk
+            .call(&mut image, "xmem.dll", "XMemVirtualFree", &[object, 0, 0])
+            .expect("free attempt");
+        assert!(
+            matches!(call.status, GdkStatus::NotSupported(_)),
+            "runtime-owned memory must not be released to the guest heap"
+        );
+        let again = gdk
+            .call(
+                &mut image,
+                "xgameruntime.dll",
+                "QueryApiImpl",
+                &[0x100, 0x120, 0x1A0],
+            )
+            .expect("second query");
+        assert_eq!(again.value, 0);
+        assert_eq!(read_u64(&image, 0x1A0), object);
+    }
+
+    #[test]
+    fn crt_argv_is_a_terminated_program_name_array() {
+        let mut gdk = gdk();
+        gdk.set_image_path("C:\\game_scarlett_master.exe".to_owned());
+        let mut image = Image::new(0x400, 0x4_0000);
+        let call = gdk
+            .call(
+                &mut image,
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                "__p___argv",
+                &[],
+            )
+            .expect("argv");
+        let cell = call.value;
+        assert_ne!(cell, 0);
+        let array = read_u64(&image, cell);
+        let program = read_u64(&image, array);
+        let mut text = Vec::new();
+        for offset in 0..64 {
+            let mut byte = [0_u8; 1];
+            image.read(program + offset, &mut byte).expect("string");
+            if byte[0] == 0 {
+                break;
+            }
+            text.push(byte[0]);
+        }
+        assert_eq!(text, b"C:\\game_scarlett_master.exe");
+        let argc = gdk
+            .call(
+                &mut image,
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                "__p___argc",
+                &[],
+            )
+            .expect("argc");
+        let mut count = [0_u8; 4];
+        image.read(argc.value, &mut count).expect("argc value");
+        assert_eq!(u32::from_le_bytes(count), 1);
+        let mut terminator = [0xAA_u8; 8];
+        image
+            .read(array + 8, &mut terminator)
+            .expect("terminator");
+        assert_eq!(u64::from_le_bytes(terminator), 0);
+    }
+
+    #[test]
+    fn ws2_32_ordinals_map_to_stable_names_and_unimplemented_exports_stay_unresolved() {
+        assert_eq!(ordinal_export("ws2_32.dll", 115), Some("WSAStartup"));
+        assert_eq!(ordinal_export("WS2_32", 111), Some("WSAGetLastError"));
+        assert_eq!(ordinal_export("ws2_32.dll", 151), Some("__WSAFDIsSet"));
+        assert_eq!(ordinal_export("ws2_32.dll", 999), None);
+        assert_eq!(ordinal_export("xmem.dll", 115), None);
+        assert!(resolve_export("ws2_32.dll", "WSAStartup").is_ok());
+        assert!(resolve_export("ws2_32.dll", "socket").is_err());
     }
 }

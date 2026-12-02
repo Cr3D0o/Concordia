@@ -157,6 +157,11 @@ pub fn apply(
                 "a relocation block size could not be read".to_owned(),
             ));
         };
+        if page_rva % 0x1000 != 0 {
+            return Err(RelocationError::Malformed(format!(
+                "relocation block at RVA 0x{block:x} names unaligned page 0x{page_rva:x}"
+            )));
+        }
         // A directory whose remaining bytes are zero is padding, not another block.
         if page_rva == 0 && block_size == 0 {
             break;
@@ -186,11 +191,20 @@ pub fn apply(
             let target_rva = page_rva.checked_add(offset).ok_or_else(|| {
                 RelocationError::Malformed("a relocation target overflows".to_owned())
             })?;
-            let guest = actual_base + u64::from(target_rva);
             report.entries += 1;
             match kind {
                 IMAGE_REL_BASED_ABSOLUTE => report.absolute += 1,
                 IMAGE_REL_BASED_HIGHLOW => {
+                    if !view.image_range(target_rva, 4) {
+                        return Err(RelocationError::Malformed(format!(
+                            "HIGHLOW target RVA 0x{target_rva:x} is outside the image"
+                        )));
+                    }
+                    let guest = actual_base.checked_add(u64::from(target_rva)).ok_or_else(|| {
+                        RelocationError::Malformed(format!(
+                            "HIGHLOW target RVA 0x{target_rva:x} overflows the guest address"
+                        ))
+                    })?;
                     let value = space.read_u32(guest)?;
                     let fixed = i128::from(value) + delta;
                     let fixed = u32::try_from(fixed).map_err(|_| {
@@ -202,6 +216,16 @@ pub fn apply(
                     report.highlow += 1;
                 }
                 IMAGE_REL_BASED_DIR64 => {
+                    if !view.image_range(target_rva, 8) {
+                        return Err(RelocationError::Malformed(format!(
+                            "DIR64 target RVA 0x{target_rva:x} is outside the image"
+                        )));
+                    }
+                    let guest = actual_base.checked_add(u64::from(target_rva)).ok_or_else(|| {
+                        RelocationError::Malformed(format!(
+                            "DIR64 target RVA 0x{target_rva:x} overflows the guest address"
+                        ))
+                    })?;
                     let value = space.read_u64(guest)?;
                     let fixed = i128::from(value) + delta;
                     let fixed = u64::try_from(fixed).map_err(|_| {
@@ -212,9 +236,10 @@ pub fn apply(
                     space.write_u64(guest, fixed)?;
                     report.dir64 += 1;
                 }
-                other => report
-                    .unsupported
-                    .push(UnsupportedRelocation { kind: other, guest }),
+                other => report.unsupported.push(UnsupportedRelocation {
+                    kind: other,
+                    guest: actual_base.saturating_add(u64::from(target_rva)),
+                }),
             }
         }
         cursor += block_size;
@@ -256,14 +281,24 @@ mod tests {
             dll_characteristics: 0,
             tls_directory: None,
             relocation_directory: Some((0x3000, 0x100)),
-            sections: vec![pe::Section {
-                name: ".reloc".to_owned(),
-                virtual_address: 0x3000,
-                virtual_size: 0x100,
-                raw_pointer: 0x200,
-                raw_size: 0x100,
-                characteristics: 0x4200_0040,
-            }],
+            sections: vec![
+                pe::Section {
+                    name: ".data".to_owned(),
+                    virtual_address: 0x2000,
+                    virtual_size: 0x1000,
+                    raw_pointer: 0x100,
+                    raw_size: 0x100,
+                    characteristics: 0xC000_0040,
+                },
+                pe::Section {
+                    name: ".reloc".to_owned(),
+                    virtual_address: 0x3000,
+                    virtual_size: 0x100,
+                    raw_pointer: 0x200,
+                    raw_size: 0x100,
+                    characteristics: 0x4200_0040,
+                },
+            ],
             imports: Vec::new(),
             unreadable_imports: 0,
             truncated_imports: false,
@@ -365,6 +400,30 @@ mod tests {
         let mut space = space();
         let error = apply(&view, BASE, BASE, &mut space, RelocationOptions::default())
             .expect_err("bad size");
+        assert!(matches!(error, RelocationError::Malformed(_)));
+    }
+
+    #[test]
+    fn an_unaligned_relocation_page_is_malformed() {
+        let image = image();
+        let mut raw = bytes(&[(10 << 12) | 0x10]);
+        raw[0x200..0x204].copy_from_slice(&0x2008_u32.to_le_bytes());
+        let view = PeView::new(&raw, &image);
+        let mut space = space();
+        let error = apply(&view, BASE, BASE, &mut space, RelocationOptions::default())
+            .expect_err("unaligned page");
+        assert!(matches!(error, RelocationError::Malformed(_)));
+    }
+
+    #[test]
+    fn a_relocation_target_outside_the_image_is_malformed() {
+        let image = image();
+        let mut raw = bytes(&[(10 << 12) | 0x10]);
+        raw[0x200..0x204].copy_from_slice(&0x4000_u32.to_le_bytes());
+        let view = PeView::new(&raw, &image);
+        let mut space = space();
+        let error = apply(&view, BASE, BASE, &mut space, RelocationOptions::default())
+            .expect_err("outside image");
         assert!(matches!(error, RelocationError::Malformed(_)));
     }
 
