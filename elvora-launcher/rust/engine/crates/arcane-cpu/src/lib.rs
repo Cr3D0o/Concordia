@@ -30,6 +30,9 @@ pub struct GuestState {
     pub rflags: u64,
     /// The 64-bit GS base used by `gs:` memory operands (the Windows TEB on x86-64).
     pub gs_base: u64,
+    /// The 64-bit FS base. x64 Windows keeps this at zero for normal code, but RDFSBASE and
+    /// WRFSBASE must still round-trip whatever the guest programs.
+    pub fs_base: u64,
     /// The segment override active for the instruction being decoded. This is a decoder detail,
     /// reset at the start of every step; it is not architectural CPU state.
     pub active_segment: Option<u8>,
@@ -71,6 +74,7 @@ impl GuestState {
             rip,
             rflags: flags::RESERVED,
             gs_base: 0,
+            fs_base: 0,
             active_segment: None,
             lock_prefix: false,
         }
@@ -190,6 +194,7 @@ pub struct Interpreter {
     hosts: HashMap<u64, Box<dyn HostCall>>,
     tsc: VirtualTsc,
     gs_base: u64,
+    fs_base: u64,
 }
 
 /// A monotonic virtual timestamp counter shared by every interpreter in the process, so guest
@@ -236,6 +241,7 @@ impl Interpreter {
             hosts: HashMap::new(),
             tsc: VirtualTsc,
             gs_base: 0,
+            fs_base: 0,
         }
     }
 
@@ -259,9 +265,21 @@ impl Interpreter {
         self
     }
 
+    /// Sets the guest FS base for every run. Windows x64 exposes TLS through `fs:` on some
+    /// runtimes; the default is zero.
+    pub fn with_fs_base(mut self, fs_base: u64) -> Self {
+        self.fs_base = fs_base;
+        self
+    }
+
     /// Sets the guest GS base for a caller that reuses one interpreter across callbacks.
     pub fn set_gs_base(&mut self, gs_base: u64) {
         self.gs_base = gs_base;
+    }
+
+    /// Sets the guest FS base for a caller that reuses one interpreter across callbacks.
+    pub fn set_fs_base(&mut self, fs_base: u64) {
+        self.fs_base = fs_base;
     }
 
     /// Makes a guest call to `token` dispatch to `host`.
@@ -274,6 +292,7 @@ impl Interpreter {
     pub fn execute(&mut self, memory: &mut dyn Memory, entry: u64) -> Result<RunResult, CpuError> {
         let mut state = GuestState::at(entry);
         state.gs_base = self.gs_base;
+        state.fs_base = self.fs_base;
         if let Some(stack_top) = self.stack_top {
             state.registers[GuestState::RSP] = stack_top;
         }
@@ -289,6 +308,7 @@ impl Interpreter {
     ) -> Result<RunResult, CpuError> {
         let mut executed = 0_u64;
         state.gs_base = self.gs_base;
+        state.fs_base = self.fs_base;
         loop {
             if let Some(limit) = self.max_instructions {
                 if executed >= limit {
@@ -305,10 +325,34 @@ impl Interpreter {
                 continue;
             }
 
-            match self.step(memory, &mut state)? {
-                Step::Next => executed += 1,
+            let previous_rip = state.rip;
+            let step = match self.step(memory, &mut state) {
+                Ok(step) => step,
+                Err(error) => {
+                    if std::env::var_os("ARCANE_TRACE").is_some() {
+                        eprintln!(
+                            "[CPU] rip=0x{:x} previous=0x{:x} last=0x{:x} rax=0x{:x} rcx=0x{:x} rdx=0x{:x} rbx=0x{:x} error={error}",
+                            state.rip,
+                            previous_rip,
+                            executed,
+                            state.registers[GuestState::RAX],
+                            state.registers[GuestState::RCX],
+                            state.registers[GuestState::RDX],
+                            state.registers[3],
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            match step {
+                Step::Next => {
+                    executed += 1;
+                }
                 Step::Halt => {
                     executed += 1;
+                    // Keep bases written by WRFSBASE/WRGSBASE across a resumed run.
+                    self.gs_base = state.gs_base;
+                    self.fs_base = state.fs_base;
                     return Ok(RunResult {
                         state,
                         instructions: executed,
@@ -348,7 +392,6 @@ impl Interpreter {
                 }
                 0x67 => {
                     address_override = true;
-                    override_prefix.get_or_insert(byte);
                 }
                 0xf0 => lock_prefix = true,
                 _ => break byte,
@@ -365,7 +408,20 @@ impl Interpreter {
         // A 16-bit operand size changes register semantics the interpreter does not model, except
         // for the string operations where it selects the element width. 0F instructions decide
         // for themselves whether 66 names a real SSE2 form.
-        if operand_override && opcode != 0x90 && opcode != 0x0f && opcode != 0xc7 && !string_opcode
+        // The 16-bit MOV forms carry a real word operand; other 66-prefixed integer forms are
+        // rejected until their immediate and flag widths are modelled as 16-bit too.
+        let word_mov = matches!(
+            opcode,
+            0x01 | 0x03 | 0x09 | 0x0b | 0x11 | 0x13 | 0x19 | 0x1b | 0x21 | 0x23 | 0x29 | 0x2b
+                | 0x31 | 0x33 | 0x39 | 0x3b | 0x81 | 0x83 | 0x85 | 0x89 | 0x8b | 0xb8..=0xbf
+                | 0x87 | 0xc0 | 0xc1 | 0xd0..=0xd3 | 0xf7 | 0xff
+        );
+        if operand_override
+            && opcode != 0x90
+            && opcode != 0x0f
+            && opcode != 0xc7
+            && !word_mov
+            && !string_opcode
         {
             return Err(CpuError::Unsupported { rip: start, opcode });
         }
@@ -375,17 +431,28 @@ impl Interpreter {
         // Only the instructions with a verified atomic form accept `lock`. Everything else is a
         // hard error, not a silently non-atomic update.
         state.lock_prefix = lock_prefix;
-        if lock_prefix && opcode != 0x0f {
+        let lockable_rmw = matches!(
+            opcode,
+            0x01 | 0x09 | 0x11 | 0x19 | 0x21 | 0x29 | 0x31 | 0x80 | 0x81 | 0x83 | 0xff
+        );
+        if lock_prefix && opcode != 0x0f && !lockable_rmw {
             return Err(CpuError::Unsupported {
                 rip: start,
                 opcode: 0xf0,
             });
         }
         if !string_opcode {
+            if address_override {
+                return Err(CpuError::Unsupported {
+                    rip: start,
+                    opcode: 0x67,
+                });
+            }
             if let Some(prefix) = override_prefix {
-                if prefix == 0x65 {
+                if matches!(prefix, 0x64 | 0x65) {
                     state.active_segment = Some(prefix);
-                } else {
+                } else if !matches!(prefix, 0x26 | 0x2e | 0x36 | 0x3e) {
+                    // CS/DS/ES/SS overrides have no effect on flat 64-bit addresses.
                     return Err(CpuError::Unsupported {
                         rip: start,
                         opcode: prefix,
@@ -481,6 +548,8 @@ impl Interpreter {
                 let index = (opcode & 7) | rex_extension(rex, 0x01);
                 let value = if size == 8 {
                     cursor.u64(memory)?
+                } else if size == 2 {
+                    u64::from(cursor.u16(memory)?)
                 } else {
                     u64::from(cursor.u32(memory)?)
                 };
@@ -495,7 +564,7 @@ impl Interpreter {
                     memory,
                     Operand::Register(decoded.reg),
                     8,
-                    u64::from(value as i32 as u32) as i64 as u64,
+                    value as i32 as i64 as u64,
                     state,
                     rex_present,
                 )?;
@@ -564,9 +633,19 @@ impl Interpreter {
             }
             0x8d => {
                 let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
-                let Operand::Memory(address) = decoded.operand else {
+                let Operand::Memory(mut address) = decoded.operand else {
                     return Err(CpuError::Unsupported { rip: start, opcode });
                 };
+                // LEA computes the effective address itself; a segment override does not add
+                // the segment base to the result.
+                if let Some(segment) = state.active_segment {
+                    let base = if segment == 0x65 {
+                        state.gs_base
+                    } else {
+                        state.fs_base
+                    };
+                    address = address.wrapping_sub(base);
+                }
                 write_operand(
                     memory,
                     Operand::Register(decoded.reg),
@@ -578,7 +657,13 @@ impl Interpreter {
                 state.rip = cursor.address;
             }
             0xc6 | 0xc7 => {
-                let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                let decoded = decode_modrm_with_immediate(
+                    memory,
+                    &mut cursor,
+                    rex,
+                    state,
+                    if opcode == 0xc6 { 1 } else { 4 },
+                )?;
                 if decoded.reg != 0 {
                     return Err(CpuError::Unsupported { rip: start, opcode });
                 }
@@ -600,7 +685,16 @@ impl Interpreter {
             | 0x28..=0x2b
             | 0x30..=0x33
             | 0x38..=0x3b => {
+                let _atomic = state
+                    .lock_prefix
+                    .then(|| ATOMIC_GUEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
                 let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                if state.lock_prefix && matches!(decoded.operand, Operand::Register(_)) {
+                    return Err(CpuError::Unsupported {
+                        rip: start,
+                        opcode: 0xf0,
+                    });
+                }
                 let operation = opcode >> 3;
                 let width = if opcode & 1 == 0 { 1 } else { size };
                 let (destination, source) = if opcode & 2 == 0 {
@@ -630,13 +724,58 @@ impl Interpreter {
                 logical_flags(left & right, width, state);
                 state.rip = cursor.address;
             }
-            0x80 | 0x81 | 0x83 => {
+            0x86 | 0x87 => {
                 let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                let _atomic = matches!(decoded.operand, Operand::Memory(_)).then(|| {
+                    ATOMIC_GUEST_LOCK
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                });
+                let width = if opcode == 0x86 { 1 } else { size };
+                let left = read_operand(memory, decoded.operand, width, state, rex_present)?;
+                let right = read_operand(
+                    memory,
+                    Operand::Register(decoded.reg),
+                    width,
+                    state,
+                    rex_present,
+                )?;
+                write_operand(memory, decoded.operand, width, right, state, rex_present)?;
+                write_register(state, decoded.reg, width, left, rex_present);
+                state.rip = cursor.address;
+            }
+            0x80 | 0x81 | 0x83 => {
+                let _atomic = state.lock_prefix.then(|| {
+                    ATOMIC_GUEST_LOCK
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                });
+                let immediate_length = if opcode == 0x81 && size == 2 {
+                    2
+                } else if opcode == 0x81 {
+                    4
+                } else {
+                    1
+                };
+                let decoded = decode_modrm_with_immediate(
+                    memory,
+                    &mut cursor,
+                    rex,
+                    state,
+                    immediate_length,
+                )?;
+                if state.lock_prefix && matches!(decoded.operand, Operand::Register(_)) {
+                    return Err(CpuError::Unsupported {
+                        rip: start,
+                        opcode: 0xf0,
+                    });
+                }
                 let width = if opcode == 0x80 { 1 } else { size };
                 let left = read_operand(memory, decoded.operand, width, state, rex_present)?;
                 let right = match opcode {
                     0x80 => u64::from(cursor.u8(memory)?),
                     0x83 => cursor.u8(memory)? as i8 as i64 as u64,
+                    _ if width == 2 => u64::from(cursor.u16(memory)?),
                     _ => {
                         let raw = cursor.u32(memory)?;
                         if width == 8 {
@@ -701,7 +840,13 @@ impl Interpreter {
                 state.rip = cursor.address;
             }
             0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3 => {
-                let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                let decoded = decode_modrm_with_immediate(
+                    memory,
+                    &mut cursor,
+                    rex,
+                    state,
+                    if matches!(opcode, 0xc0 | 0xc1) { 1 } else { 0 },
+                )?;
                 let width = if opcode & 1 == 0 { 1 } else { size };
                 let count = match opcode {
                     0xc0 | 0xc1 => u64::from(cursor.u8(memory)?),
@@ -714,13 +859,22 @@ impl Interpreter {
                 state.rip = cursor.address;
             }
             0xf6 | 0xf7 => {
-                let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                let mut decoded = decode_modrm(memory, &mut cursor, rex, state)?;
                 let width = if opcode == 0xf6 { 1 } else { size };
                 let value = read_operand(memory, decoded.operand, width, state, rex_present)?;
                 match decoded.reg {
                     0 => {
+                        decoded.adjust_for_immediate(if width == 1 {
+                            1
+                        } else if width == 2 {
+                            2
+                        } else {
+                            4
+                        });
                         let immediate = if width == 1 {
                             u64::from(cursor.u8(memory)?)
+                        } else if width == 2 {
+                            u64::from(cursor.u16(memory)?)
                         } else {
                             let raw = cursor.u32(memory)?;
                             if width == 8 {
@@ -748,7 +902,13 @@ impl Interpreter {
                 state.rip = cursor.address;
             }
             0x69 | 0x6b => {
-                let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                let decoded = decode_modrm_with_immediate(
+                    memory,
+                    &mut cursor,
+                    rex,
+                    state,
+                    if opcode == 0x6b { 1 } else { 4 },
+                )?;
                 let source = read_operand(memory, decoded.operand, size, state, rex_present)?;
                 let immediate = if opcode == 0x6b {
                     cursor.u8(memory)? as i8 as i64 as u64
@@ -788,7 +948,25 @@ impl Interpreter {
                 state.rip = cursor.address;
             }
             0xff => {
+                let _atomic = state.lock_prefix.then(|| {
+                    ATOMIC_GUEST_LOCK
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                });
                 let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                // Only INC/DEC have an atomic memory form here; CALL/JMP/PUSH do not.
+                if state.lock_prefix && !matches!(decoded.reg, 0 | 1) {
+                    return Err(CpuError::Unsupported {
+                        rip: start,
+                        opcode: 0xf0,
+                    });
+                }
+                if state.lock_prefix && matches!(decoded.operand, Operand::Register(_)) {
+                    return Err(CpuError::Unsupported {
+                        rip: start,
+                        opcode: 0xf0,
+                    });
+                }
                 // In long mode a near call/jmp/push has a 64-bit default operand size, so the
                 // IAT/GOT slot is read as a full 64-bit token even without REX.W.
                 let branch_size = 8;
@@ -832,7 +1010,7 @@ impl Interpreter {
             }
             0x0f => {
                 let second = cursor.u8(memory)?;
-                if lock_prefix && second != 0xb1 {
+                if lock_prefix && !matches!(second, 0xb1 | 0xc0 | 0xc1) {
                     return Err(CpuError::Unsupported {
                         rip: start,
                         opcode: 0xf0,
@@ -846,13 +1024,113 @@ impl Interpreter {
                     second,
                     0x10 | 0x11 | 0x28 | 0x29 | 0x57 | 0x58 | 0x2e | 0x2f | 0x6f | 0x7f | 0xef
                 );
-                if (repeat.is_some() || (operand_override && second != 0x1f)) && !sse {
+                let has_bit_count_prefix = repeat == Some(0xf3)
+                    && !operand_override
+                    && matches!(second, 0xb8 | 0xbc | 0xbd);
+                let fsgsbase = repeat == Some(0xf3) && !operand_override && second == 0xae;
+                if (repeat.is_some() || (operand_override && second != 0x1f))
+                    && !sse
+                    && !has_bit_count_prefix
+                    && !fsgsbase
+                {
                     return Err(CpuError::Unsupported {
                         rip: start,
                         opcode: second,
                     });
                 }
                 match second {
+                    0xae if fsgsbase => {
+                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        let Operand::Register(register) = decoded.operand else {
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: second,
+                            });
+                        };
+                        let width = if rex & 0x08 != 0 { 8 } else { 4 };
+                        match decoded.reg & 3 {
+                            0 => write_register(state, register, width, 0, rex_present),
+                            1 => {
+                                write_register(state, register, width, state.gs_base, rex_present)
+                            }
+                            2 => {
+                                state.fs_base = read_register(state, register, width, rex_present);
+                            }
+                            _ => {
+                                state.gs_base = read_register(state, register, width, rex_present);
+                            }
+                        }
+                        state.rip = cursor.address;
+                    }
+                    // XADD r/m, r: exchange, then add the original destination into it. The
+                    // locked memory form is the guest reference-count increment/decrement.
+                    0xc0 | 0xc1 => {
+                        let _atomic = state.lock_prefix.then(|| {
+                            ATOMIC_GUEST_LOCK
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        });
+                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        if state.lock_prefix && matches!(decoded.operand, Operand::Register(_)) {
+                            return Err(CpuError::Unsupported {
+                                rip: start,
+                                opcode: 0xf0,
+                            });
+                        }
+                        let width = if second == 0xc0 { 1 } else { size };
+                        let original =
+                            read_operand(memory, decoded.operand, width, state, rex_present)?;
+                        let source = read_operand(
+                            memory,
+                            Operand::Register(decoded.reg),
+                            width,
+                            state,
+                            rex_present,
+                        )?;
+                        let result = alu(0, original, source, width, state);
+                        write_operand(
+                            memory,
+                            decoded.operand,
+                            width,
+                            result,
+                            state,
+                            rex_present,
+                        )?;
+                        write_register(state, decoded.reg, width, original, rex_present);
+                        state.rip = cursor.address;
+                    }
+                    // POPCNT/LZCNT/TZCNT, selected by the mandatory F3 prefix.
+                    0xb8 | 0xbc | 0xbd if has_bit_count_prefix => {
+                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        let value =
+                            read_operand(memory, decoded.operand, size, state, rex_present)?;
+                        let result = match second {
+                            0xb8 => value.count_ones() as u64,
+                            0xbc => {
+                                if size == 8 {
+                                    value.trailing_zeros() as u64
+                                } else {
+                                    (value as u32).trailing_zeros() as u64
+                                }
+                            }
+                            _ => {
+                                if size == 8 {
+                                    value.leading_zeros() as u64
+                                } else {
+                                    (value as u32).leading_zeros() as u64
+                                }
+                            }
+                        };
+                        write_register(state, decoded.reg, size, result, rex_present);
+                        state.rflags &= !(flags::CF | flags::PF | flags::ZF | flags::OF | flags::SF | flags::AF);
+                        if result == 0 {
+                            state.rflags |= flags::ZF;
+                        }
+                        if second != 0xb8 && value == 0 {
+                            state.rflags |= flags::CF;
+                        }
+                        state.rip = cursor.address;
+                    }
                     // CMPXCHG r/m32/64, r32/64. The lock form is the common spinlock primitive;
                     // the guard makes the read/compare/write one atomic step for guest threads.
                     0xb1 => {
@@ -1004,7 +1282,13 @@ impl Interpreter {
                     // can address beyond one operand for a memory destination; that is part of
                     // the instruction, not a decoder error.
                     0xba => {
-                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        let decoded = decode_modrm_with_immediate(
+                            memory,
+                            &mut cursor,
+                            rex,
+                            state,
+                            1,
+                        )?;
                         let operation = decoded.reg & 7;
                         if !(4..=7).contains(&operation) {
                             return Err(CpuError::Unsupported {
@@ -1144,7 +1428,13 @@ impl Interpreter {
                                 opcode: second,
                             });
                         }
-                        let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
+                        let decoded = decode_modrm_with_immediate(
+                            memory,
+                            &mut cursor,
+                            rex,
+                            state,
+                            if second & 1 == 0 { 1 } else { 0 },
+                        )?;
                         let count = if second & 1 == 0 {
                             u64::from(cursor.u8(memory)?)
                         } else {
@@ -1222,6 +1512,23 @@ struct Decoded {
     /// The ModR/M `reg` field, extended by REX.R.
     reg: u8,
     operand: Operand,
+    /// Whether the operand address was formed relative to RIP. Instructions that carry an
+    /// immediate must add its length to the address after decoding; see
+    /// [`decode_modrm_with_immediate`].
+    rip_relative: bool,
+}
+
+impl Decoded {
+    /// The RIP-relative base is the address after the complete instruction, including an
+    /// immediate that follows the ModR/M bytes. Decoders that learn the group number only after
+    /// reading ModR/M use this to apply that adjustment once they know the immediate length.
+    fn adjust_for_immediate(&mut self, immediate_len: u64) {
+        if self.rip_relative {
+            if let Operand::Memory(address) = &mut self.operand {
+                *address = address.wrapping_add(immediate_len);
+            }
+        }
+    }
 }
 
 /// A CPU execution failure.
@@ -1335,6 +1642,21 @@ fn decode_modrm(
     rex: u8,
     state: &GuestState,
 ) -> Result<Decoded, CpuError> {
+    decode_modrm_with_immediate(memory, cursor, rex, state, 0)
+}
+
+/// Decodes ModR/M and resolves its effective address. `immediate_len` is the number of immediate
+/// bytes that follow the ModR/M (and SIB/displacement) bytes. It is needed for RIP-relative
+/// addressing: x86 measures the displacement from the end of the whole instruction, not from the
+/// end of the ModR/M encoding. Omitting it makes `cmp dword ptr [rip+disp], imm8` read one byte
+/// too early.
+fn decode_modrm_with_immediate(
+    memory: &dyn Memory,
+    cursor: &mut Cursor,
+    rex: u8,
+    state: &GuestState,
+    immediate_len: u64,
+) -> Result<Decoded, CpuError> {
     let byte = cursor.u8(memory)?;
     let mode = byte >> 6;
     let reg = ((byte >> 3) & 7) | rex_extension(rex, 0x04);
@@ -1344,6 +1666,7 @@ fn decode_modrm(
         return Ok(Decoded {
             reg,
             operand: Operand::Register(index),
+            rip_relative: false,
         });
     }
 
@@ -1385,16 +1708,22 @@ fn decode_modrm(
     };
 
     if mode == 0 && rm == 5 {
-        address = (cursor.address as i64).wrapping_add(displacement) as u64;
+        address = cursor
+            .address
+            .wrapping_add(immediate_len)
+            .wrapping_add(displacement as u64);
     } else {
         address = address.wrapping_add(displacement as u64);
     }
     if state.active_segment == Some(0x65) {
         address = address.wrapping_add(state.gs_base);
+    } else if state.active_segment == Some(0x64) {
+        address = address.wrapping_add(state.fs_base);
     }
     Ok(Decoded {
         reg,
         operand: Operand::Memory(address),
+        rip_relative: mode == 0 && rm == 5,
     })
 }
 
@@ -1690,6 +2019,74 @@ fn execute_sse(
     Ok(())
 }
 
+/// IEEE-754 binary32 to binary16 conversion with the x86 `VCVTPS2PH` rounding modes: 0 is
+/// round-to-nearest-even, 1 toward negative infinity, 2 toward positive infinity and 3 truncate.
+/// The conversion keeps NaN payload bits where they fit and saturates overflow to infinity.
+fn f32_to_f16(value: f32, mode: u8) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = bits & 0x7f_ffff;
+    if exponent == 0xff {
+        return sign
+            | 0x7c00
+            | if mantissa != 0 {
+                0x0200 | ((mantissa >> 13) as u16 & 0x03ff)
+            } else {
+                0
+            };
+    }
+    if exponent == 0 && mantissa == 0 {
+        return sign;
+    }
+    let biased = exponent - 127 + 15;
+    let significand = 0x80_0000_u32 | mantissa;
+    let rounded = |shift: u32| -> u32 {
+        if shift == 0 {
+            return significand;
+        }
+        let quotient = significand >> shift;
+        let remainder = significand & ((1_u32 << shift) - 1);
+        if remainder == 0 {
+            return quotient;
+        }
+        let round_up = match mode {
+            0 => {
+                let half = 1_u32 << (shift - 1);
+                remainder > half || (remainder == half && quotient & 1 == 1)
+            }
+            1 => sign == 0,
+            2 => sign != 0,
+            _ => false,
+        };
+        quotient + u32::from(round_up)
+    };
+    if biased >= 31 {
+        return sign | 0x7c00;
+    }
+    if biased <= 0 {
+        let shift = (14 - biased) as u32;
+        if shift > 24 {
+            return sign;
+        }
+        let value = rounded(shift);
+        if value >= 0x0400 {
+            return sign | 0x0400;
+        }
+        return sign | value as u16;
+    }
+    let mut value = rounded(13);
+    let mut biased = biased;
+    if value >= 0x0400 {
+        value >>= 1;
+        biased += 1;
+        if biased >= 31 {
+            return sign | 0x7c00;
+        }
+    }
+    sign | ((biased as u16) << 10) | value as u16
+}
+
 /// Executes the VEX-encoded 128-bit AVX forms used by static initializers. VEX.vvvv is the
 /// three-operand source for logical/arithmetic forms. 256-bit forms are rejected because the
 /// interpreter has no YMM state; truncating them to XMM would be silent miscompilation.
@@ -1737,7 +2134,124 @@ fn execute_vex(
         )
     };
     let second = cursor.u8(memory)?;
-    if map != 1 || w {
+    let wide_move = w && matches!(second, 0x6e | 0x7e | 0xd6);
+    let vector_extract = map == 3 && matches!(second, 0x16 | 0x22);
+    let bmi1 = map == 2 && second == 0xf3 && pp == 0;
+    let andn = map == 2 && second == 0xf2 && pp == 0;
+    let broadcast =
+        map == 2 && pp == 1 && matches!(second, 0x18 | 0x19 | 0x58 | 0x59 | 0x78 | 0x79);
+    let permute_qwords = map == 3 && second == 0x00 && pp == 1 && l != 0;
+    let mulx = map == 2 && second == 0xf6 && pp == 3 && w;
+    let rorx = map == 3 && second == 0xf0 && pp == 3 && l == 0;
+    let fma = map == 2
+        && pp == 1
+        && l == 0
+        && matches!(
+            second,
+            0x98 | 0x9a | 0x9c | 0x9e | 0xa8 | 0xaa | 0xac | 0xae | 0xb8 | 0xba | 0xbc | 0xbe
+        );
+    let fma_wide = map == 2
+        && pp == 1
+        && l != 0
+        && matches!(
+            second,
+            0x98 | 0x9a | 0x9c | 0x9e | 0xa8 | 0xaa | 0xac | 0xae | 0xb8 | 0xba | 0xbc | 0xbe
+        );
+    let shuffle = map == 1 && second == 0xc6 && pp == 0 && l == 0;
+    let shuffle_double = map == 1 && second == 0xc6 && pp == 1 && l == 0;
+    let blend = map == 3 && second == 0x0c && pp == 1 && l == 0;
+    let round_float = map == 3 && second == 0x08 && pp == 1 && l == 0;
+    let insert_float = map == 3 && second == 0x21 && pp == 1 && l == 0;
+    let broadcast128 = map == 2 && second == 0x1a && pp == 1 && l != 0;
+    let scalar_fma = map == 2
+        && pp == 1
+        && l == 0
+        && matches!(
+            second,
+            0x99 | 0x9b | 0x9d | 0x9f | 0xa9 | 0xab | 0xad | 0xaf | 0xb9 | 0xbb | 0xbd | 0xbf
+        );
+    let compare_float = map == 1 && second == 0xc2 && (pp == 2 || pp == 0) && l == 0;
+    let blendv = map == 3 && second == 0x4a && pp == 1 && l == 0;
+    let bmi2_shift = map == 2 && second == 0xf7 && matches!(pp, 1..=3) && l == 0;
+    let bextr = map == 2 && second == 0xf7 && pp == 0 && l == 0;
+    let bzhi = map == 2 && second == 0xf5 && pp == 0 && l == 0;
+    let vector_shift_imm = map == 1 && matches!(second, 0x71..=0x73) && pp == 1;
+    let sign_packed = map == 2 && second == 0x08 && pp == 1;
+    let packed_extend = map == 2 && pp == 1 && matches!(second, 0x20..=0x25 | 0x30..=0x35);
+    let extract_word = map == 3 && second == 0x15 && pp == 1;
+    let extract_byte = map == 3 && second == 0x14 && pp == 1;
+    let extract_high_lane = map == 3 && second == 0x39 && pp == 1;
+    let packed_compare = map == 2 && matches!(second, 0x29 | 0x37) && pp == 1;
+    let insert_high_lane = map == 3 && matches!(second, 0x18 | 0x38) && pp == 1;
+    let insert_word = map == 1 && second == 0xc4 && pp == 1 && l == 0;
+    let vptest = map == 2 && second == 0x17 && pp == 1;
+    let extract_ps = map == 3 && second == 0x17 && pp == 1;
+    let packed_minmax = map == 2 && matches!(second, 0x39 | 0x3d) && pp == 1;
+    let packed_shift_variable =
+        map == 2 && matches!(second, 0x45..=0x47) && pp == 1;
+    let shuffle_words = map == 1 && second == 0x70;
+    let shuffle_bytes = map == 2 && second == 0x00 && pp == 1;
+    let move_duplicate_double = map == 1 && second == 0x12 && pp == 3 && l == 0;
+    let move_duplicate_float = map == 1 && matches!(second, 0x12 | 0x16) && pp == 2;
+    let masked_move = map == 2 && matches!(second, 0x2c | 0x2e | 0x8c | 0x8e) && pp == 1;
+    let convert_half = map == 3 && second == 0x1d && pp == 1;
+    let scalar_float = l == 0
+        && (pp == 2 || pp == 3)
+        && matches!(second, 0x10 | 0x11 | 0x2a | 0x2c | 0x2d | 0x58 | 0x59 | 0x5c | 0x5e);
+    if (map != 1
+        && !vector_extract
+        && !bmi1
+        && !andn
+        && !broadcast
+        && !permute_qwords
+        && !mulx
+        && !rorx
+        && !fma
+        && !fma_wide
+        && !shuffle
+        && !shuffle_double
+        && !blend
+        && !round_float
+        && !insert_float
+        && !broadcast128
+        && !scalar_fma
+        && !compare_float
+        && !blendv
+        && !bmi2_shift
+        && !bextr
+        && !bzhi
+        && !sign_packed
+        && !packed_extend
+        && !extract_word
+        && !extract_byte
+        && !extract_high_lane
+        && !packed_compare
+        && !insert_high_lane
+        && !insert_word
+        && !vptest
+        && !extract_ps
+        && !packed_minmax
+        && !packed_shift_variable
+        && !shuffle_words
+        && !shuffle_bytes
+        && !move_duplicate_double
+        && !move_duplicate_float
+        && !masked_move
+        && !convert_half)
+        || (w
+            && !wide_move
+            && !vector_extract
+            && !bmi1
+            && !broadcast
+            && !permute_qwords
+            && !mulx
+            && !rorx
+            && !scalar_float
+            && !bmi2_shift
+            && !bextr
+            && !bzhi
+            && !masked_move)
+    {
         return Err(CpuError::Unsupported {
             rip: start,
             opcode: second,
@@ -1753,10 +2267,1170 @@ fn execute_vex(
         }
         return Ok(());
     }
+    if vector_extract {
+        let decoded = decode_modrm(memory, cursor, 0, state)?;
+        let immediate = cursor.u8(memory)?;
+        let index = usize::from(decoded.reg & 15);
+        if second == 0x16 {
+            let width: u8 = if w { 8 } else { 4 };
+            let shift = usize::from(immediate & if w { 1 } else { 3 }) * usize::from(width) * 8;
+            let value = ((state.xmm[index] >> shift) & ((1_u128 << (usize::from(width) * 8)) - 1))
+                as u64;
+            write_operand(memory, decoded.operand, width, value, state, true)?;
+        } else {
+            let width: u8 = if w { 8 } else { 4 };
+            let shift = usize::from(immediate & if w { 1 } else { 3 }) * usize::from(width) * 8;
+            let value = read_operand(memory, decoded.operand, width, state, true)?;
+            let mask = ((1_u128 << (usize::from(width) * 8)) - 1) << shift;
+            let source = state.xmm[usize::from(vvvv & 15)];
+            state.xmm[index] = (source & !mask) | ((u128::from(value) << shift) & mask);
+            state.ymm_high[index] = 0;
+        }
+        state.rip = cursor.address;
+        return Ok(());
+    }
     let rex = (if r { 0x04 } else { 0 }) | (if x { 0x02 } else { 0 }) | (if b { 0x01 } else { 0 });
     let decoded = decode_modrm(memory, cursor, rex, state)?;
     let register = Operand::Register(decoded.reg);
     let source1 = usize::from(vvvv & 15);
+    if packed_extend {
+        let destination_width = match second & 7 {
+            0 => 2,
+            1 | 3 => 4,
+            _ => 8,
+        };
+        let source_width = match second & 7 {
+            0..=2 => 1,
+            3 | 4 => 2,
+            _ => 4,
+        };
+        let destination_bytes = if l != 0 { 32 } else { 16 };
+        let elements = destination_bytes / destination_width;
+        let source_bytes = elements * source_width;
+        let mut source = [0_u8; 16];
+        match decoded.operand {
+            Operand::Register(index) => {
+                source.copy_from_slice(&state.xmm[usize::from(index & 15)].to_le_bytes());
+            }
+            Operand::Memory(address) => memory.read(address, &mut source[..source_bytes])?,
+        }
+        let signed = second < 0x30;
+        let mut destination = [0_u8; 32];
+        for element in 0..elements {
+            let base = element * source_width;
+            let value = match source_width {
+                1 => {
+                    if signed {
+                        source[base] as i8 as i64 as u64
+                    } else {
+                        u64::from(source[base])
+                    }
+                }
+                2 => {
+                    let raw = i16::from_le_bytes(
+                        source[base..base + 2].try_into().expect("lane"),
+                    );
+                    if signed {
+                        raw as i64 as u64
+                    } else {
+                        raw as u16 as u64
+                    }
+                }
+                _ => {
+                    let raw = i32::from_le_bytes(
+                        source[base..base + 4].try_into().expect("lane"),
+                    );
+                    if signed {
+                        raw as i64 as u64
+                    } else {
+                        raw as u32 as u64
+                    }
+                }
+            };
+            let bytes = value.to_le_bytes();
+            let offset = element * destination_width;
+            destination[offset..offset + destination_width]
+                .copy_from_slice(&bytes[..destination_width]);
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(destination[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(destination[16..].try_into().expect("high"))
+        } else {
+            0
+        };
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if extract_word {
+        let immediate = cursor.u8(memory)?;
+        let index = usize::from((immediate & 7) * 2);
+        let value = u16::from_le_bytes(
+            state.xmm[usize::from(decoded.reg & 15)].to_le_bytes()[index..index + 2]
+                .try_into()
+                .expect("word"),
+        );
+        let size = if matches!(decoded.operand, Operand::Memory(_)) {
+            2
+        } else {
+            4
+        };
+        write_operand(
+            memory,
+            decoded.operand,
+            size,
+            u64::from(value),
+            state,
+            true,
+        )?;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if extract_byte {
+        let immediate = cursor.u8(memory)?;
+        let index = usize::from(immediate & 15);
+        let value = state.xmm[usize::from(decoded.reg & 15)].to_le_bytes()[index];
+        let size = if matches!(decoded.operand, Operand::Memory(_)) {
+            1
+        } else {
+            4
+        };
+        write_operand(
+            memory,
+            decoded.operand,
+            size,
+            u64::from(value),
+            state,
+            true,
+        )?;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if extract_high_lane {
+        let immediate = cursor.u8(memory)?;
+        let index = usize::from(decoded.reg & 15);
+        let value = if immediate & 1 != 0 {
+            state.ymm_high[index]
+        } else {
+            state.xmm[index]
+        };
+        write_xmm_operand(memory, decoded.operand, state, false, start, value)?;
+        if matches!(decoded.operand, Operand::Register(_)) {
+            let destination = match decoded.operand {
+                Operand::Register(index) => usize::from(index & 15),
+                Operand::Memory(_) => unreachable!(),
+            };
+            state.ymm_high[destination] = 0;
+        }
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if packed_compare {
+        let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+        let right_halves = [low, high];
+        let mut result = [0_u8; 32];
+        for (half, (left, right)) in left_halves.into_iter().zip(right_halves).enumerate() {
+            let left = left.to_le_bytes();
+            let right = right.to_le_bytes();
+            for lane in 0..2 {
+                let base = lane * 8;
+                let a = i64::from_le_bytes(left[base..base + 8].try_into().expect("lane"));
+                let b = i64::from_le_bytes(right[base..base + 8].try_into().expect("lane"));
+                let offset = half * 16 + base;
+                let matches = if second == 0x29 { a == b } else { a > b };
+                result[offset..offset + 8].fill(if matches { 0xff } else { 0 });
+            }
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(result[16..].try_into().expect("high"))
+        } else {
+            0
+        };
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if packed_minmax {
+        let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+        let right_halves = [low, high];
+        let mut result = [0_u8; 32];
+        for (half, (left, right)) in left_halves.into_iter().zip(right_halves).enumerate() {
+            let left = left.to_le_bytes();
+            let right = right.to_le_bytes();
+            for lane in 0..4 {
+                let base = lane * 4;
+                let a = i32::from_le_bytes(left[base..base + 4].try_into().expect("lane"));
+                let b = i32::from_le_bytes(right[base..base + 4].try_into().expect("lane"));
+                let value = if second == 0x39 { a.min(b) } else { a.max(b) };
+                let offset = half * 16 + base;
+                result[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(result[16..].try_into().expect("high"))
+        } else {
+            0
+        };
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if insert_high_lane {
+        let immediate = cursor.u8(memory)?;
+        let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+        let index = usize::from(decoded.reg & 15);
+        if immediate & 1 == 0 {
+            state.xmm[index] = right;
+            state.ymm_high[index] = state.ymm_high[source1];
+        } else {
+            state.xmm[index] = state.xmm[source1];
+            state.ymm_high[index] = right;
+        }
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if insert_word {
+        let immediate = cursor.u8(memory)?;
+        // VPINSRW's second operand is a general-purpose register (or a 16-bit memory slot),
+        // not an XMM register: the low word of EAX/ECX/... is inserted.
+        let source = read_operand(memory, decoded.operand, 2, state, true)? as u16;
+        let mut lanes = state.xmm[source1].to_le_bytes();
+        let offset = usize::from(immediate & 7) * 2;
+        lanes[offset..offset + 2].copy_from_slice(&source.to_le_bytes());
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if vptest {
+        // The tested operands are the ModRM destination and the r/m operand; VEX.vvvv is
+        // reserved (1111b) for PTEST and must not be used as a source.
+        let (right, left) = if l == 0 {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            (right, state.xmm[usize::from(decoded.reg & 15)])
+        } else {
+            let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+            let right = (high << 64) | low;
+            let index = usize::from(decoded.reg & 15);
+            let left = (state.ymm_high[index] << 64) | state.xmm[index];
+            (right, left)
+        };
+        state.rflags &= !(flags::ARITHMETIC);
+        state.rflags |= flags::RESERVED;
+        if left & right == 0 {
+            state.rflags |= flags::ZF;
+        }
+        if left & !right == 0 {
+            state.rflags |= flags::CF;
+        }
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if extract_ps {
+        let immediate = cursor.u8(memory)?;
+        let source = state.xmm[usize::from(decoded.reg & 15)].to_le_bytes();
+        let offset = usize::from(immediate & 3) * 4;
+        let value = u32::from_le_bytes(source[offset..offset + 4].try_into().expect("lane"));
+        match decoded.operand {
+            Operand::Register(index) => state.registers[usize::from(index & 15)] = u64::from(value),
+            Operand::Memory(address) => {
+                memory.write(address, &value.to_le_bytes())?;
+            }
+        }
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if packed_shift_variable {
+        let (count_low, count_high) =
+            read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let value_halves = [state.xmm[source1], state.ymm_high[source1]];
+        let count_halves = [count_low, count_high];
+        let mut result = [0_u8; 32];
+        for (half, (value, count)) in value_halves
+            .into_iter()
+            .zip(count_halves)
+            .enumerate()
+        {
+            let value = value.to_le_bytes();
+            let count = count.to_le_bytes();
+            for lane in 0..4 {
+                let base = lane * 4;
+                let a = u32::from_le_bytes(value[base..base + 4].try_into().expect("lane"));
+                let shift = u32::from_le_bytes(count[base..base + 4].try_into().expect("lane"))
+                    & 31;
+                let shifted = match second {
+                    0x47 => a.wrapping_shl(shift),
+                    0x45 => a.wrapping_shr(shift),
+                    _ => (a as i32).wrapping_shr(shift) as u32,
+                };
+                let offset = half * 16 + base;
+                result[offset..offset + 4].copy_from_slice(&shifted.to_le_bytes());
+            }
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(result[16..].try_into().expect("high"))
+        } else {
+            0
+        };
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if shuffle_words {
+        let immediate = cursor.u8(memory)?;
+        let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let mut result = [0_u8; 32];
+        for (half, source) in [low, high].into_iter().enumerate() {
+            let source = source.to_le_bytes();
+            let base = half * 16;
+            match pp {
+                1 => {
+                    for lane in 0..4 {
+                        let selected = usize::from((immediate >> (lane * 2)) & 3);
+                        let offset = selected * 4;
+                        result[base + lane * 4..base + lane * 4 + 4]
+                            .copy_from_slice(&source[offset..offset + 4]);
+                    }
+                }
+                2 | 3 => {
+                    let first = if pp == 3 { 0 } else { 4 };
+                    result[base..base + 16].copy_from_slice(&source);
+                    for lane in 0..4 {
+                        let selected = usize::from((immediate >> (lane * 2)) & 3);
+                        let offset = (first + selected) * 2;
+                        let destination = base + (first + lane) * 2;
+                        result[destination..destination + 2]
+                            .copy_from_slice(&source[offset..offset + 2]);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(result[16..].try_into().expect("high"))
+        } else {
+            0
+        };
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if shuffle_bytes {
+        let (mask_low, mask_high) =
+            read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let value_halves = [state.xmm[source1], state.ymm_high[source1]];
+        let mask_halves = [mask_low, mask_high];
+        let mut result = [0_u8; 32];
+        for (half, (value, mask)) in value_halves
+            .into_iter()
+            .zip(mask_halves)
+            .enumerate()
+        {
+            let value = value.to_le_bytes();
+            let mask = mask.to_le_bytes();
+            for lane in 0..16 {
+                result[half * 16 + lane] = if mask[lane] & 0x80 != 0 {
+                    0
+                } else {
+                    value[usize::from(mask[lane] & 15)]
+                };
+            }
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(result[16..].try_into().expect("high"))
+        } else {
+            0
+        };
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if move_duplicate_double {
+        let value = read_operand(memory, decoded.operand, 8, state, true)?;
+        let low = u128::from(value);
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = low | (low << 64);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if move_duplicate_float {
+        let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let mut result = [0_u8; 32];
+        for (half, source) in [low, high].into_iter().enumerate() {
+            let source = source.to_le_bytes();
+            for lane in 0..4 {
+                let selected = if second == 0x16 {
+                    lane | 1
+                } else {
+                    lane & !1
+                };
+                let offset = half * 16 + lane * 4;
+                result[offset..offset + 4]
+                    .copy_from_slice(&source[selected * 4..selected * 4 + 4]);
+            }
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(result[16..].try_into().expect("high"))
+        } else {
+            0
+        };
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if masked_move {
+        let lane_width: usize = if w { 8 } else { 4 };
+        let mask_halves = [state.xmm[source1], state.ymm_high[source1]];
+        let index = usize::from(decoded.reg & 15);
+        let data_halves = [state.xmm[index], state.ymm_high[index]];
+        let destination = match decoded.operand {
+            Operand::Memory(address) => address,
+            Operand::Register(_) => {
+                return Err(CpuError::Unsupported {
+                    rip: start,
+                    opcode: second,
+                })
+            }
+        };
+        if matches!(second, 0x2e | 0x8e) {
+            let mut offset = 0_usize;
+            let halves = if l != 0 { 2 } else { 1 };
+            for (mask, data) in mask_halves.into_iter().zip(data_halves).take(halves) {
+                let mask = mask.to_le_bytes();
+                let data = data.to_le_bytes();
+                for lane in (0..16).step_by(lane_width) {
+                    if lane_width == 8 {
+                        if mask[lane + 7] & 0x80 != 0 {
+                            memory.write(
+                                destination.wrapping_add((offset + lane) as u64),
+                                &data[lane..lane + 8],
+                            )?;
+                        }
+                    } else if mask[lane + 3] & 0x80 != 0 {
+                        memory.write(
+                            destination.wrapping_add((offset + lane) as u64),
+                            &data[lane..lane + 4],
+                        )?;
+                    }
+                }
+                offset += 16;
+            }
+        } else {
+            let mut bytes = [0_u8; 32];
+            if l != 0 {
+                memory.read(destination, &mut bytes)?;
+            } else {
+                memory.read(destination, &mut bytes[..16])?;
+            }
+            let mut result = [0_u8; 32];
+            for (half, mask) in mask_halves.into_iter().enumerate() {
+                let mask = mask.to_le_bytes();
+                for lane in (0..16).step_by(lane_width) {
+                    let offset = half * 16 + lane;
+                    let set = if lane_width == 8 {
+                        mask[lane + 7] & 0x80 != 0
+                    } else {
+                        mask[lane + 3] & 0x80 != 0
+                    };
+                    if set {
+                        result[offset..offset + lane_width]
+                            .copy_from_slice(&bytes[offset..offset + lane_width]);
+                    }
+                }
+            }
+            state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+            state.ymm_high[index] = if l != 0 {
+                u128::from_le_bytes(result[16..].try_into().expect("high"))
+            } else {
+                0
+            };
+        }
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if convert_half {
+        let immediate = cursor.u8(memory)?;
+        let mode = immediate & 3;
+        let source_index = usize::from(decoded.reg & 15);
+        let sources = [state.xmm[source_index], state.ymm_high[source_index]];
+        let count = if l != 0 { 8 } else { 4 };
+        let mut output = [0_u8; 16];
+        for lane in 0..count {
+            let half = lane / 4;
+            let within = lane % 4;
+            let value = f32::from_le_bytes(
+                sources[half].to_le_bytes()[within * 4..within * 4 + 4]
+                    .try_into()
+                    .expect("lane"),
+            );
+            output[lane * 2..lane * 2 + 2]
+                .copy_from_slice(&f32_to_f16(value, mode).to_le_bytes());
+        }
+        match decoded.operand {
+            Operand::Memory(address) => memory.write(address, &output[..count * 2])?,
+            Operand::Register(index) => {
+                let index = usize::from(index & 15);
+                let mut bytes = [0_u8; 16];
+                bytes[..count * 2].copy_from_slice(&output[..count * 2]);
+                state.xmm[index] = u128::from_le_bytes(bytes);
+                state.ymm_high[index] = 0;
+            }
+        }
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if sign_packed && l == 0 {
+        let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+        let signs = state.xmm[source1].to_le_bytes();
+        let values = source2.to_le_bytes();
+        let mut lanes = [0_u8; 16];
+        for lane in 0..16 {
+            lanes[lane] = match signs[lane] as i8 {
+                sign if sign < 0 => (values[lane] as i8).wrapping_neg() as u8,
+                0 => 0,
+                _ => values[lane],
+            };
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if vector_shift_imm {
+        let immediate = cursor.u8(memory)?;
+        let (source_low, source_high) =
+            read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let operation = decoded.reg;
+        let lane_width = match second {
+            0x71 => 2,
+            0x72 => 4,
+            _ => 8,
+        };
+        let count = u32::from(immediate) & (lane_width * 8 - 1);
+        let bytes = if l != 0 { 32 } else { 16 };
+        let mut lanes = [0_u8; 32];
+        for lane in 0..(bytes / lane_width as usize) {
+            let base = lane * lane_width as usize;
+            let source = if base < 16 { source_low } else { source_high };
+            let lane_base = base % 16;
+            let bits = if lane_width == 2 {
+                u64::from(u16::from_le_bytes(
+                    source.to_le_bytes()[lane_base..lane_base + 2]
+                        .try_into()
+                        .expect("lane"),
+                ))
+            } else if lane_width == 4 {
+                u32::from_le_bytes(
+                    source.to_le_bytes()[lane_base..lane_base + 4]
+                        .try_into()
+                        .expect("lane"),
+                )
+                    as u64
+            } else {
+                u64::from_le_bytes(
+                    source.to_le_bytes()[lane_base..lane_base + 8]
+                        .try_into()
+                        .expect("lane"),
+                )
+            };
+            let shifted = match operation {
+                2 => {
+                    if lane_width == 2 {
+                        u64::from((bits as u16).wrapping_shr(count))
+                    } else if lane_width == 4 {
+                        u64::from((bits as u32).wrapping_shr(count))
+                    } else {
+                        bits.wrapping_shr(count)
+                    }
+                }
+                4 => {
+                    if lane_width == 2 {
+                        (bits as u16 as i16).wrapping_shr(count) as u16 as u64
+                    } else if lane_width == 4 {
+                        (bits as u32 as i32).wrapping_shr(count) as u32 as u64
+                    } else {
+                        (bits as i64).wrapping_shr(count) as u64
+                    }
+                }
+                _ => {
+                    if lane_width == 2 {
+                        u64::from((bits as u16).wrapping_shl(count))
+                    } else if lane_width == 4 {
+                        u64::from((bits as u32).wrapping_shl(count))
+                    } else {
+                        bits.wrapping_shl(count)
+                    }
+                }
+            };
+            let bytes = shifted.to_le_bytes();
+            lanes[base..base + lane_width as usize]
+                .copy_from_slice(&bytes[..lane_width as usize]);
+        }
+        state.xmm[source1] = u128::from_le_bytes(lanes[..16].try_into().expect("low"));
+        state.ymm_high[source1] = if l != 0 {
+            u128::from_le_bytes(lanes[16..].try_into().expect("high"))
+        } else {
+            0
+        };
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if bmi2_shift {
+        let size: u8 = if w { 8 } else { 4 };
+        let source = read_operand(memory, decoded.operand, size, state, true)?;
+        let count = state.registers[source1] & (u64::from(size) * 8 - 1);
+        let result = if size == 8 {
+            match pp {
+                1 => source.wrapping_shl(count as u32),
+                2 => (source as i64).wrapping_shr(count as u32) as u64,
+                _ => source.wrapping_shr(count as u32),
+            }
+        } else {
+            let value = source as u32;
+            match pp {
+                1 => u64::from(value.wrapping_shl(count as u32)),
+                2 => (value as i32).wrapping_shr(count as u32) as u32 as u64,
+                _ => u64::from(value.wrapping_shr(count as u32)),
+            }
+        };
+        write_register(state, decoded.reg, size, result, true);
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if bextr {
+        let size: u8 = if w { 8 } else { 4 };
+        let source = read_operand(memory, decoded.operand, size, state, true)?;
+        let control = state.registers[source1];
+        let start = control & 0xff;
+        let length = (control >> 8) & 0xff;
+        let bits = u64::from(size) * 8;
+        let result = if start >= bits {
+            0
+        } else {
+            let length = length.min(bits - start);
+            if length >= bits {
+                source >> start
+            } else {
+                (source >> start) & ((1_u64 << length) - 1)
+            }
+        };
+        let width = mask(size);
+        state.registers[usize::from(decoded.reg & 15)] =
+            (state.registers[usize::from(decoded.reg & 15)] & !width) | (result & width);
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if bzhi {
+        let size: u8 = if w { 8 } else { 4 };
+        let source = read_operand(memory, decoded.operand, size, state, true)?;
+        let index = state.registers[source1] & 0xff;
+        let bits = u64::from(size) * 8;
+        let result = if index >= bits {
+            source & mask(size)
+        } else {
+            source & ((1_u64 << index) - 1)
+        };
+        let width = mask(size);
+        state.registers[usize::from(decoded.reg & 15)] =
+            (state.registers[usize::from(decoded.reg & 15)] & !width) | (result & width);
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if compare_float {
+        let immediate = cursor.u8(memory)?;
+        let predicate = immediate & 7;
+        let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+        let left = state.xmm[source1];
+        let lanes_count = if pp == 2 { 1 } else { 4 };
+        let mut lanes = [0_u8; 16];
+        for lane in 0..lanes_count {
+            let base = lane * 4;
+            let a = f32::from_le_bytes(
+                left.to_le_bytes()[base..base + 4]
+                    .try_into()
+                    .expect("lane"),
+            );
+            let b = f32::from_le_bytes(
+                right.to_le_bytes()[base..base + 4]
+                    .try_into()
+                    .expect("lane"),
+            );
+            let result = match predicate {
+                0 => a == b,
+                1 => a < b,
+                2 => a <= b,
+                3 => a.is_nan() || b.is_nan(),
+                4 => a != b || a.is_nan() || b.is_nan(),
+                5 => !matches!(a.partial_cmp(&b), Some(std::cmp::Ordering::Less)),
+                6 => !matches!(
+                    a.partial_cmp(&b),
+                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                ),
+                _ => !a.is_nan() && !b.is_nan(),
+            };
+            let bits = if result { u32::MAX } else { 0 };
+            lanes[base..base + 4].copy_from_slice(&bits.to_le_bytes());
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if scalar_fma {
+        let index = usize::from(decoded.reg & 15);
+        if w {
+            let source2 = read_operand(memory, decoded.operand, 8, state, true)?;
+            let a = f64::from_bits(state.xmm[source1] as u64);
+            let b = f64::from_bits(source2);
+            let c = f64::from_bits(state.xmm[index] as u64);
+            let (left, right, addend) = if second < 0xa0 {
+                (c, b, a)
+            } else if second < 0xb0 {
+                (a, c, b)
+            } else {
+                (a, b, c)
+            };
+            let product = left * right;
+            let result = match second & 0x0f {
+                0x09 => product + addend,
+                0x0b => product - addend,
+                0x0d => -product + addend,
+                _ => -product - addend,
+            };
+            let upper = state.xmm[source1] & !u128::from(u64::MAX);
+            state.xmm[index] = upper | u128::from(result.to_bits());
+        } else {
+            let source2 = read_operand(memory, decoded.operand, 4, state, true)?;
+            let a = f32::from_bits(state.xmm[source1] as u32);
+            let b = f32::from_bits(source2 as u32);
+            let c = f32::from_bits(state.xmm[index] as u32);
+            let (left, right, addend) = if second < 0xa0 {
+                (c, b, a)
+            } else if second < 0xb0 {
+                (a, c, b)
+            } else {
+                (a, b, c)
+            };
+            let product = left * right;
+            let result = match second & 0x0f {
+                0x09 => product + addend,
+                0x0b => product - addend,
+                0x0d => -product + addend,
+                _ => -product - addend,
+            };
+            let upper = state.xmm[source1] & !u128::from(u32::MAX);
+            state.xmm[index] = upper | u128::from(result.to_bits());
+        }
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if broadcast128 {
+        let value = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = value;
+        state.ymm_high[index] = value;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if fma {
+        let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+        let left = state.xmm[source1];
+        let destination = state.xmm[usize::from(decoded.reg & 15)];
+        let width: usize = if w { 8 } else { 4 };
+        let mut lanes = [0_u8; 16];
+        for lane in 0..(16 / width) {
+            let base = lane * width;
+            let (product_left, product_right, addend) = if second < 0xa0 {
+                (destination, right, left)
+            } else if second < 0xb0 {
+                (left, destination, right)
+            } else {
+                (left, right, destination)
+            };
+            if width == 8 {
+                let a = f64::from_le_bytes(
+                    product_left.to_le_bytes()[base..base + 8]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let b = f64::from_le_bytes(
+                    product_right.to_le_bytes()[base..base + 8]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let c = f64::from_le_bytes(
+                    addend.to_le_bytes()[base..base + 8]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let result = match second & 0x0f {
+                    0x08 => a * b + c,
+                    0x0a => a * b - c,
+                    0x0c => -(a * b) + c,
+                    _ => -(a * b) - c,
+                };
+                lanes[base..base + 8].copy_from_slice(&result.to_le_bytes());
+            } else {
+                let a = f32::from_le_bytes(
+                    product_left.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let b = f32::from_le_bytes(
+                    product_right.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let c = f32::from_le_bytes(
+                    addend.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let result = match second & 0x0f {
+                    0x08 => a * b + c,
+                    0x0a => a * b - c,
+                    0x0c => -(a * b) + c,
+                    _ => -(a * b) - c,
+                };
+                lanes[base..base + 4].copy_from_slice(&result.to_le_bytes());
+            }
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if shuffle {
+        let immediate = cursor.u8(memory)?;
+        let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+        let left = state.xmm[source1];
+        let left = left.to_le_bytes();
+        let right = right.to_le_bytes();
+        let mut lanes = [0_u8; 16];
+        for lane in 0..4 {
+            let selector = (immediate >> (lane * 2)) & 3;
+            let source = if lane < 2 { &left } else { &right };
+            let base = usize::from(selector) * 4;
+            lanes[lane * 4..lane * 4 + 4].copy_from_slice(&source[base..base + 4]);
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if fma_wide {
+        let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+        let right_halves = [low, high];
+        let destination_index = usize::from(decoded.reg & 15);
+        let destination_halves = [
+            state.xmm[destination_index],
+            state.ymm_high[destination_index],
+        ];
+        let width: usize = if w { 8 } else { 4 };
+        let mut result = [0_u8; 32];
+        for (half, ((left, right), addend)) in left_halves
+            .into_iter()
+            .zip(right_halves)
+            .zip(destination_halves)
+            .enumerate()
+        {
+            let left = left.to_le_bytes();
+            let right = right.to_le_bytes();
+            let addend = addend.to_le_bytes();
+            for lane in 0..(16 / width) {
+                let base = lane * width;
+            let (product_left, product_right, addend_value) = if second < 0xa0 {
+                (addend, right, left)
+                } else if second < 0xb0 {
+                (left, addend, right)
+                } else {
+                (left, right, addend)
+                };
+                let mut bytes = [0_u8; 8];
+                if width == 8 {
+                    let a = f64::from_le_bytes(
+                        product_left[base..base + 8].try_into().expect("lane"),
+                    );
+                    let b = f64::from_le_bytes(
+                        product_right[base..base + 8].try_into().expect("lane"),
+                    );
+                    let c = f64::from_le_bytes(
+                        addend_value[base..base + 8].try_into().expect("lane"),
+                    );
+                    let value = match second & 0x0f {
+                        0x08 => a * b + c,
+                        0x0a => a * b - c,
+                        0x0c => -(a * b) + c,
+                        _ => -(a * b) - c,
+                    };
+                    bytes = value.to_le_bytes();
+                } else {
+                    let a = f32::from_le_bytes(
+                        product_left[base..base + 4].try_into().expect("lane"),
+                    );
+                    let b = f32::from_le_bytes(
+                        product_right[base..base + 4].try_into().expect("lane"),
+                    );
+                    let c = f32::from_le_bytes(
+                        addend_value[base..base + 4].try_into().expect("lane"),
+                    );
+                    let value = match second & 0x0f {
+                        0x08 => a * b + c,
+                        0x0a => a * b - c,
+                        0x0c => -(a * b) + c,
+                        _ => -(a * b) - c,
+                    };
+                    bytes[..4].copy_from_slice(&value.to_le_bytes());
+                }
+                let offset = half * 16 + base;
+                result[offset..offset + width].copy_from_slice(&bytes[..width]);
+            }
+        }
+        state.xmm[destination_index] =
+            u128::from_le_bytes(result[..16].try_into().expect("low"));
+        state.ymm_high[destination_index] =
+            u128::from_le_bytes(result[16..].try_into().expect("high"));
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if shuffle_double {
+        let immediate = cursor.u8(memory)?;
+        let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+        let left = state.xmm[source1];
+        let left_low = left as u64;
+        let left_high = (left >> 64) as u64;
+        let right_low = right as u64;
+        let right_high = (right >> 64) as u64;
+        let low = if immediate & 1 == 0 { left_low } else { left_high };
+        let high = if immediate & 2 == 0 { right_low } else { right_high };
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from(low) | (u128::from(high) << 64);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if blend {
+        let immediate = cursor.u8(memory)?;
+        let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+        let left = state.xmm[source1];
+        let mut lanes = [0_u8; 16];
+        for lane in 0..4 {
+            let source = if immediate & (1 << lane) != 0 {
+                right
+            } else {
+                left
+            };
+            let base = lane * 4;
+            lanes[base..base + 4].copy_from_slice(&source.to_le_bytes()[base..base + 4]);
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if round_float {
+        let immediate = cursor.u8(memory)?;
+        let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+        let mut lanes = [0_u8; 16];
+        for lane in 0..4 {
+            let base = lane * 4;
+            let value = f32::from_le_bytes(
+                source.to_le_bytes()[base..base + 4]
+                    .try_into()
+                    .expect("lane"),
+            );
+            let rounded = match immediate & 3 {
+                1 => value.floor(),
+                2 => value.ceil(),
+                3 => value.trunc(),
+                _ => value.round_ties_even(),
+            };
+            lanes[base..base + 4].copy_from_slice(&rounded.to_le_bytes());
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if insert_float {
+        let immediate = cursor.u8(memory)?;
+        let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+        let mut lanes = state.xmm[source1].to_le_bytes();
+        let source_lane = usize::from((immediate >> 6) & 3) * 4;
+        let destination_lane = usize::from((immediate >> 4) & 3) * 4;
+        lanes[destination_lane..destination_lane + 4]
+            .copy_from_slice(&source2.to_le_bytes()[source_lane..source_lane + 4]);
+        for lane in 0..4 {
+            if immediate & (1 << lane) != 0 {
+                lanes[lane * 4..lane * 4 + 4].fill(0);
+            }
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if blendv {
+        let immediate = cursor.u8(memory)?;
+        let mask_index = usize::from((immediate >> 4) & 15);
+        let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+        let left = state.xmm[source1];
+        let mask = state.xmm[mask_index];
+        let mut lanes = [0_u8; 16];
+        for lane in 0..4 {
+            let base = lane * 4;
+            let source = if mask.to_le_bytes()[base + 3] & 0x80 != 0 {
+                right
+            } else {
+                left
+            };
+            lanes[base..base + 4].copy_from_slice(&source.to_le_bytes()[base..base + 4]);
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if rorx {
+        let immediate = cursor.u8(memory)?;
+        let size: u8 = if w { 8 } else { 4 };
+        let source = read_operand(memory, decoded.operand, size, state, true)?;
+        let bits = u32::from(size) * 8;
+        let count = u32::from(immediate) & (bits - 1);
+        let result = if size == 8 {
+            source.rotate_right(count)
+        } else {
+            u64::from((source as u32).rotate_right(count))
+        };
+        write_register(state, decoded.reg, size, result, true);
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if mulx {
+        let source = read_operand(memory, decoded.operand, 8, state, true)?;
+        let left = state.registers[GuestState::RDX];
+        let product = u128::from(left) * u128::from(source);
+        // Intel: low half to the second destination (VEX.vvvv), high half to the first
+        // (ModRM.reg). Writing high last also gives the documented result when both are equal.
+        write_register(state, vvvv, 8, product as u64, true);
+        write_register(state, decoded.reg, 8, (product >> 64) as u64, true);
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if permute_qwords {
+        let immediate = cursor.u8(memory)?;
+        let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let source = [
+            low as u64,
+            (low >> 64) as u64,
+            high as u64,
+            (high >> 64) as u64,
+        ];
+        let mut lanes = [0_u64; 4];
+        for (index, lane) in lanes.iter_mut().enumerate() {
+            *lane = source[usize::from((immediate >> (index * 2)) & 3)];
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from(lanes[0]) | (u128::from(lanes[1]) << 64);
+        state.ymm_high[index] = u128::from(lanes[2]) | (u128::from(lanes[3]) << 64);
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if broadcast {
+        let width = match second {
+            0x78 => 1,
+            0x79 => 2,
+            0x18 | 0x58 => 4,
+            _ => 8,
+        };
+        let mask = if width == 8 {
+            u64::MAX
+        } else {
+            (1_u64 << (width * 8)) - 1
+        };
+        let scalar = match decoded.operand {
+            Operand::Register(index) => (state.xmm[usize::from(index & 15)] as u64) & mask,
+            Operand::Memory(address) => {
+                let mut bytes = [0_u8; 8];
+                memory.read(address, &mut bytes[..width])?;
+                u64::from_le_bytes(bytes) & mask
+            }
+        };
+        let mut lanes = [0_u8; 16];
+        let bytes = scalar.to_le_bytes();
+        for lane in (0..16).step_by(width) {
+            lanes[lane..lane + width].copy_from_slice(&bytes[..width]);
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(lanes)
+        } else {
+            0
+        };
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if bmi1 {
+        let size: u8 = if w { 8 } else { 4 };
+        let source = read_operand(memory, decoded.operand, size, state, true)?;
+        let result = match decoded.reg {
+            1 => source & source.wrapping_sub(1),
+            2 => source ^ source.wrapping_sub(1),
+            3 => source.isolate_lowest_one(),
+            _ => {
+                return Err(CpuError::Unsupported {
+                    rip: start,
+                    opcode: second,
+                })
+            }
+        };
+        write_register(state, vvvv, size, result, true);
+        state.rflags &= !(flags::CF | flags::ZF | flags::OF | flags::SF);
+        if source != 0 {
+            state.rflags |= flags::CF;
+        }
+        if result == 0 {
+            state.rflags |= flags::ZF;
+        }
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if andn {
+        let size: u8 = if w { 8 } else { 4 };
+        let source = read_operand(memory, decoded.operand, size, state, true)?;
+        let result = !state.registers[source1] & source;
+        write_register(state, decoded.reg, size, result, true);
+        state.rflags &= !(flags::CF | flags::OF | flags::SF | flags::ZF);
+        if result == 0 {
+            state.rflags |= flags::ZF;
+        }
+        if result >> (u32::from(size) * 8 - 1) != 0 {
+            state.rflags |= flags::SF;
+        }
+        state.rip = cursor.address;
+        return Ok(());
+    }
     if l != 0 {
         match (second, pp) {
             (0x10, 0) | (0x28, 0) => {
@@ -1793,6 +3467,306 @@ fn execute_vex(
                 state.xmm[index] = state.xmm[source1] ^ low;
                 state.ymm_high[index] = state.ymm_high[source1] ^ high;
             }
+            (0xdb, 1) | (0xdf, 1) | (0xeb, 1) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let index = usize::from(decoded.reg & 15);
+                let (left_low, left_high) = (state.xmm[source1], state.ymm_high[source1]);
+                let (result_low, result_high) = match second {
+                    0xdb => (left_low & low, left_high & high),
+                    0xdf => (!left_low & low, !left_high & high),
+                    _ => (left_low | low, left_high | high),
+                };
+                state.xmm[index] = result_low;
+                state.ymm_high[index] = result_high;
+            }
+            (0x54, 0) | (0x55, 0) | (0x56, 0) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let index = usize::from(decoded.reg & 15);
+                let (left_low, left_high) = (state.xmm[source1], state.ymm_high[source1]);
+                let (result_low, result_high) = match second {
+                    0x54 => (left_low & low, left_high & high),
+                    0x55 => (!left_low & low, !left_high & high),
+                    _ => (left_low | low, left_high | high),
+                };
+                state.xmm[index] = result_low;
+                state.ymm_high[index] = result_high;
+            }
+            (0x51, 0) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let mut result = [0_u8; 32];
+                for (half, source) in [low, high].into_iter().enumerate() {
+                    let source = source.to_le_bytes();
+                    for lane in 0..4 {
+                        let base = half * 16 + lane * 4;
+                        let value = f32::from_le_bytes(
+                            source[lane * 4..lane * 4 + 4].try_into().expect("lane"),
+                        );
+                        result[base..base + 4]
+                            .copy_from_slice(&value.sqrt().to_le_bytes());
+                    }
+                }
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+                state.ymm_high[index] =
+                    u128::from_le_bytes(result[16..].try_into().expect("high"));
+            }
+            (0x53, 0) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let mut result = [0_u8; 32];
+                for (half, source) in [low, high].into_iter().enumerate() {
+                    let source = source.to_le_bytes();
+                    for lane in 0..4 {
+                        let base = half * 16 + lane * 4;
+                        let value = f32::from_le_bytes(
+                            source[lane * 4..lane * 4 + 4].try_into().expect("lane"),
+                        );
+                        result[base..base + 4]
+                            .copy_from_slice(&(1.0 / value).to_le_bytes());
+                    }
+                }
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+                state.ymm_high[index] =
+                    u128::from_le_bytes(result[16..].try_into().expect("high"));
+            }
+            (0x5d, 0) | (0x5f, 0) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+                let right_halves = [low, high];
+                let mut result = [0_u8; 32];
+                for (half, (left, right)) in
+                    left_halves.into_iter().zip(right_halves).enumerate()
+                {
+                    let left = left.to_le_bytes();
+                    let right = right.to_le_bytes();
+                    for lane in 0..4 {
+                        let base = lane * 4;
+                        let a = f32::from_le_bytes(
+                            left[base..base + 4].try_into().expect("lane"),
+                        );
+                        let b = f32::from_le_bytes(
+                            right[base..base + 4].try_into().expect("lane"),
+                        );
+                        let value = if a.is_nan() || b.is_nan() {
+                            b
+                        } else if second == 0x5d {
+                            a.min(b)
+                        } else {
+                            a.max(b)
+                        };
+                        let offset = half * 16 + base;
+                        result[offset..offset + 4]
+                            .copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+                state.ymm_high[index] =
+                    u128::from_le_bytes(result[16..].try_into().expect("high"));
+            }
+            (0xfb, 1) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let index = usize::from(decoded.reg & 15);
+                let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+                let right_halves = [low, high];
+                let mut result = [0_u8; 32];
+                for (half, (left, right)) in
+                    left_halves.into_iter().zip(right_halves).enumerate()
+                {
+                    let left = left.to_le_bytes();
+                    let right = right.to_le_bytes();
+                    for lane in 0..2 {
+                        let base = lane * 8;
+                        let a = u64::from_le_bytes(
+                            left[base..base + 8].try_into().expect("lane"),
+                        );
+                        let b = u64::from_le_bytes(
+                            right[base..base + 8].try_into().expect("lane"),
+                        );
+                        let offset = half * 16 + base;
+                        result[offset..offset + 8]
+                            .copy_from_slice(&a.wrapping_sub(b).to_le_bytes());
+                    }
+                }
+                state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+                state.ymm_high[index] =
+                    u128::from_le_bytes(result[16..].try_into().expect("high"));
+            }
+            (0x6b, 1) | (0x63, 1) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+                let right_halves = [low, high];
+                let mut result = [0_u8; 32];
+                for (half, (left, right)) in
+                    left_halves.into_iter().zip(right_halves).enumerate()
+                {
+                    let left = left.to_le_bytes();
+                    let right = right.to_le_bytes();
+                    if second == 0x6b {
+                        for (side, source) in [left, right].into_iter().enumerate() {
+                            for lane in 0..4 {
+                                let base = lane * 4;
+                                let value = i32::from_le_bytes(
+                                    source[base..base + 4].try_into().expect("lane"),
+                                );
+                                let packed = value
+                                    .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                                    as i16;
+                                let offset = half * 16 + side * 8 + lane * 2;
+                                result[offset..offset + 2]
+                                    .copy_from_slice(&packed.to_le_bytes());
+                            }
+                        }
+                    } else {
+                        for (side, source) in [left, right].into_iter().enumerate() {
+                            for lane in 0..8 {
+                                let base = lane * 2;
+                                let value = i16::from_le_bytes(
+                                    source[base..base + 2].try_into().expect("lane"),
+                                );
+                                let packed = value
+                                    .clamp(i16::from(i8::MIN), i16::from(i8::MAX))
+                                    as i8;
+                                result[half * 16 + side * 8 + lane] = packed as u8;
+                            }
+                        }
+                    }
+                }
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+                state.ymm_high[index] =
+                    u128::from_le_bytes(result[16..].try_into().expect("high"));
+            }
+            (0x6c, 1) | (0x6d, 1) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+                let right_halves = [low, high];
+                let mut result = [0_u8; 32];
+                let offset = if second == 0x6c { 0 } else { 8 };
+                for (half, (left, right)) in
+                    left_halves.into_iter().zip(right_halves).enumerate()
+                {
+                    let left = left.to_le_bytes();
+                    let right = right.to_le_bytes();
+                    let base = half * 16;
+                    result[base..base + 8].copy_from_slice(&left[offset..offset + 8]);
+                    result[base + 8..base + 16]
+                        .copy_from_slice(&right[offset..offset + 8]);
+                }
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+                state.ymm_high[index] =
+                    u128::from_le_bytes(result[16..].try_into().expect("high"));
+            }
+            (0xf8, 1) | (0xf9, 1) | (0xfa, 1) | (0xfc, 1) | (0xfd, 1) | (0xfe, 1) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let lane_width = match second {
+                    0xf8 | 0xfc => 1,
+                    0xf9 | 0xfd => 2,
+                    _ => 4,
+                };
+                let subtract = matches!(second, 0xf8..=0xfa);
+                let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+                let right_halves = [low, high];
+                let mut result = [0_u8; 32];
+                for (half, (left, right)) in
+                    left_halves.into_iter().zip(right_halves).enumerate()
+                {
+                    let left = left.to_le_bytes();
+                    let right = right.to_le_bytes();
+                    for lane in 0..(16 / lane_width) {
+                        let base = lane * lane_width;
+                        let a = match lane_width {
+                            1 => u32::from(left[base]),
+                            2 => u32::from(u16::from_le_bytes(
+                                left[base..base + 2].try_into().expect("lane"),
+                            )),
+                            _ => u32::from_le_bytes(
+                                left[base..base + 4].try_into().expect("lane"),
+                            ),
+                        };
+                        let b = match lane_width {
+                            1 => u32::from(right[base]),
+                            2 => u32::from(u16::from_le_bytes(
+                                right[base..base + 2].try_into().expect("lane"),
+                            )),
+                            _ => u32::from_le_bytes(
+                                right[base..base + 4].try_into().expect("lane"),
+                            ),
+                        };
+                        let mask = if lane_width == 4 {
+                            u32::MAX
+                        } else {
+                            (1_u32 << (lane_width * 8)) - 1
+                        };
+                        let value = if subtract {
+                            a.wrapping_sub(b) & mask
+                        } else {
+                            a.wrapping_add(b) & mask
+                        };
+                        let offset = half * 16 + base;
+                        result[offset..offset + lane_width]
+                            .copy_from_slice(&value.to_le_bytes()[..lane_width]);
+                    }
+                }
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = u128::from_le_bytes(result[..16].try_into().expect("low"));
+                state.ymm_high[index] =
+                    u128::from_le_bytes(result[16..].try_into().expect("high"));
+            }
+            (0x74, 1) | (0x75, 1) | (0x76, 1) | (0x64, 1) | (0x65, 1) | (0x66, 1) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let lane_width = match second {
+                    0x74 | 0x64 => 1,
+                    0x75 | 0x65 => 2,
+                    _ => 4,
+                };
+                let compares = second >= 0x70;
+                let mut lanes = [0_u8; 32];
+                for (half, (left, right)) in
+                    [(state.xmm[source1], low), (state.ymm_high[source1], high)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    let left = left.to_le_bytes();
+                    let right = right.to_le_bytes();
+                    for lane in 0..(16 / lane_width) {
+                        let base = half * 16 + lane * lane_width;
+                        let matches = match lane_width {
+                            1 => {
+                                if compares {
+                                    left[lane] == right[lane]
+                                } else {
+                                    (left[lane] as i8) > (right[lane] as i8)
+                                }
+                            }
+                            2 => {
+                                let a = i16::from_le_bytes(
+                                    left[lane * 2..lane * 2 + 2].try_into().expect("lane"),
+                                );
+                                let b = i16::from_le_bytes(
+                                    right[lane * 2..lane * 2 + 2].try_into().expect("lane"),
+                                );
+                                if compares { a == b } else { a > b }
+                            }
+                            _ => {
+                                let a = i32::from_le_bytes(
+                                    left[lane * 4..lane * 4 + 4].try_into().expect("lane"),
+                                );
+                                let b = i32::from_le_bytes(
+                                    right[lane * 4..lane * 4 + 4].try_into().expect("lane"),
+                                );
+                                if compares { a == b } else { a > b }
+                            }
+                        };
+                        lanes[base..base + lane_width]
+                            .fill(if matches { 0xff } else { 0 });
+                    }
+                }
+                let index = usize::from(decoded.reg & 15);
+                state.xmm[index] = u128::from_le_bytes(lanes[..16].try_into().expect("low"));
+                state.ymm_high[index] = u128::from_le_bytes(lanes[16..].try_into().expect("high"));
+            }
             (0x58, 0) => {
                 let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
                 let left_low = state.xmm[source1];
@@ -1819,6 +3793,36 @@ fn execute_vex(
                 let index = usize::from(decoded.reg & 15);
                 state.xmm[index] = u128::from_le_bytes(lanes[..16].try_into().expect("low"));
                 state.ymm_high[index] = u128::from_le_bytes(lanes[16..].try_into().expect("high"));
+            }
+            (0xd4, 1) => {
+                let (low, high) = read_ymm_operand(memory, decoded.operand, state, false, start)?;
+                let index = usize::from(decoded.reg & 15);
+                let mut lanes = [0_u8; 32];
+                let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+                let right_halves = [low, high];
+                for (half_index, (half, right)) in
+                    left_halves.into_iter().zip(right_halves).enumerate()
+                {
+                    for lane in 0..2 {
+                        let base = lane * 8;
+                        let a = u64::from_le_bytes(
+                            half.to_le_bytes()[base..base + 8]
+                                .try_into()
+                                .expect("lane"),
+                        );
+                        let b = u64::from_le_bytes(
+                            right.to_le_bytes()[base..base + 8]
+                                .try_into()
+                                .expect("lane"),
+                        );
+                        let offset = half_index * 16 + base;
+                        lanes[offset..offset + 8]
+                            .copy_from_slice(&a.wrapping_add(b).to_le_bytes());
+                    }
+                }
+                state.xmm[index] = u128::from_le_bytes(lanes[..16].try_into().expect("low"));
+                state.ymm_high[index] =
+                    u128::from_le_bytes(lanes[16..].try_into().expect("high"));
             }
             _ => {
                 return Err(CpuError::Unsupported {
@@ -1849,6 +3853,482 @@ fn execute_vex(
             let value = state.xmm[usize::from(decoded.reg & 15)];
             write_xmm_operand(memory, decoded.operand, state, false, start, value)?;
         }
+        (0x16, 0) => {
+            let high = match decoded.operand {
+                Operand::Register(index) => state.xmm[usize::from(index & 15)] as u64,
+                Operand::Memory(address) => {
+                    let mut bytes = [0_u8; 8];
+                    memory.read(address, &mut bytes)?;
+                    u64::from_le_bytes(bytes)
+                }
+            };
+            let low = state.xmm[source1] as u64;
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from(low) | (u128::from(high) << 64);
+            state.ymm_high[index] = 0;
+        }
+        (0x14, 0) | (0x14, 1) | (0x15, 0) | (0x15, 1) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let left = left.to_le_bytes();
+            let right = right.to_le_bytes();
+            let mut lanes = [0_u8; 16];
+            if pp == 1 {
+                let source_left = if second == 0x14 { 0 } else { 8 };
+                lanes[..8].copy_from_slice(&left[source_left..source_left + 8]);
+                lanes[8..].copy_from_slice(&right[source_left..source_left + 8]);
+            } else {
+                let source_left = if second == 0x14 { 0 } else { 8 };
+                lanes[..4].copy_from_slice(&left[source_left..source_left + 4]);
+                lanes[4..8].copy_from_slice(&right[source_left..source_left + 4]);
+                lanes[8..12].copy_from_slice(&left[source_left + 4..source_left + 8]);
+                lanes[12..].copy_from_slice(&right[source_left + 4..source_left + 8]);
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x13, 0) => {
+            let value = state.xmm[usize::from(decoded.reg & 15)] as u64;
+            match decoded.operand {
+                Operand::Register(index) => {
+                    let slot = &mut state.xmm[usize::from(index & 15)];
+                    *slot = (*slot & !u128::from(u64::MAX)) | u128::from(value);
+                }
+                Operand::Memory(address) => memory.write(address, &value.to_le_bytes())?,
+            }
+        }
+        (0x10, 2) | (0x10, 3) => {
+            let width = if pp == 2 { 4 } else { 8 };
+            let scalar = match decoded.operand {
+                Operand::Register(index) => state.xmm[usize::from(index & 15)] as u64,
+                Operand::Memory(address) => {
+                    let mut bytes = [0_u8; 8];
+                    memory.read(address, &mut bytes[..width])?;
+                    u64::from_le_bytes(bytes)
+                }
+            };
+            let mask = if width == 4 { 0xffff_ffff } else { u64::MAX };
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from(scalar & mask);
+            state.ymm_high[index] = 0;
+        }
+        (0x11, 2) | (0x11, 3) => {
+            let width = if pp == 2 { 4 } else { 8 };
+            let value = state.xmm[usize::from(decoded.reg & 15)] as u64;
+            let bytes = value.to_le_bytes();
+            match decoded.operand {
+                Operand::Register(index) => {
+                    let slot = &mut state.xmm[usize::from(index & 15)];
+                    let mask = if width == 4 { 0xffff_ffff_u128 } else { u64::MAX as u128 };
+                    *slot = (*slot & !mask) | (u128::from(value) & mask);
+                }
+                Operand::Memory(address) => memory.write(address, &bytes[..width])?,
+            }
+        }
+        (0x2a, 2) | (0x2a, 3) => {
+            let source = read_operand(
+                memory,
+                decoded.operand,
+                if w { 8 } else { 4 },
+                state,
+                true,
+            )?;
+            let upper = state.xmm[source1] & !u128::from(u64::MAX);
+            let value = if pp == 2 {
+                u128::from((source as i64 as f32).to_bits())
+            } else {
+                u128::from((source as i64 as f64).to_bits())
+            };
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = upper | value;
+            state.ymm_high[index] = 0;
+        }
+        (0x2c, 2) | (0x2c, 3) => {
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let value = if pp == 2 {
+                f32::from_bits(source as u32) as i64
+            } else {
+                f64::from_bits(source as u64) as i64
+            };
+            let width: u8 = if w { 8 } else { 4 };
+            write_register(state, decoded.reg, width, value as u64, true);
+        }
+        (0x58, 2) | (0x58, 3) | (0x59, 2) | (0x59, 3) | (0x5c, 2) | (0x5c, 3)
+        | (0x5e, 2) | (0x5e, 3) => {
+            let width = if pp == 2 { 4 } else { 8 };
+            let right = match decoded.operand {
+                Operand::Register(index) => state.xmm[usize::from(index & 15)] as u64,
+                Operand::Memory(address) => {
+                    let mut bytes = [0_u8; 8];
+                    memory.read(address, &mut bytes[..width])?;
+                    u64::from_le_bytes(bytes)
+                }
+            };
+            let upper = state.xmm[source1] & !u128::from(u64::MAX);
+            let value = if width == 4 {
+                let left = f32::from_bits(state.xmm[source1] as u32);
+                let right = f32::from_bits(right as u32);
+                let result = match second {
+                    0x58 => left + right,
+                    0x59 => left * right,
+                    0x5c => left - right,
+                    _ => left / right,
+                };
+                u128::from(result.to_bits())
+            } else {
+                let left = f64::from_bits(state.xmm[source1] as u64);
+                let right = f64::from_bits(right);
+                let result = match second {
+                    0x58 => left + right,
+                    0x59 => left * right,
+                    0x5c => left - right,
+                    _ => left / right,
+                };
+                u128::from(result.to_bits())
+            };
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = upper | value;
+            state.ymm_high[index] = 0;
+        }
+        (0x7c, 3) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let mut lanes = [0_u8; 16];
+            for (half, source) in [left, right].into_iter().enumerate() {
+                for pair in 0..2 {
+                    let base = pair * 8;
+                    let a = f32::from_le_bytes(
+                        source.to_le_bytes()[base..base + 4]
+                            .try_into()
+                            .expect("lane"),
+                    );
+                    let b = f32::from_le_bytes(
+                        source.to_le_bytes()[base + 4..base + 8]
+                            .try_into()
+                            .expect("lane"),
+                    );
+                    let offset = half * 8 + pair * 4;
+                    lanes[offset..offset + 4].copy_from_slice(&(a + b).to_le_bytes());
+                }
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x2e, 0) | (0x2f, 0) => {
+            let left = f32::from_bits(state.xmm[source1] as u32);
+            let right = match decoded.operand {
+                Operand::Register(index) => {
+                    f32::from_bits(state.xmm[usize::from(index & 15)] as u32)
+                }
+                Operand::Memory(address) => {
+                    let mut bytes = [0_u8; 4];
+                    memory.read(address, &mut bytes)?;
+                    f32::from_bits(u32::from_le_bytes(bytes))
+                }
+            };
+            state.rflags &=
+                !(flags::CF | flags::PF | flags::ZF | flags::OF | flags::SF | flags::AF);
+            if left.is_nan() || right.is_nan() {
+                state.rflags |= flags::CF | flags::PF | flags::ZF;
+            } else if left < right {
+                state.rflags |= flags::CF;
+            } else if left == right {
+                state.rflags |= flags::ZF;
+            }
+        }
+        (0x52, 0) => {
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let value = f32::from_le_bytes(
+                    source.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 4].copy_from_slice(&(1.0_f32 / value.sqrt()).to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x53, 0) => {
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let value = f32::from_le_bytes(
+                    source.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 4].copy_from_slice(&(1.0_f32 / value).to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x52, 2) => {
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let index = usize::from(decoded.reg & 15);
+            let value = 1.0_f32 / f32::from_bits(source as u32).sqrt();
+            let upper = state.xmm[source1] & !u128::from(u32::MAX);
+            state.xmm[index] = upper | u128::from(value.to_bits());
+            state.ymm_high[index] = 0;
+        }
+        (0x5b, 2) => {
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let value = f32::from_le_bytes(
+                    source.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let converted = if value.is_nan() {
+                    i32::MIN
+                } else {
+                    value.trunc().clamp(i32::MIN as f32, i32::MAX as f32) as i32
+                };
+                lanes[base..base + 4].copy_from_slice(&converted.to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x5b, 0) => {
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let value = i32::from_le_bytes(
+                    source.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 4].copy_from_slice(&(value as f32).to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0xfe, 1) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let a = u32::from_le_bytes(
+                    left.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let b = u32::from_le_bytes(
+                    right.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 4].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x72, 1) => {
+            let immediate = cursor.u8(memory)?;
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let mut lanes = [0_u8; 16];
+            let count = u32::from(immediate) & 31;
+            for lane in 0..4 {
+                let base = lane * 4;
+                let value = i32::from_le_bytes(
+                    source.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 4].copy_from_slice(&value.wrapping_shr(count).to_le_bytes());
+            }
+            let index = source1;
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x69, 1) | (0x61, 1) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let left = left.to_le_bytes();
+            let right = right.to_le_bytes();
+            let mut lanes = [0_u8; 16];
+            let start = if second == 0x61 { 0 } else { 4 };
+            for index in 0..4 {
+                let lane = (start + index) * 2;
+                lanes[index * 4..index * 4 + 2].copy_from_slice(&left[lane..lane + 2]);
+                lanes[index * 4 + 2..index * 4 + 4]
+                    .copy_from_slice(&right[lane..lane + 2]);
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0xf9, 1) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let mut lanes = [0_u8; 16];
+            for lane in 0..8 {
+                let base = lane * 2;
+                let a = u16::from_le_bytes(
+                    left.to_le_bytes()[base..base + 2]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let b = u16::from_le_bytes(
+                    right.to_le_bytes()[base..base + 2]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 2].copy_from_slice(&a.wrapping_sub(b).to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x6b, 1) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let mut lanes = [0_u8; 16];
+            for (half, source) in [left, right].into_iter().enumerate() {
+                for lane in 0..4 {
+                    let base = lane * 4;
+                    let value = i32::from_le_bytes(
+                        source.to_le_bytes()[base..base + 4]
+                            .try_into()
+                            .expect("lane"),
+                    );
+                    let packed = value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                    let offset = half * 8 + lane * 2;
+                    lanes[offset..offset + 2].copy_from_slice(&packed.to_le_bytes());
+                }
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x63, 1) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let mut lanes = [0_u8; 16];
+            for (half, source) in [left, right].into_iter().enumerate() {
+                for lane in 0..8 {
+                    let base = lane * 2;
+                    let value = i16::from_le_bytes(
+                        source.to_le_bytes()[base..base + 2]
+                            .try_into()
+                            .expect("lane"),
+                    );
+                    let packed = value.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8;
+                    lanes[half * 8 + lane] = packed as u8;
+                }
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x6c, 1) | (0x6d, 1) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let left = left.to_le_bytes();
+            let right = right.to_le_bytes();
+            let offset = if second == 0x6c { 0 } else { 8 };
+            let mut lanes = [0_u8; 16];
+            lanes[..8].copy_from_slice(&left[offset..offset + 8]);
+            lanes[8..].copy_from_slice(&right[offset..offset + 8]);
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0xfb, 1) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1].to_le_bytes();
+            let right = right.to_le_bytes();
+            let mut lanes = [0_u8; 16];
+            for lane in 0..2 {
+                let base = lane * 8;
+                let a = u64::from_le_bytes(left[base..base + 8].try_into().expect("lane"));
+                let b = u64::from_le_bytes(right[base..base + 8].try_into().expect("lane"));
+                lanes[base..base + 8].copy_from_slice(&a.wrapping_sub(b).to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x59, 0) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let a = f32::from_le_bytes(
+                    left.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let b = f32::from_le_bytes(
+                    right.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 4].copy_from_slice(&(a * b).to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x5c, 0) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let a = f32::from_le_bytes(
+                    left.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let b = f32::from_le_bytes(
+                    right.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 4].copy_from_slice(&(a - b).to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x5e, 0) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let a = f32::from_le_bytes(
+                    left.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let b = f32::from_le_bytes(
+                    right.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 4].copy_from_slice(&(a / b).to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
         // vmovdqa / vmovdqu
         (0x6f, 1) | (0x6f, 2) => {
             let aligned = pp == 1;
@@ -1861,12 +4341,251 @@ fn execute_vex(
             let value = state.xmm[usize::from(decoded.reg & 15)];
             write_xmm_operand(memory, decoded.operand, state, aligned, start, value)?;
         }
+        (0x12, 0) => {
+            let low = read_operand(memory, decoded.operand, 8, state, true)?;
+            let index = usize::from(decoded.reg & 15);
+            let upper = state.xmm[source1] & !u128::from(u64::MAX);
+            state.xmm[index] = upper | u128::from(low);
+            state.ymm_high[index] = 0;
+        }
         // vxorps / vxorpd / vpxor: bitwise, so the same implementation is exact for all three.
         (0x57, 0) | (0x57, 1) | (0xef, 1) => {
             let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
             let index = usize::from(decoded.reg & 15);
             state.xmm[index] = state.xmm[source1] ^ source2;
             state.ymm_high[index] = 0;
+        }
+        (0x54, 0) | (0x55, 0) | (0x56, 0) => {
+            let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let index = usize::from(decoded.reg & 15);
+            let left = state.xmm[source1];
+            state.xmm[index] = match second {
+                0x54 => left & source2,
+                0x55 => !left & source2,
+                _ => left | source2,
+            };
+            state.ymm_high[index] = 0;
+        }
+        (0x51, 0) => {
+            let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let value = f32::from_le_bytes(
+                    source2.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 4].copy_from_slice(&value.sqrt().to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x51, 2) => {
+            let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let index = usize::from(decoded.reg & 15);
+            let value = f32::from_bits(source2 as u32).sqrt();
+            let upper = state.xmm[source1] & !u128::from(u32::MAX);
+            state.xmm[index] = upper | u128::from(value.to_bits());
+            state.ymm_high[index] = 0;
+        }
+        (0x5d, 2) | (0x5f, 2) => {
+            let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let a = f32::from_bits(state.xmm[source1] as u32);
+            let b = f32::from_bits(source2 as u32);
+            let value = if a.is_nan() || b.is_nan() {
+                b
+            } else if second == 0x5d {
+                a.min(b)
+            } else {
+                a.max(b)
+            };
+            let index = usize::from(decoded.reg & 15);
+            let upper = state.xmm[index] & !u128::from(u32::MAX);
+            state.xmm[index] = upper | u128::from(value.to_bits());
+            state.ymm_high[index] = 0;
+        }
+        (0x5d, 0) | (0x5f, 0) => {
+            let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let a = f32::from_le_bytes(
+                    left.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let b = f32::from_le_bytes(
+                    right.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let value = if a.is_nan() || b.is_nan() {
+                    b
+                } else if second == 0x5d {
+                    a.min(b)
+                } else {
+                    a.max(b)
+                };
+                lanes[base..base + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x5b, 1) => {
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let mut lanes = [0_u8; 16];
+            for lane in 0..4 {
+                let base = lane * 4;
+                let value = f32::from_le_bytes(
+                    source.to_le_bytes()[base..base + 4]
+                        .try_into()
+                        .expect("lane"),
+                );
+                let converted = if value.is_nan() {
+                    i32::MIN
+                } else {
+                    value.round_ties_even() as i32
+                };
+                lanes[base..base + 4].copy_from_slice(&converted.to_le_bytes());
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x5a, 2) | (0x5a, 3) => {
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let index = usize::from(decoded.reg & 15);
+            let upper = state.xmm[source1] & !u128::from(u32::MAX);
+            if pp == 3 {
+                let value = f64::from_bits(source as u64) as f32;
+                state.xmm[index] = upper | u128::from(value.to_bits());
+            } else {
+                let value = f64::from(f32::from_bits(source as u32));
+                state.xmm[index] = (upper & !u128::from(u64::MAX)) | u128::from(value.to_bits());
+            }
+            state.ymm_high[index] = 0;
+        }
+        (0xdb, 1) | (0xdf, 1) | (0xeb, 1) => {
+            let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let index = usize::from(decoded.reg & 15);
+            let left = state.xmm[source1];
+            state.xmm[index] = match second {
+                0xdb => left & source2,
+                0xdf => !left & source2,
+                _ => left | source2,
+            };
+            state.ymm_high[index] = 0;
+        }
+        (0xf8, 1) | (0xfa, 1) | (0xfc, 1) | (0xfd, 1) => {
+            let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1].to_le_bytes();
+            let right = source2.to_le_bytes();
+            let lane_width = match second {
+                0xf8 | 0xfc => 1,
+                0xf9 | 0xfd => 2,
+                _ => 4,
+            };
+            let subtract = matches!(second, 0xf8..=0xfa);
+            let mut lanes = [0_u8; 16];
+            for lane in (0..16).step_by(lane_width) {
+                let a = u64::from_le_bytes({
+                    let mut value = [0_u8; 8];
+                    value[..lane_width].copy_from_slice(&left[lane..lane + lane_width]);
+                    value
+                });
+                let b = u64::from_le_bytes({
+                    let mut value = [0_u8; 8];
+                    value[..lane_width].copy_from_slice(&right[lane..lane + lane_width]);
+                    value
+                });
+                let width_mask = if lane_width == 8 {
+                    u64::MAX
+                } else {
+                    (1_u64 << (lane_width * 8)) - 1
+                };
+                let result = if subtract {
+                    a.wrapping_sub(b)
+                } else {
+                    a.wrapping_add(b)
+                } & width_mask;
+                lanes[lane..lane + lane_width]
+                    .copy_from_slice(&result.to_le_bytes()[..lane_width]);
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0x37, 1) | (0x64, 1) | (0x65, 1) | (0x66, 1) | (0x67, 1) | (0x74, 1) | (0x75, 1)
+        | (0x76, 1) => {
+            let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1].to_le_bytes();
+            let right = source2.to_le_bytes();
+            let lane_width = match second {
+                0x64 | 0x74 => 1,
+                0x65 | 0x75 => 2,
+                0x66 | 0x76 => 4,
+                _ => 8,
+            };
+            let equality = (0x70..=0x76).contains(&second);
+            let mut lanes = [0_u8; 16];
+            for lane in 0..(16 / lane_width) {
+                let base = lane * lane_width;
+                let matched = match lane_width {
+                    1 => {
+                        if equality {
+                            left[base] == right[base]
+                        } else {
+                            (left[base] as i8) > (right[base] as i8)
+                        }
+                    }
+                    2 => {
+                        let a = i16::from_le_bytes(
+                            left[base..base + 2].try_into().expect("lane"),
+                        );
+                        let b = i16::from_le_bytes(
+                            right[base..base + 2].try_into().expect("lane"),
+                        );
+                        if equality { a == b } else { a > b }
+                    }
+                    4 => {
+                        let a = i32::from_le_bytes(
+                            left[base..base + 4].try_into().expect("lane"),
+                        );
+                        let b = i32::from_le_bytes(
+                            right[base..base + 4].try_into().expect("lane"),
+                        );
+                        if equality { a == b } else { a > b }
+                    }
+                    _ => {
+                        let a = i64::from_le_bytes(
+                            left[base..base + 8].try_into().expect("lane"),
+                        );
+                        let b = i64::from_le_bytes(
+                            right[base..base + 8].try_into().expect("lane"),
+                        );
+                        if equality { a == b } else { a > b }
+                    }
+                };
+                lanes[base..base + lane_width].fill(if matched { 0xff } else { 0 });
+            }
+            let index = usize::from(decoded.reg & 15);
+            state.xmm[index] = u128::from_le_bytes(lanes);
+            state.ymm_high[index] = 0;
+        }
+        (0xd7, 1) => {
+            let source = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let bytes = source.to_le_bytes();
+            let mut mask = 0_u32;
+            for (lane, byte) in bytes.iter().enumerate() {
+                if byte & 0x80 != 0 {
+                    mask |= 1 << lane;
+                }
+            }
+            write_register(state, decoded.reg, 4, u64::from(mask), true);
         }
         (0x58, 0) => {
             let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
@@ -1883,6 +4602,55 @@ fn execute_vex(
                         .expect("lane"),
                 );
                 lanes[base..base + 4].copy_from_slice(&(a + b).to_le_bytes());
+            }
+            state.xmm[usize::from(decoded.reg & 15)] = u128::from_le_bytes(lanes);
+            state.ymm_high[usize::from(decoded.reg & 15)] = 0;
+        }
+        (0x6e, 1) if !w => {
+            let value = read_operand(memory, decoded.operand, 4, state, true)?;
+            state.xmm[usize::from(decoded.reg & 15)] = u128::from(value);
+            state.ymm_high[usize::from(decoded.reg & 15)] = 0;
+        }
+        (0x7e, 2) if !w => {
+            let value = read_operand(memory, decoded.operand, 8, state, true)?;
+            state.xmm[usize::from(decoded.reg & 15)] = u128::from(value);
+            state.ymm_high[usize::from(decoded.reg & 15)] = 0;
+        }
+        (0x7e, 1) if !w => {
+            let value = state.xmm[usize::from(decoded.reg & 15)] as u32;
+            write_operand(memory, decoded.operand, 4, u64::from(value), state, true)?;
+        }
+        (0x6e, 1) | (0x7e, 1) if w => {
+            let value = read_operand(memory, decoded.operand, 8, state, true)?;
+            state.xmm[usize::from(decoded.reg & 15)] = u128::from(value);
+            state.ymm_high[usize::from(decoded.reg & 15)] = 0;
+        }
+        (0xd6, 1) => {
+            let value = state.xmm[usize::from(decoded.reg & 15)] as u64;
+            write_operand(
+                memory,
+                decoded.operand,
+                8,
+                value,
+                state,
+                true,
+            )?;
+        }
+        (0xd4, 1) => {
+            let source2 = read_xmm_operand(memory, decoded.operand, state, false, start)?;
+            let left = state.xmm[source1];
+            let mut lanes = [0_u8; 16];
+            for lane in 0..2 {
+                let base = lane * 8;
+                let a = u64::from_le_bytes(
+                    left.to_le_bytes()[base..base + 8].try_into().expect("lane"),
+                );
+                let b = u64::from_le_bytes(
+                    source2.to_le_bytes()[base..base + 8]
+                        .try_into()
+                        .expect("lane"),
+                );
+                lanes[base..base + 8].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
             }
             state.xmm[usize::from(decoded.reg & 15)] = u128::from_le_bytes(lanes);
             state.ymm_high[usize::from(decoded.reg & 15)] = 0;
@@ -2145,12 +4913,36 @@ fn shift(operation: u8, value: u64, count: u64, size: u8, state: &mut GuestState
     let width = mask(size);
     let bits = bit_count(size);
     let value = value & width;
-    let count = count & 0x3f;
-    state.rflags &= !(flags::CF | flags::OF | flags::ZF | flags::SF | flags::PF);
+    // x86 masks the count to five bits for 8/16/32-bit operands and six for 64-bit; rotates are
+    // then taken modulo the operand width. A zero effective count leaves every flag unchanged.
+    let count = count & if bits == 64 { 0x3f } else { 0x1f };
+    let count = if operation <= 1 {
+        count % u64::from(bits)
+    } else {
+        count
+    };
     if count == 0 {
         return value;
     }
+    if operation <= 1 {
+        // ROL/ROR define only CF (and OF for a count of one); ZF/SF/PF keep their old values.
+        state.rflags &= !(flags::CF | flags::OF);
+    } else {
+        state.rflags &= !(flags::CF | flags::OF | flags::ZF | flags::SF | flags::PF);
+    }
     let (result, carry) = match operation {
+        // ROL: rotate left within the operand width. The last bit rotated into the low bit is
+        // the carry; ROR symmetrically carries the last bit rotated into the high bit.
+        0 => {
+            let result = ((value << count) | (value >> (u64::from(bits) - count))) & width;
+            let carry = result & 1 != 0;
+            (result & width, carry)
+        }
+        1 => {
+            let result = ((value >> count) | (value << (u64::from(bits) - count))) & width;
+            let carry = (result >> (bits - 1)) & 1 != 0;
+            (result & width, carry)
+        }
         // SHL and SAL.
         4 | 6 => {
             let effective = count.min(u64::from(bits) + 1);
@@ -2170,14 +4962,32 @@ fn shift(operation: u8, value: u64, count: u64, size: u8, state: &mut GuestState
             let shift_by = count.min(u64::from(bits) - 1);
             let signed = if bits == 64 {
                 (value as i64) >> shift_by
-            } else {
+            } else if bits == 32 {
                 ((value as u32 as i32) >> shift_by) as i64
+            } else if bits == 16 {
+                ((value as u16 as i16) >> shift_by) as i64
+            } else {
+                ((value as u8 as i8) >> shift_by) as i64
             } as u64;
             let carry = (u128::from(value) >> u128::from(shift_by)) & 1 != 0;
             (signed & width, carry)
         }
         _ => (value, false),
     };
+    if operation <= 1 {
+        if carry {
+            state.rflags |= flags::CF;
+        }
+        if count == 1 {
+            let msb = (result >> (bits - 1)) & 1 != 0;
+            let next = (result >> (bits - 2)) & 1 != 0;
+            let overflow = if operation == 0 { msb ^ carry } else { msb ^ next };
+            if overflow {
+                state.rflags |= flags::OF;
+            }
+        }
+        return result & width;
+    }
     set_flags(state, result & width, width, bits, carry, false);
     state.rflags &= !flags::OF;
     result & width
@@ -2236,11 +5046,44 @@ fn shift_double(
 }
 
 fn multiply(value: u64, size: u8, signed: bool, state: &mut GuestState) -> Result<(), CpuError> {
-    let rip = state.rip;
-    // One-operand MUL/IMUL is only modelled at 32 and 64 bits; the 8/16-bit accumulator forms
-    // write AX and are rejected rather than guessed.
     if size < 4 {
-        return Err(CpuError::Unsupported { rip, opcode: 0xf7 });
+        let width = mask(size);
+        let right = value & width;
+        let left = state.registers[GuestState::RAX] & width;
+        let product = if signed {
+            if size == 1 {
+                (left as u8 as i8 as i16).wrapping_mul(right as u8 as i8 as i16) as u16 as u64
+            } else {
+                (left as u16 as i16 as i32).wrapping_mul(right as u16 as i16 as i32) as u32 as u64
+            }
+        } else {
+            left.wrapping_mul(right)
+        };
+        let high = (product >> bit_count(size)) & width;
+        state.registers[GuestState::RAX] = (state.registers[GuestState::RAX] & !width) | (product & width);
+        if size != 1 {
+            state.registers[GuestState::RDX] =
+                (state.registers[GuestState::RDX] & !width) | high;
+        }
+        if size == 1 {
+            state.registers[GuestState::RAX] =
+                (state.registers[GuestState::RAX] & !0xffff) | (product & 0xffff);
+        }
+        let overflow = if signed {
+            let sign = if product & (1 << (bit_count(size) - 1)) != 0 {
+                width
+            } else {
+                0
+            };
+            high != sign
+        } else {
+            high != 0
+        };
+        state.rflags &= !(flags::CF | flags::OF);
+        if overflow {
+            state.rflags |= flags::CF | flags::OF;
+        }
+        return Ok(());
     }
     let width = mask(size);
     let left = state.registers[GuestState::RAX] & width;
@@ -2274,7 +5117,54 @@ fn multiply(value: u64, size: u8, signed: bool, state: &mut GuestState) -> Resul
 fn divide(value: u64, size: u8, signed: bool, state: &mut GuestState) -> Result<(), CpuError> {
     let rip = state.rip;
     if size < 4 {
-        return Err(CpuError::Unsupported { rip, opcode: 0xf7 });
+        let width = mask(size);
+        let divisor = value & width;
+        if divisor == 0 {
+            return Err(CpuError::DivisionByZero { rip });
+        }
+        let low = state.registers[GuestState::RAX] & width;
+        let high = if size == 1 {
+            0
+        } else {
+            state.registers[GuestState::RDX] & width
+        };
+        let dividend = (high << bit_count(size)) | low;
+        let (quotient, remainder) = if signed {
+            let dividend = if size == 1 {
+                dividend as u16 as i16 as i128
+            } else {
+                dividend as u32 as i32 as i128
+            };
+            let divisor = if size == 1 {
+                divisor as u8 as i8 as i128
+            } else {
+                divisor as u16 as i16 as i128
+            };
+            let quotient = dividend / divisor;
+            let remainder = dividend % divisor;
+            let minimum = -(1_i128 << (bit_count(size) - 1));
+            let maximum = (1_i128 << (bit_count(size) - 1)) - 1;
+            if quotient < minimum || quotient > maximum {
+                return Err(CpuError::DivisionOverflow { rip });
+            }
+            (quotient as u64 & width, remainder as u64 & width)
+        } else {
+            let quotient = dividend / divisor;
+            let remainder = dividend % divisor;
+            if quotient > width {
+                return Err(CpuError::DivisionOverflow { rip });
+            }
+            (quotient, remainder)
+        };
+        if size == 1 {
+            state.registers[GuestState::RAX] = (state.registers[GuestState::RAX] & !0xffff)
+                | (quotient & 0xff)
+                | ((remainder & 0xff) << 8);
+        } else {
+            write_register(state, GuestState::RAX as u8, size, quotient, true);
+            write_register(state, GuestState::RDX as u8, size, remainder, true);
+        }
+        return Ok(());
     }
     let width = mask(size);
     let divisor = value & width;
@@ -2461,6 +5351,26 @@ mod tests {
     }
 
     #[test]
+    fn fs_segment_reads_the_supplied_base() {
+        // mov rax, fs:[0x30]; hlt
+        let code = [0x64, 0x48, 0x8b, 0x04, 0x25, 0x30, 0, 0, 0, 0xf4];
+        let mut image = arcane_loader::load(&synthetic(&code, &[(0x1030, 0x5678)])).expect("load");
+        let mut interpreter = Interpreter::new().with_fs_base(0x1000);
+        let result = interpreter.run(&mut image).expect("run");
+        assert_eq!(result.state.rax(), 0x5678);
+    }
+
+    #[test]
+    fn lea_ignores_the_segment_base() {
+        // lea rax, fs:[0x30]; hlt -- LEA must yield 0x30, not fs_base + 0x30.
+        let code = [0x64, 0x48, 0x8d, 0x04, 0x25, 0x30, 0, 0, 0, 0xf4];
+        let mut image = arcane_loader::load(&synthetic(&code, &[])).expect("load");
+        let mut interpreter = Interpreter::new().with_fs_base(0x1000);
+        let result = interpreter.run(&mut image).expect("run");
+        assert_eq!(result.state.rax(), 0x30);
+    }
+
+    #[test]
     fn lock_cmpxchg_updates_only_on_equality() {
         // mov rax, 1; mov rcx, 2; mov rdx, 0x1100; lock cmpxchg [rdx], rcx;
         // mov rax, [rdx]; hlt
@@ -2535,6 +5445,33 @@ mod tests {
     }
 
     #[test]
+    fn compares_a_rip_relative_dword_with_a_sign_extended_immediate() {
+        // cmp dword ptr [rip+0xf9], -1; jne +6; mov eax, 1; hlt; mov eax, 2; hlt
+        let code = [
+            0x83, 0x3d, 0xf9, 0x00, 0x00, 0x00, 0xff, 0x75, 0x06, 0xb8, 1, 0, 0, 0, 0xf4, 0xb8,
+            2, 0, 0, 0, 0xf4,
+        ];
+        let result = run(&code, &[(0x1100, 0xffff_ffff)]);
+        assert_eq!(result.state.rax(), 1);
+        assert!(result.state.flag(flags::ZF));
+
+        let result = run(&code, &[(0x1100, 0)]);
+        assert_eq!(result.state.rax(), 2);
+        assert!(!result.state.flag(flags::ZF));
+    }
+
+    #[test]
+    fn compares_a_rip_relative_dword_and_sets_zf() {
+        // cmp dword ptr [rip+0xf9], -1; sete al; movzx eax, al; hlt
+        let code = [
+            0x83, 0x3d, 0xf9, 0x00, 0x00, 0x00, 0xff, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xf4,
+        ];
+        let result = run(&code, &[(0x1100, 0xffff_ffff)]);
+        assert_eq!(result.state.rax(), 1);
+        assert!(result.state.flag(flags::ZF));
+    }
+
+    #[test]
     fn conditionally_moves_a_register() {
         // mov eax, 7; xor ecx, ecx; cmp ecx, ecx; cmove eax, ecx; hlt
         let code = [
@@ -2546,6 +5483,59 @@ mod tests {
             0xb8, 7, 0, 0, 0, 0x31, 0xc9, 0x39, 0xc9, 0x0f, 0x45, 0xc1, 0xf4,
         ];
         assert_eq!(run(&code, &[]).state.rax(), 7);
+    }
+
+    #[test]
+    fn movsxd_sign_extends_a_32_bit_source() {
+        // mov rcx, 0xfa6cce53; movsxd rax, ecx; hlt
+        let code = [
+            0x48, 0xb9, 0x53, 0xce, 0x6c, 0xfa, 0, 0, 0, 0, 0x48, 0x63, 0xc1, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 0xffff_ffff_fa6c_ce53);
+
+        // mov ecx, 0x1234; movsxd rax, ecx; hlt
+        let code = [0xb9, 0x34, 0x12, 0, 0, 0x48, 0x63, 0xc1, 0xf4];
+        assert_eq!(run(&code, &[]).state.rax(), 0x1234);
+    }
+
+    #[test]
+    fn a_negative_jump_table_offset_lands_before_the_table() {
+        // mov r14, 0x14667c270; mov ecx, 0xfa6cce53; movsxd rax, ecx;
+        // add rax, r14; hlt. This is the dispatch in the title's initializer.
+        let code = [
+            0x49, 0xbe, 0x70, 0xc2, 0x67, 0x46, 0x01, 0, 0, 0, 0xb9, 0x53, 0xce, 0x6c, 0xfa, 0x48,
+            0x63, 0xc1, 0x4c, 0x01, 0xf0, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 0x140d490c3);
+    }
+
+    #[test]
+    fn lzcnt_counts_the_leading_zeros_of_the_full_operand_width() {
+        // mov rdi, 0x10; lzcnt rax, rdi; hlt
+        let code = [
+            0x48, 0xbf, 0x10, 0, 0, 0, 0, 0, 0, 0, 0xf3, 0x48, 0x0f, 0xbd, 0xc7, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax(), 59);
+        assert!(!result.state.flag(flags::ZF));
+        assert!(!result.state.flag(flags::CF));
+
+        // Zero has 64 leading zeros and sets both CF and ZF.
+        let code = [0x31, 0xff, 0xf3, 0x48, 0x0f, 0xbd, 0xc7, 0xf4];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax(), 64);
+        assert!(!result.state.flag(flags::ZF));
+        assert!(result.state.flag(flags::CF));
+    }
+
+    #[test]
+    fn word_moves_preserve_the_upper_half_of_the_register() {
+        // mov ax, 0x1234; mov [0x1100], ax; xor eax, eax; mov ax, [0x1100]; hlt
+        let code = [
+            0x66, 0xb8, 0x34, 0x12, 0x66, 0x89, 0x04, 0x25, 0x00, 0x11, 0, 0, 0x31, 0xc0, 0x66,
+            0x8b, 0x04, 0x25, 0x00, 0x11, 0, 0, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 0x1234);
     }
 
     #[test]
@@ -2885,26 +5875,18 @@ mod tests {
 
     #[test]
     fn segment_address_and_lock_prefixes_are_rejected_not_ignored() {
-        // fs mov rax, [0x2000] -- the interpreter has no segment model.
-        let error = try_run(
-            &[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0xf4],
-            &[],
-        )
-        .unwrap_err();
-        assert_eq!(
-            error,
-            CpuError::Unsupported {
-                rip: 0x1000,
-                opcode: 0x64
-            }
-        );
         // mov eax, [eax] with a 32-bit address-size override.
         let error = try_run(&[0x67, 0x8b, 0x00, 0xf4], &[]).unwrap_err();
         assert!(matches!(error, CpuError::Unsupported { opcode: 0x67, .. }));
-        // lock add qword ptr [0x2000], 0 -- accepted without atomicity would be a false claim.
+        // The same with an FS prefix first: the address-size override must still be rejected,
+        // not silently dropped because the segment prefix was seen first.
+        let error = try_run(&[0x64, 0x67, 0x8b, 0x00, 0xf4], &[]).unwrap_err();
+        assert!(matches!(error, CpuError::Unsupported { opcode: 0x67, .. }));
+        // lock mov qword ptr [0x2000], rax -- MOV has no atomic form, so the prefix must be
+        // rejected rather than silently ignored.
         let error = try_run(
             &[
-                0xf0, 0x48, 0x83, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0x00, 0xf4,
+                0xf0, 0x48, 0x89, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0xf4,
             ],
             &[],
         )
@@ -2953,5 +5935,247 @@ mod tests {
         assert_eq!(result.state.xmm[0], 0);
         let error = try_run(&[0xc5, 0xfc, 0x59, 0xc0, 0xf4], &[]).unwrap_err();
         assert!(matches!(error, CpuError::Unsupported { opcode: 0x59, .. }));
+    }
+
+    #[test]
+    fn byte_division_uses_ax_and_writes_the_remainder_to_ah() {
+        // mov ax, 0x0014; mov r8b, 4; div r8b; hlt
+        let code = [
+            0x66, 0xb8, 0x14, 0x00, 0x41, 0xb0, 0x04, 0x41, 0xf6, 0xf0, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax() & 0xffff, 0x0005, "AL=5, AH=0");
+    }
+
+    #[test]
+    fn sixteen_bit_test_reads_a_word_immediate_and_sets_zf() {
+        // mov ax, 0x1234; test ax, 0; hlt
+        let code = [
+            0x66, 0xb8, 0x34, 0x12, 0x66, 0xf7, 0xc0, 0x00, 0x00, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert!(result.state.flag(flags::ZF));
+        assert_eq!(result.state.rax() & 0xffff, 0x1234);
+    }
+
+    #[test]
+    fn bzhi_keeps_only_the_low_index_bits() {
+        // mov ecx, 5; mov edx, -1; bzhi edx, edx, ecx; hlt
+        let code = [
+            0xb9, 0x05, 0x00, 0x00, 0x00, 0xba, 0xff, 0xff, 0xff, 0xff, 0xc4, 0xe2, 0x70,
+            0xf5, 0xd2, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.registers[GuestState::RDX], 0x1f);
+    }
+
+    #[test]
+    fn vpinsrw_and_vpextrw_round_trip_one_word_lane() {
+        // vpxor xmm0, xmm0, xmm0; mov eax, 0x1234; vpinsrw xmm0, xmm0, eax, 1;
+        // vpextrw eax, xmm0, 1; hlt
+        let code = [
+            0xc5, 0xf9, 0xef, 0xc0, 0xb8, 0x34, 0x12, 0x00, 0x00, 0xc5, 0xf9, 0xc4, 0xc0,
+            0x01, 0xc4, 0xe3, 0x79, 0x15, 0xc0, 0x01, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax() & 0xffff, 0x1234);
+    }
+
+    #[test]
+    fn scalar_fma_orders_132_213_and_231_distinctly() {
+        // xmm0=2.0, xmm1=3.0, xmm2=4.0 through vmovd, then one FMA form and vmovd back.
+        let setup = [
+            0xb8, 0x00, 0x00, 0x00, 0x40, // mov eax, 2.0
+            0xb9, 0x00, 0x00, 0x40, 0x40, // mov ecx, 3.0
+            0xba, 0x00, 0x00, 0x80, 0x40, // mov edx, 4.0
+            0xc5, 0xf9, 0x6e, 0xc0, // vmovd xmm0, eax
+            0xc5, 0xf9, 0x6e, 0xc9, // vmovd xmm1, ecx
+            0xc5, 0xf9, 0x6e, 0xd2, // vmovd xmm2, edx
+        ];
+        let read_back = [0xc5, 0xf9, 0x7e, 0xc0, 0xf4]; // vmovd eax, xmm0; hlt
+        let cases = [
+            // VFMADD132SS xmm0, xmm1, xmm2 => 2*4 + 3 = 11.0
+            (0x99_u8, 0x4130_0000_u32),
+            // VFMADD213SS xmm0, xmm1, xmm2 => 3*2 + 4 = 10.0
+            (0xa9, 0x4120_0000),
+            // VFMADD231SS xmm0, xmm1, xmm2 => 3*4 + 2 = 14.0
+            (0xb9, 0x4160_0000),
+        ];
+        for (opcode, expected) in cases {
+            let mut code = setup.to_vec();
+            code.extend_from_slice(&[0xc4, 0xe2, 0x71, opcode, 0xc2]);
+            code.extend_from_slice(&read_back);
+            assert_eq!(
+                run(&code, &[]).state.rax() as u32,
+                expected,
+                "opcode 0x{opcode:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn packed_fma_orders_match_the_operand_tuple() {
+        let setup = [
+            0xb8, 0x00, 0x00, 0x00, 0x40, 0xb9, 0x00, 0x00, 0x40, 0x40, 0xba, 0x00, 0x00,
+            0x80, 0x40, 0xc5, 0xf9, 0x6e, 0xc0, 0xc5, 0xf9, 0x6e, 0xc9, 0xc5, 0xf9, 0x6e,
+            0xd2,
+        ];
+        let read_back = [0xc5, 0xf9, 0x7e, 0xc0, 0xf4];
+        let cases = [
+            // 132: dest * rm + vvvv = 2 * 4 + 3 = 11
+            (0x98_u8, 0x4130_0000_u32),
+            // 213: vvvv * dest + rm = 3 * 2 + 4 = 10
+            (0xa8, 0x4120_0000),
+            // 231: vvvv * rm + dest = 3 * 4 + 2 = 14
+            (0xb8, 0x4160_0000),
+        ];
+        for (opcode, expected) in cases {
+            let mut code = setup.to_vec();
+            code.extend_from_slice(&[0xc4, 0xe2, 0x71, opcode, 0xc2]);
+            code.extend_from_slice(&read_back);
+            assert_eq!(
+                run(&code, &[]).state.rax() as u32,
+                expected,
+                "opcode 0x{opcode:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_fma_uses_the_same_operand_tuple() {
+        // Broadcast 2.0/3.0/4.0 into ymm0/1/2, then one 256-bit FMA form.
+        let setup = [
+            0xb8, 0x00, 0x00, 0x00, 0x40, 0xb9, 0x00, 0x00, 0x40, 0x40, 0xba, 0x00, 0x00,
+            0x80, 0x40, 0xc5, 0xf9, 0x6e, 0xc0, 0xc5, 0xf9, 0x6e, 0xc9, 0xc5, 0xf9, 0x6e,
+            0xd2, 0xc4, 0xe2, 0x7d, 0x18, 0xc0, 0xc4, 0xe2, 0x7d, 0x18, 0xc9, 0xc4, 0xe2,
+            0x7d, 0x18, 0xd2,
+        ];
+        let read_back = [0xc5, 0xf9, 0x7e, 0xc0, 0xf4];
+        for (opcode, expected) in [
+            (0x98_u8, 0x4130_0000_u32),
+            (0xa8, 0x4120_0000),
+            (0xb8, 0x4160_0000),
+        ] {
+            let mut code = setup.to_vec();
+            code.extend_from_slice(&[0xc4, 0xe2, 0x75, opcode, 0xc2]);
+            code.extend_from_slice(&read_back);
+            assert_eq!(
+                run(&code, &[]).state.rax() as u32,
+                expected,
+                "opcode 0x{opcode:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn vptest_tests_the_modrm_operand_not_vvvv() {
+        // xmm0 = xmm1 = 0x1234; vptest xmm0, xmm1 has a nonzero intersection and no
+        // bits outside it.
+        let code = [
+            0xb8, 0x34, 0x12, 0x00, 0x00, 0xb9, 0x34, 0x12, 0x00, 0x00, 0xc5, 0xf9, 0x6e,
+            0xc0, 0xc5, 0xf9, 0x6e, 0xc9, 0xc4, 0xe2, 0x79, 0x17, 0xc1, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert!(!result.state.flag(flags::ZF));
+        assert!(result.state.flag(flags::CF));
+
+        // vptest xmm0, xmm1 is disjoint: ZF set, CF clear.
+        let code = [
+            0xb8, 0x34, 0x12, 0x00, 0x00, 0x31, 0xc9, 0xc5, 0xf9, 0x6e, 0xc0, 0xc5, 0xf9,
+            0x6e, 0xc9, 0xc4, 0xe2, 0x79, 0x17, 0xc1, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert!(result.state.flag(flags::ZF));
+        assert!(!result.state.flag(flags::CF));
+    }
+
+    #[test]
+    fn rotate_left_and_right_are_inverse_on_64_bits() {
+        // mov rcx, 0x824d059bd36c; rol rcx, 16; ror rcx, 16; mov rax, rcx; hlt
+        let code = [
+            0x48, 0xb9, 0x6c, 0xd3, 0x9b, 0x05, 0x4d, 0x82, 0x00, 0x00, 0x48, 0xc1, 0xc1,
+            0x10, 0x48, 0xc1, 0xc9, 0x10, 0x48, 0x89, 0xc8, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 0x824d059bd36c);
+    }
+
+    #[test]
+    fn rotate_by_the_operand_width_leaves_flags_unchanged() {
+        // mov eax, 1; cmp eax, 2; rol eax, 32; hlt -- the compare sets CF and the masked
+        // rotate count is zero, so CF must stay set.
+        let result = run(
+            &[0xb8, 1, 0, 0, 0, 0x83, 0xf8, 2, 0xc1, 0xc0, 0x20, 0xf4],
+            &[],
+        );
+        assert!(result.state.flag(flags::CF));
+
+        // mov eax, 0x80000000; rol eax, 1; hlt -- CF is the wrapped bit and OF is MSB ^ CF.
+        let result = run(&[0xb8, 0x00, 0x00, 0x00, 0x80, 0xc1, 0xc0, 0x01, 0xf4], &[]);
+        assert_eq!(result.state.rax() as u32, 1);
+        assert!(result.state.flag(flags::CF));
+        assert!(result.state.flag(flags::OF));
+
+        // mov eax, 1; test eax, eax; rol eax, 31; hlt -- SF must keep the value from TEST,
+        // which cleared it, even though the rotated result has its top bit set.
+        let result = run(
+            &[0xb8, 1, 0, 0, 0, 0x85, 0xc0, 0xc1, 0xc0, 0x1f, 0xf4],
+            &[],
+        );
+        assert!(!result.state.flag(flags::SF));
+
+        // 8-bit and 16-bit rotate forms wrap inside their own width.
+        let result = run(&[0xb8, 0x81, 0, 0, 0, 0xc0, 0xc0, 0x01, 0xf4], &[]);
+        assert_eq!(result.state.rax() & 0xff, 0x03);
+        assert!(result.state.flag(flags::CF));
+        let result = run(
+            &[0xb8, 0x01, 0x80, 0, 0, 0x66, 0xc1, 0xc0, 0x01, 0xf4],
+            &[],
+        );
+        assert_eq!(result.state.rax() & 0xffff, 0x0003);
+        assert!(result.state.flag(flags::CF));
+    }
+
+    #[test]
+    fn lock_with_a_register_destination_is_rejected() {
+        for code in [
+            // lock inc eax
+            &[0xf0, 0xff, 0xc0][..],
+            // lock xadd eax, ecx
+            &[0xf0, 0x0f, 0xc1, 0xc8][..],
+            // lock call qword ptr [rip]
+            &[0xf0, 0xff, 0x15, 0, 0, 0, 0][..],
+            // lock push qword ptr [rip]
+            &[0xf0, 0xff, 0x35, 0, 0, 0, 0][..],
+        ] {
+            let error = try_run(code, &[]).unwrap_err();
+            assert!(
+                matches!(error, CpuError::Unsupported { opcode: 0xf0, .. }),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn sar_sign_extends_8_and_16_bit_operands() {
+        // mov eax, 0x80; sar al, 1; hlt
+        let result = run(&[0xb8, 0x80, 0, 0, 0, 0xc0, 0xf8, 0x01, 0xf4], &[]);
+        assert_eq!(result.state.rax() & 0xff, 0xc0);
+
+        // mov eax, 0x8000; sar ax, 15; hlt
+        let result = run(
+            &[0xb8, 0x00, 0x80, 0, 0, 0x66, 0xc1, 0xf8, 0x0f, 0xf4],
+            &[],
+        );
+        assert_eq!(result.state.rax() & 0xffff, 0xffff);
+    }
+
+    #[test]
+    fn mul_r8_writes_only_ax() {
+        // mov rdx, 0x1122334455667788; mov eax, 0x10; mov ecx, 0x10; mul cl; hlt
+        let code = [
+            0x48, 0xba, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xb8, 0x10, 0, 0, 0,
+            0xb9, 0x10, 0, 0, 0, 0xf6, 0xe1, 0xf4,
+        ];
+        let result = run(&code, &[]);
+        assert_eq!(result.state.rax() & 0xffff, 0x0100);
+        assert_eq!(result.state.registers[2], 0x1122_3344_5566_7788);
     }
 }

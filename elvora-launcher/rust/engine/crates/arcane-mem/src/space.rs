@@ -497,10 +497,22 @@ impl GuestSpace {
                 .filter(|region| region.start < page_end && region.end() > page)
                 .collect();
             if overlapping.is_empty() {
-                // Nothing there any more: return the page to the reservation.
+                // Nothing there any more: return the whole hole to the reservation in one call.
+                let mut run_end = page_end;
+                while run_end < last {
+                    let next_end = (run_end + host).min(self.end());
+                    if self
+                        .regions
+                        .iter()
+                        .any(|region| region.start < next_end && region.end() > run_end)
+                    {
+                        break;
+                    }
+                    run_end = next_end;
+                }
                 let offset = offset_of(self.base, page)?;
-                self.arena.decommit(offset, (page_end - page) as usize)?;
-                page = page_end;
+                self.arena.decommit(offset, (run_end - page) as usize)?;
+                page = run_end;
                 continue;
             }
             // The conflict is a property of the regions, not of the protection the page ends
@@ -529,11 +541,52 @@ impl GuestSpace {
                 }
             }
             let protection = forced.unwrap_or_else(|| union(&overlapping));
+            // Coalesce adjacent pages with the same effective protection. A 16 GiB anonymous
+            // reservation is one mprotect, not a million separate VM mappings; macOS otherwise
+            // runs out of map entries long before the guest address space is full.
+            let mut run_end = page_end;
+            while run_end < last {
+                let next_end = (run_end + host).min(self.end());
+                let next_overlapping: Vec<&Region> = self
+                    .regions
+                    .iter()
+                    .filter(|region| region.start < next_end && region.end() > run_end)
+                    .collect();
+                if next_overlapping.is_empty() {
+                    break;
+                }
+                let next_execute = next_overlapping
+                    .iter()
+                    .any(|region| region.protection == Protection::ReadExecute);
+                let next_write = next_overlapping
+                    .iter()
+                    .any(|region| region.protection == Protection::ReadWrite);
+                if next_execute && next_write {
+                    let names = next_overlapping
+                        .iter()
+                        .map(|region| region.label.clone())
+                        .collect();
+                    if !self
+                        .conflicts
+                        .iter()
+                        .any(|conflict| conflict.host_page == run_end)
+                    {
+                        self.conflicts.push(SharedPage {
+                            host_page: run_end,
+                            regions: names,
+                        });
+                    }
+                }
+                if forced.unwrap_or_else(|| union(&next_overlapping)) != protection {
+                    break;
+                }
+                run_end = next_end;
+            }
             let offset = offset_of(self.base, page)?;
             self.arena
-                .commit_protected(offset, (page_end - page) as usize, protection)
+                .commit_protected(offset, (run_end - page) as usize, protection)
                 .map_err(SpaceError::from)?;
-            page = page_end;
+            page = run_end;
         }
         Ok(())
     }

@@ -18,8 +18,10 @@
 //! space's protections.
 
 use arcane_cpu::Memory;
+use arcane_mem::{Protection, RegionKind, SharedSpace};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::thread::ThreadId;
 
 /// Optional, environment-controlled diagnostics, matching `arcane_xbox::dispatch`.
@@ -32,6 +34,9 @@ fn trace_enabled() -> bool {
 pub const HEAP_GUEST_BASE: u64 = 0x7f00_0000_0000;
 /// GDK allocations are naturally 64 KiB aligned.
 pub const ALLOCATION_GRANULARITY: u64 = 0x1_0000;
+/// Requests at or above this size are GPU virtual-address reservations, not ordinary heap
+/// allocations. The title asks for 16/24 GiB windows before device creation.
+const GPU_RESERVATION_THRESHOLD: u64 = 1024 * 1024 * 1024;
 
 /// The modules this layer answers for, in import-table spelling.
 pub const GDK_MODULES: [&str; 4] = [
@@ -180,12 +185,25 @@ pub struct Gdk {
     image_base: u64,
     modules: Vec<(String, u64)>,
     dynamic_requests: Vec<(String, String)>,
+    /// Dynamic exports with a registered host-call token. `GetProcAddress` returns only these
+    /// tokens; an unknown name still fails with ERROR_PROC_NOT_FOUND.
+    dynamic_exports: HashMap<(String, String), u64>,
     critical_sections: HashMap<u64, CriticalSectionState>,
     registry_requests: Vec<(u64, String)>,
     /// Synthetic registry handles mapped back to the key they were opened for.
     registry_handles: HashMap<u64, (u64, String)>,
     /// Next never-zero handle handed to the guest, independent of any output pointer.
     next_registry_handle: u64,
+    command_line: String,
+    command_line_a: Option<u64>,
+    command_line_w: Option<u64>,
+    virtual_memory_config: Option<u32>,
+    /// The unified guest space, used for reservations larger than the small GDK heap. The loader
+    /// installs it once; a detached `Gdk` has none and refuses large requests instead of
+    /// returning an address it cannot map.
+    space: Option<Arc<SharedSpace>>,
+    /// GPU-scale reservations made directly in the guest space, keyed by their guest base.
+    virtual_allocations: Vec<(u64, u64)>,
 }
 
 impl Gdk {
@@ -227,11 +245,37 @@ impl Gdk {
             image_base: 0,
             modules: Vec::new(),
             dynamic_requests: Vec::new(),
+            dynamic_exports: HashMap::new(),
             critical_sections: HashMap::new(),
             registry_requests: Vec::new(),
             registry_handles: HashMap::new(),
             next_registry_handle: 1,
+            command_line: String::new(),
+            command_line_a: None,
+            command_line_w: None,
+            virtual_memory_config: None,
+            space: None,
+            virtual_allocations: Vec::new(),
         }
+    }
+
+    /// Binds the guest space used for GPU-scale virtual reservations. The loader calls this for
+    /// every loaded image; the range itself is reserved by the loader.
+    pub fn bind_guest_space(&mut self, space: Arc<SharedSpace>) {
+        self.space = Some(space);
+    }
+
+    /// Sets the process command line returned by `GetCommandLineA`/`GetCommandLineW`. The loader
+    /// passes the image path the host actually opened; the buffers are materialised lazily in
+    /// guest memory on the first call, so a guest can read and modify them like any other buffer.
+    pub fn set_command_line(&mut self, line: impl Into<String>) {
+        self.command_line = line.into();
+        self.command_line_a = None;
+        self.command_line_w = None;
+    }
+
+    pub fn command_line(&self) -> &str {
+        &self.command_line
     }
 
     pub fn heap_range(&self) -> (u64, u64) {
@@ -317,6 +361,13 @@ impl Gdk {
                 (_, "__p__commode") => self.crt_global(memory, true)?,
                 (_, "__p__fmode") => self.crt_global(memory, false)?,
                 (_, "_register_onexit_function") => self.register_onexit(arguments),
+                (_, "_crt_atexit") => self.register_crt_atexit(arguments),
+                (_, "GetCommandLineA") => {
+                    (self.command_line_pointer(memory, false)?, GdkStatus::Success)
+                }
+                (_, "GetCommandLineW") => {
+                    (self.command_line_pointer(memory, true)?, GdkStatus::Success)
+                }
                 (_, "_configthreadlocale") => self.config_thread_locale(arguments),
                 (_, "GetModuleHandleW") => self.get_module_handle(memory, arguments, true)?,
                 (_, "GetModuleHandleA") => self.get_module_handle(memory, arguments, false)?,
@@ -369,6 +420,9 @@ impl Gdk {
                      backend is not implemented",
                     ),
                 ),
+                ("d3d12_xs", "D3D12ConfigureVirtualMemoryX") => {
+                    self.configure_virtual_memory(memory, arguments)?
+                }
                 _ => (
                     0,
                     GdkStatus::NotImplemented("export is not in the Elvora GDK table"),
@@ -435,6 +489,101 @@ impl Gdk {
         }
         self.onexit.push(function);
         (0, GdkStatus::Success)
+    }
+
+    /// Registers a function with the CRT's atexit list. `_crt_atexit` takes the callback as its
+    /// first argument, unlike `_register_onexit_function`, whose first argument is the table.
+    fn register_crt_atexit(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        let function = arguments.first().copied().unwrap_or(0);
+        if function == 0 {
+            return (0, GdkStatus::InvalidParameter);
+        }
+        self.onexit.push(function);
+        (0, GdkStatus::Success)
+    }
+
+    /// Materialises the command line in guest memory once and returns the stable pointer Windows
+    /// callers expect. ANSI strings are NUL-terminated bytes; wide strings are UTF-16 code units.
+    fn command_line_pointer(
+        &mut self,
+        memory: &mut dyn Memory,
+        wide: bool,
+    ) -> Result<u64, GdkError> {
+        let cached = if wide {
+            self.command_line_w
+        } else {
+            self.command_line_a
+        };
+        if let Some(pointer) = cached {
+            return Ok(pointer);
+        }
+        let bytes: Vec<u8> = if wide {
+            let mut bytes = Vec::with_capacity((self.command_line.len() + 1) * 2);
+            for unit in self.command_line.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            bytes.extend_from_slice(&0_u16.to_le_bytes());
+            bytes
+        } else {
+            let mut bytes = self.command_line.as_bytes().to_vec();
+            bytes.push(0);
+            bytes
+        };
+        let (pointer, status) = self.virtual_alloc(
+            memory,
+            &[0, bytes.len() as u64, 0x3000, 0x04],
+        )?;
+        if !status.is_success() {
+            return Err(GdkError::GuestMemory(0, bytes.len()));
+        }
+        memory
+            .write(pointer, &bytes)
+            .map_err(|_| GdkError::GuestMemory(pointer, bytes.len()))?;
+        if wide {
+            self.command_line_w = Some(pointer);
+        } else {
+            self.command_line_a = Some(pointer);
+        }
+        Ok(pointer)
+    }
+
+    /// Records the GPU virtual-address policy the title requests before device creation. The
+    /// caller supplies a 32-byte zeroed block whose only defined field is the 4 GiB segment count
+    /// at +4. This is a real policy registration, not a device: unknown fields, a null pointer,
+    /// or a count outside the two supported console modes are rejected instead of returning S_OK.
+    fn configure_virtual_memory(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const E_INVALIDARG: u64 = 0x8007_0057;
+        let pointer = arguments.first().copied().unwrap_or(0);
+        if pointer == 0 {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        let mut block = [0_u8; 32];
+        memory
+            .read(pointer, &mut block)
+            .map_err(|_| GdkError::GuestMemory(pointer, 32))?;
+        let count = u32::from_le_bytes(block[4..8].try_into().expect("count field"));
+        if block[..4] != [0; 4]
+            || block[8..] != [0; 24]
+            || !matches!(count, 3 | 4)
+        {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        if let Some(existing) = self.virtual_memory_config {
+            if existing != count {
+                return Ok((E_INVALIDARG, GdkStatus::Success));
+            }
+            return Ok((0, GdkStatus::Success));
+        }
+        self.virtual_memory_config = Some(count);
+        Ok((0, GdkStatus::Success))
+    }
+
+    pub fn virtual_memory_config(&self) -> Option<u32> {
+        self.virtual_memory_config
     }
 
     pub fn onexit_functions(&self) -> &[u64] {
@@ -512,9 +661,9 @@ impl Gdk {
         Ok((handle, GdkStatus::Success))
     }
 
-    /// Dynamic export resolution is not wired to guest-callable tokens yet. The module handle is
-    /// real, but the export is reported as absent instead of returning an address that would fault
-    /// or silently do nothing.
+    /// Resolves a dynamic export only when the dispatcher installed a host-call token for it. An
+    /// unknown name returns NULL with ERROR_PROC_NOT_FOUND; it never returns an unmapped pointer
+    /// or a token with no handler.
     fn get_proc_address(
         &mut self,
         memory: &dyn Memory,
@@ -535,7 +684,22 @@ impl Gdk {
             return Ok((0, GdkStatus::Success));
         };
         let name = read_ansi_string(memory, name_pointer)?;
-        self.dynamic_requests.push((module_name, name));
+        self.dynamic_requests
+            .push((module_name.clone(), name.clone()));
+        if let Some(token) = self
+            .dynamic_exports
+            .get(&(normalize_module(&module_name), name.clone()))
+            .copied()
+        {
+            if trace_enabled() {
+                eprintln!(
+                    "[DYNAMIC] {}!{} -> token 0x{:x}",
+                    module_name, name, token
+                );
+            }
+            crate::windows::set_last_error(0);
+            return Ok((token, GdkStatus::Success));
+        }
         crate::windows::set_last_error(127); // ERROR_PROC_NOT_FOUND
         Ok((0, GdkStatus::Success))
     }
@@ -544,7 +708,13 @@ impl Gdk {
         &self.dynamic_requests
     }
 
-    fn enter_critical_section(
+    /// Registers the guest-callable tokens the dispatcher installed for dynamic exports. Keys
+    /// use the normalized module name (no `.dll`, lower case).
+    pub(crate) fn set_dynamic_exports(&mut self, exports: HashMap<(String, String), u64>) {
+        self.dynamic_exports = exports;
+    }
+
+    pub(crate) fn enter_critical_section(
         &mut self,
         memory: &mut dyn Memory,
         arguments: &[u64],
@@ -583,7 +753,7 @@ impl Gdk {
         Ok((0, GdkStatus::Success))
     }
 
-    fn leave_critical_section(
+    pub(crate) fn leave_critical_section(
         &mut self,
         memory: &mut dyn Memory,
         arguments: &[u64],
@@ -787,6 +957,14 @@ impl Gdk {
         self.allocation_requests += 1;
         let hint = arguments.first().copied().unwrap_or(0);
         let size = arguments.get(1).copied().unwrap_or(0);
+        if trace_enabled() {
+            eprintln!(
+                "[VMEM] hint=0x{hint:x} size=0x{size:x} type=0x{:x} protect=0x{:x} align=0x{:x}",
+                arguments.get(2).copied().unwrap_or(0),
+                arguments.get(3).copied().unwrap_or(0),
+                arguments.get(4).copied().unwrap_or(0)
+            );
+        }
         if size == 0 {
             return self.failed_allocation(GdkStatus::InvalidParameter);
         }
@@ -799,6 +977,13 @@ impl Gdk {
         else {
             return self.failed_allocation(GdkStatus::InvalidParameter);
         };
+        // Type bit 0x2000_0000 marks graphics memory: even small requests belong in the shared
+        // guest space, not the 8 MiB GDK heap. The large windows are the same class.
+        if aligned >= GPU_RESERVATION_THRESHOLD
+            || arguments.get(2).copied().unwrap_or(0) & 0x2000_0000 != 0
+        {
+            return self.reserve_gpu_window(aligned);
+        }
         let offset = if hint != 0 {
             // A fixed-address request is honoured only at a granularity boundary inside this
             // heap, and only when that exact range is currently free.
@@ -862,8 +1047,75 @@ impl Gdk {
         Ok((0, status))
     }
 
+    /// Reserves a GPU-scale window in the unified guest space. This is a reservation, not a
+    /// promise that 24 GiB of host RAM is resident: anonymous pages stay zero-filled and are only
+    /// backed when the guest or the graphics backend touches them. The guest-visible base is a
+    /// real mapping the interpreter can read and write.
+    fn reserve_gpu_window(&mut self, size: u64) -> Result<(u64, GdkStatus), GdkError> {
+        let Some(space) = self.space.clone() else {
+            return self.failed_allocation(GdkStatus::NotSupported(
+                "GPU virtual memory needs the loaded image's guest space",
+            ));
+        };
+        let region = space
+            .with(|space| {
+                space.allocate(
+                    size,
+                    ALLOCATION_GRANULARITY,
+                    Protection::ReadWrite,
+                    RegionKind::Heap,
+                    "gpu virtual reservation",
+                )
+            })
+            .map_err(|error| {
+                if trace_enabled() {
+                    eprintln!("[VMEM] reserve 0x{size:x} failed: {error}");
+                }
+                GdkError::GuestMemory(0, usize::try_from(size).unwrap_or(usize::MAX))
+            })?;
+        match region {
+            Ok(region) => {
+                if trace_enabled() {
+                    eprintln!(
+                        "[VMEM] gpu reservation -> 0x{:x} size=0x{:x}",
+                        region.start, region.len
+                    );
+                }
+                self.virtual_allocations.push((region.start, region.len));
+                self.allocation_requests += 1;
+                self.peak_used = self.peak_used.max(region.len);
+                Ok((region.start, GdkStatus::Success))
+            }
+            Err(error) => {
+                if trace_enabled() {
+                    eprintln!("[VMEM] allocate 0x{size:x} failed: {error:?}");
+                }
+                self.failed_allocation(GdkStatus::OutOfMemory)
+            }
+        }
+    }
+
     fn virtual_free(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
         let address = arguments.first().copied().unwrap_or(0);
+        if let Some(index) = self
+            .virtual_allocations
+            .iter()
+            .position(|(base, _)| *base == address)
+        {
+            let (_, _size) = self.virtual_allocations.remove(index);
+            let unmapped = self.space.as_ref().map(|space| {
+                space
+                    .with(|space| space.unmap(address))
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some()
+            });
+            if unmapped == Some(true) {
+                self.free_requests += 1;
+                return (1, GdkStatus::Success);
+            }
+            return (0, GdkStatus::Success);
+        }
         let Some(offset) = address.checked_sub(self.heap_base) else {
             return (0, GdkStatus::InvalidParameter);
         };
@@ -1008,7 +1260,7 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
             function,
             "XMemVirtualAlloc" | "XMemVirtualFree" | "XMemGetStats"
         ),
-        "d3d12_xs" => function.starts_with("D3D12X"),
+        "d3d12_xs" => function.starts_with("D3D12"),
         _ => crate::dispatch::is_thread_export(&module, function),
     };
     if known {

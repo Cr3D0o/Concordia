@@ -14,7 +14,9 @@ cd elvora-launcher/rust
 cargo run -q -p arcane -- xbox-stages "/Volumes/T7 Shield/PS5/GTA6"
 
 # Real execution trace. `--probe-unresolved` installs non-returning diagnostic probes, so an
-# unresolved import is named instead of being reported as a working binding.
+# unresolved import is named instead of being reported as a working binding. Give this several
+# minutes: one static initializer runs an embedded arithmetic decoder for tens of milliseconds of
+# host time and tens of millions of guest instructions.
 cargo run -q -p arcane -- xbox-load \
   "/Volumes/T7 Shield/PS5/GTA6/game_scarlett_master.exe" \
   --probe-unresolved --execute 30000000
@@ -22,15 +24,12 @@ cargo run -q -p arcane -- xbox-load \
 # Focused suites
 cargo test -p arcane-cpu --lib
 cargo test -p arcane-xbox --lib
+cargo test -p arcane-mem --lib
 cargo test -p xbox-detect --lib
 ```
 
-Use a bounded process timeout when reproducing the execution trace. `_initterm_e` completes,
-but `_initterm` does not: its first non-null callback (index 1, `0x145c1b680`) enters the CRT's
-console-initialization loop and waits 100 ms at a time on guest event `0x1000`, which nothing
-signals. A 120 s run with `--execute 150000` logged 1,109 `WAIT_TIMEOUT`s and never reached the
-instruction limit. The event is created by the `_initterm_e` callback at `0x1455dd354` as the
-fallback for `SleepConditionVariableCS`/`WakeAllConditionVariable`.
+A single `_initterm` callback is allowed up to 500,000,000 guest instructions. The limit is a
+runaway guard, not an execution budget: the current run reaches a real failure before it.
 
 ## Current staged result
 
@@ -59,39 +58,52 @@ get further and is not evidence that those imports work.
 | Import inventory and binding | 47 imports bound, 540 unresolved, 68 modules; every unresolved symbol is listed by `xbox-load` |
 | TLS directory, zero-based index, TEB slot | 5,248-byte template, 2 callbacks, index 0, TEB TLS block installed |
 | TLS callbacks | Both callbacks ran (`0x1455dd4f4`, `0x1455e2ebc`) before entry |
-| Guest entry and CRT startup | Entry `0x1456a1ec8` begins; `_initterm_e` (4-entry table, three callbacks) completes. `_initterm` (1115-entry table) starts its first non-null callback (index 1, `0x145c1b680`), which answers the OEM `ConsoleMode` probe and then blocks in `WaitForSingleObjectEx` on event `0x1000`; 1,109 timeouts were logged in 120 s and the event is never signaled |
-| Windows providers | Time/profile/process/thread identity, last error, QPC/QPF, ticks, CRT initializer execution, TLS-backed globals, per-thread TEB/TLS for `CreateThread`, critical-section state, events, module-handle HLE, bounded memory primitives, synthetic registry with a guest-accepted OEM `ConsoleMode` |
-| Interpreter additions | `movdqu`, VEX-128, YMM upper state and 256-bit moves/logical/add, `vzeroupper`/`vzeroall`, `ret imm16`, 16-bit `C7`, register `BT/BTS/BTR/BTC` |
-| Regression suites | `arcane-cpu`: 35 passed; `arcane-xbox`: 66 passed; `xbox-detect`: 54 passed |
+| Guest entry and CRT startup | Entry `0x1456a1ec8` begins; `_initterm_e` completes; `_initterm` now passes the embedded decoder and its stack-cookie check, then reaches initializer `0x14271a3f0`. Earlier initializers created two guest mutexes (`0x101e`, `0x101f`) and ran the decoder |
+| Current blocker | Initializer `0x14271a3f0` reaches a virtual call through vtable slot `+0x30` (`0x142219be0`) that lands on an `int3; ret` stub at `0x1422106e0`. The stub is already `int3` in the image and is not patched by anything executed so far, so the runtime reports it rather than treating it as a valid return. The call site is guarded by a byte flag at `+0x18` of the object at `0x1471c1560`; that object's vtable (`0x1462fc060`) has the same stub in its `+0x30` slot |
+| Windows providers | Time/profile/process/thread identity, last error, QPC/QPF, ticks, CRT initializer execution, TLS-backed globals, per-thread TEB/TLS for `CreateThread`, critical-section state, events, module-handle HLE, bounded memory primitives, synthetic registry with a guest-accepted OEM `ConsoleMode`, recursive mutexes, `IsProcessorFeaturePresent`, `RtlCaptureContext`, `RtlLookupFunctionEntry`, `_time64`, `std::_Random_device`, `__stdio_common_vsprintf` |
+| Interpreter additions | 16-bit `XCHG`/`TEST`/`DEC`/`MUL`/`DIV`, `BEXTR`, `BZHI`, `VPINSRW`/`VPEXTRW`, `VCVTSD2SS`/`VCVTSS2SD`, `VRSQRTSS`, `VINSERTF128`, `VMASKMOVPS`, 128-bit `VPSUBD`/`VPSUBW`/`VPSUBB`, scalar-SS and packed 128/256-bit FMA in all three operand orders, `VPTEST`, `ROL`/`ROR` for 8/16/32/64-bit operands with x86 flag rules, correct 8/16-bit `SAR`, FS and GS segment bases, locked `ADD` with a byte/word/dword/qword immediate, and `RDFSBASE`/`RDGSBASE`/`WRFSBASE`/`WRGSBASE` |
+| Regression suites | `arcane-cpu`: 56 passed; `arcane-xbox`: 67 passed; `arcane-mem`: 16 passed |
 
 The test suites use synthetic PE/memory fixtures; the real-title checks use the installed package
 read-only. No test writes to the game directory.
 
 ## CRT initialization progress
 
-`_initterm_e` completes, but `_initterm` blocks. The CRT queries `ConsoleMode` under
-`Software\Microsoft\Windows NT\CurrentVersion\OEM` (HKEY_LOCAL_MACHINE) during startup. The
-guest helper at `0x1455deb88` classifies the DWORD and its caller at `0x141e1cf60` accepts
-only statuses whose bit is set in `0x1c2` (1, 6, 7 and 8); every other status traps at
-`0x141e1d574`. A zero value classifies as status 0 and is rejected, which is why the 0.1.11
-build stopped at that `int3`. `0x60` is the lowest value whose returned status the caller accepts
-(status 6), so the synthetic registry answers it.
+The runtime now gets through the console-mode gate that previously blocked `_initterm`. The
+synthetic registry still answers the OEM `ConsoleMode` query with `0x60`, the lowest value whose
+status the caller accepts, and the condition-variable exports needed by the console loop are
+dynamically resolvable, so the callback no longer waits forever on event `0x1000`.
 
-That gets `_initterm`'s callback at `0x145c1b680` past the guard, but it then enters the
-console-initialization loop and waits on guest event `0x1000`. The event is the fallback the
-`_initterm_e` callback at `0x1455dd354` creates after `GetModuleHandleW`/`GetProcAddress` for
-`SleepConditionVariableCS` and `WakeAllConditionVariable` return null. No thread calls
-`SetEvent`, and the guest never calls `CreateThread`, so the 100 ms wait repeats forever. The
-fully semantic fix is dynamic export support for the condition-variable APIs (or another
-producer for the event), not a different synthetic registry value.
+Later static constructors:
 
-The synthetic registry resolves each opened key to its own monotonic handle, and
-`RegQueryValueExW` writes DWORD-sized outputs (`lpType`, `lpcbData` and the value) within the
-caller's buffer.
+- create two real recursive mutexes through `CreateMutexW` (`0x101e`, `0x101f`);
+- query `IsProcessorFeaturePresent(23)` (`PF_RDWRFSGSBASE_AVAILABLE`), which is reported true
+  because `RDFSBASE`/`RDGSBASE`/`WRFSBASE`/`WRGSBASE` are implemented;
+- run an embedded arithmetic decoder (LZMA-style range decoding) for tens of millions of guest
+  instructions.
 
-After that, the next hard boundaries are the console-initialization wait, the 540 unresolved
-imports (Windows CRT/API-set and console modules), a real D3D12.X device implementation, Metal
-presentation, and RDNA decoding.
+The decoder's caller then performs a stack-cookie check. The check is real guest code, not an HLE
+shortcut: `0x1455ea040` compares the reconstructed cookie with `__security_cookie`, rotates the
+cookie to validate its high half, and only then returns. The interpreter previously had no
+`ROL`/`ROR` implementation, so the rotate was a no-op and every correctly reconstructed cookie
+failed. Implementing the rotate makes this check pass without touching either the check or
+`__security_cookie`. The next initializer, `0x14271a3f0`, now runs far enough to make a virtual
+call whose slot is an `int3` stub; the runtime stops there.
+
+## Honest limits
+
+- The title has not completed CRT startup and has not reached GDK service initialization,
+  graphics initialization, asset loading, rendering, or gameplay.
+- The `int3` virtual-thunk stop above is unresolved. No result in this report relies on simulated
+  Xbox services, a fake GPU device, or an invented successful initialization.
+- `RtlLookupFunctionEntry` currently returns the documented leaf/no-entry answer because this
+  runtime does not publish a `RUNTIME_FUNCTION` table for the guest image. Stack unwinding through
+  guest frames is therefore incomplete; the captured `CONTEXT` itself contains the real register
+  state.
+- The `--probe-unresolved` mode is diagnostic only. A probe stops execution and is never presented
+  as a working import.
+- The macOS SwiftUI application was not modified by this runtime pass. Release packaging and
+  verification are a separate step from the runtime evidence above.
 
 ## Runtime dependency graph
 
@@ -103,8 +115,8 @@ PE32+ parse
   -> TLS template, index 0, TEB slot array
   -> TLS callbacks (2/2 ran)
   -> guest entry
-  -> CRT startup (_initterm_e completes; _initterm enters the console wait on event 0x1000)
-  -> [BLOCKED] guest CRT initialization (the event has no producer; unresolved imports remain)
+  -> CRT startup (_initterm_e completes; _initterm executes static constructors)
+  -> [BLOCKED] int3 virtual thunk reached by initializer 0x14271a3f0
        -> GDK runtime initialization
        -> D3D12.X device (currently structured refusal)
        -> Metal device / command submission
@@ -120,24 +132,11 @@ PE32+ parse
 | PE32+ map/relocations | READY | Tests plus real title |
 | IAT binding | PARTIAL | 47 bound, 540 unresolved; no dummy bindings |
 | TLS/TEB | PARTIAL | Template, index 0, main TEB slot, per-thread worker TEB/TLS; attach/detach callbacks incomplete |
-| x86-64 interpreter | PARTIAL | Documented subset; explicit unsupported-instruction errors |
-| Windows CRT/API-set providers | PARTIAL | Only the exports in `docs/xbox-import-dispatch.md` |
+| x86-64 interpreter | PARTIAL | Large documented subset; explicit unsupported-instruction errors |
+| Windows CRT/API-set providers | PARTIAL | Only the exports in `docs/xbox-import-dispatch.md` and this report |
 | Xbox GDK modules | PARTIAL | `xgameruntime`, `xmem`, `d3d12_xs` only; most title imports missing |
 | D3D12.X | BLOCKED | Device creation refused, not faked |
 | Metal | BLOCKED | No device integration yet |
 | RDNA2 translation | BLOCKED | No instruction decoder |
 | Input/audio devices | PARTIAL | File/WAV backends only; no GameController/CoreAudio devices |
 | Asset reading | PARTIAL | RPF9/read-only; no BCn/BCPack/TTPF/ADAT/AWC decode |
-
-## Honest limits
-
-- The title executes guest instructions through `_initterm_e` and into the first `_initterm`
-  callback, where it waits on an event no producer signals. It has not completed CRT startup and
-  has not reached GDK service initialization, graphics initialization, asset loading, rendering,
-  or gameplay.
-- No result in this report relies on simulated Xbox services, a fake GPU device, or an invented
-  successful initialization.
-- The `--probe-unresolved` mode is diagnostic only. A probe stops execution and is never presented
-  as a working import.
-- The macOS SwiftUI application was not modified by this runtime pass. Release packaging and
-  verification are a separate step from the runtime evidence above.

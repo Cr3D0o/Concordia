@@ -11,7 +11,7 @@
 use crate::gdk::{GdkError, GdkStatus};
 use arcane_cpu::Memory;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,8 @@ thread_local! {
 
 static NEXT_THREAD_ID: AtomicU32 = AtomicU32::new(2);
 static PROCESS_EPOCH: OnceLock<Instant> = OnceLock::new();
+static UNHANDLED_EXCEPTION_FILTER: AtomicU64 = AtomicU64::new(0);
+static NEW_MODE: AtomicU32 = AtomicU32::new(0);
 
 fn epoch() -> &'static Instant {
     PROCESS_EPOCH.get_or_init(Instant::now)
@@ -83,9 +85,48 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "SetLastError"
                 | "QueryPerformanceCounter"
                 | "QueryPerformanceFrequency"
+                | "GetLogicalProcessorInformation"
                 | "GetTickCount"
                 | "GetTickCount64"
                 | "IsDebuggerPresent"
+                | "SetUnhandledExceptionFilter"
+                | "_set_new_mode"
+                | "tanf"
+                | "sinf"
+                | "cosf"
+                | "atanf"
+                | "asinf"
+                | "acosf"
+                | "sqrtf"
+                | "fabsf"
+                | "floorf"
+                | "ceilf"
+                | "truncf"
+                | "expf"
+                | "exp2f"
+                | "logf"
+                | "log2f"
+                | "log10f"
+                | "powf"
+                | "fmodf"
+                | "atan2f"
+                | "fminf"
+                | "fmaxf"
+                | "tan"
+                | "sin"
+                | "cos"
+                | "atan"
+                | "asin"
+                | "acos"
+                | "sqrt"
+                | "fabs"
+                | "floor"
+                | "ceil"
+                | "exp"
+                | "log"
+                | "pow"
+                | "fmod"
+                | "atan2"
                 | "_initterm"
                 | "_initterm_e"
                 | "_set_app_type"
@@ -95,7 +136,10 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "_get_fmode"
                 | "__p__commode"
                 | "__p__fmode"
+                | "_crt_atexit"
                 | "_register_onexit_function"
+                | "GetCommandLineA"
+                | "GetCommandLineW"
                 | "InitializeSListHead"
                 | "_configthreadlocale"
                 | "InitializeCriticalSectionAndSpinCount"
@@ -105,6 +149,11 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "GetProcAddress"
                 | "CreateEventW"
                 | "CreateEventA"
+                | "CreateMutexW"
+                | "CreateMutexA"
+                | "ReleaseMutex"
+                | "CreateSemaphoreExW"
+                | "ReleaseSemaphore"
                 | "SetEvent"
                 | "ResetEvent"
                 | "memset"
@@ -112,6 +161,10 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "memmove"
                 | "memcmp"
                 | "strlen"
+                | "strcmp"
+                | "strncmp"
+                | "_stricmp"
+                | "_strnicmp"
                 | "EnterCriticalSection"
                 | "LeaveCriticalSection"
                 | "DeleteCriticalSection"
@@ -119,6 +172,13 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "RegQueryValueExW"
                 | "RegCloseKey"
                 | "WaitForSingleObjectEx"
+                | "__stdio_common_vsprintf"
+                | "_time64"
+                | "?_Random_device@std@@YAIXZ"
+                | "IsProcessorFeaturePresent"
+                | "RtlCaptureContext"
+                | "RtlLookupFunctionEntry"
+                | "UnhandledExceptionFilter"
         )
 }
 
@@ -132,7 +192,9 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "_get_fmode" => 1,
         "_initialize_narrow_environment" => 0,
         "__p__commode" | "__p__fmode" => 0,
+        "_crt_atexit" => 1,
         "_register_onexit_function" => 2,
+        "GetCommandLineA" | "GetCommandLineW" => 0,
         "InitializeSListHead" => 1,
         "_configthreadlocale" => 1,
         "InitializeCriticalSectionAndSpinCount" => 2,
@@ -140,18 +202,35 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "GetModuleHandleW" | "GetModuleHandleA" => 1,
         "GetProcAddress" => 2,
         "CreateEventW" | "CreateEventA" => 4,
+        "CreateMutexW" | "CreateMutexA" => 3,
+        "ReleaseMutex" => 1,
+        "CreateSemaphoreExW" => 6,
+        "ReleaseSemaphore" => 3,
         "SetEvent" | "ResetEvent" => 1,
         "memset" | "memcpy" | "memmove" | "memcmp" => 3,
         "strlen" => 1,
+        "strcmp" | "_stricmp" => 2,
+        "strncmp" | "_strnicmp" => 3,
         "EnterCriticalSection" | "LeaveCriticalSection" | "DeleteCriticalSection" => 1,
         "RegOpenKeyW" => 3,
         "RegQueryValueExW" => 6,
         "RegCloseKey" => 1,
         "WaitForSingleObjectEx" => 3,
+        "__stdio_common_vsprintf" => 6,
+        "_time64" => 1,
+        "?_Random_device@std@@YAIXZ" => 0,
+        "IsProcessorFeaturePresent" => 1,
+        "RtlCaptureContext" => 1,
+        "RtlLookupFunctionEntry" => 3,
+        "UnhandledExceptionFilter" => 1,
         "GetSystemTimeAsFileTime"
         | "GetSystemTime"
         | "QueryPerformanceCounter"
         | "QueryPerformanceFrequency" => 1,
+        "GetLogicalProcessorInformation" => 2,
+        "SetUnhandledExceptionFilter" => 1,
+        "_set_new_mode" => 1,
+        "tanf" => 1,
         "SetLastError" => 1,
         "GetCurrentProcess"
         | "GetCurrentProcessId"
@@ -191,6 +270,20 @@ pub fn call(
         "QueryPerformanceCounter" => write_u64(memory, argument(arguments, 0), qpc())?,
         "QueryPerformanceFrequency" => {
             write_u64(memory, argument(arguments, 0), QPC_TICKS_PER_SECOND)?
+        }
+        "GetLogicalProcessorInformation" => get_logical_processor_information(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+        )?,
+        "SetUnhandledExceptionFilter" => {
+            let previous =
+                UNHANDLED_EXCEPTION_FILTER.swap(argument(arguments, 0), Ordering::Relaxed);
+            (previous, GdkStatus::Success)
+        }
+        "_set_new_mode" => {
+            let previous = NEW_MODE.swap(argument(arguments, 0) as u32, Ordering::Relaxed);
+            (u64::from(previous), GdkStatus::Success)
         }
         "GetTickCount" => (
             u64::from(epoch().elapsed().as_millis() as u32),
@@ -266,6 +359,87 @@ pub fn call(
             argument(arguments, 2),
         )?,
         "strlen" => strlen(memory, argument(arguments, 0))?,
+        "strcmp" => ansi_compare(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+            None,
+            false,
+        )?,
+        "strncmp" => ansi_compare(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+            Some(argument(arguments, 2)),
+            false,
+        )?,
+        "_stricmp" => ansi_compare(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+            None,
+            true,
+        )?,
+        "_strnicmp" => ansi_compare(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+            Some(argument(arguments, 2)),
+            true,
+        )?,
+        "__stdio_common_vsprintf" => {
+            (stdio_common_vsprintf(memory, arguments)?, GdkStatus::Success)
+        }
+        "_time64" => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| GdkError::GuestMemory(argument(arguments, 0), 8))?
+                .as_secs() as i64;
+            let pointer = argument(arguments, 0);
+            if pointer != 0 {
+                memory
+                    .write(pointer, &(now as u64).to_le_bytes())
+                    .map_err(|_| GdkError::GuestMemory(pointer, 8))?;
+            }
+            (now as u64, GdkStatus::Success)
+        }
+        "?_Random_device@std@@YAIXZ" => {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.subsec_nanos() ^ duration.as_secs() as u32)
+                .unwrap_or(0);
+            let mixed = nanos
+                ^ std::process::id().rotate_left(13)
+                ^ (arguments.as_ptr() as usize as u32);
+            (u64::from(mixed.wrapping_mul(0x9e37_79b9)), GdkStatus::Success)
+        }
+        "IsProcessorFeaturePresent" => {
+            // Report only the instruction-set features this interpreter implements. The x64
+            // baseline and every SSE generation through 4.2 are present; AVX/AVX2 are emulated
+            // by the VEX decoder. XSAVE, AVX-512, and the ARM-only queries are not offered.
+            let supported = matches!(
+                argument(arguments, 0),
+                2 | 3 | 7 | 9 | 11 | 13 | 14 | 23 | 37 | 38 | 39 | 40 | 41
+            );
+            (u64::from(supported), GdkStatus::Success)
+        }
+        "RtlLookupFunctionEntry" => {
+            // This runtime does not publish a frame table for the guest image, so every lookup
+            // truthfully reports the leaf/no-entry case. Callers treat a null entry as an
+            // unwindable leaf frame instead of walking bytes that are not a RUNTIME_FUNCTION.
+            let image_base_pointer = argument(arguments, 1);
+            if image_base_pointer != 0 {
+                memory
+                    .write(image_base_pointer, &0_u64.to_le_bytes())
+                    .map_err(|_| GdkError::GuestMemory(image_base_pointer, 8))?;
+            }
+            (0, GdkStatus::Success)
+        }
+        "UnhandledExceptionFilter" => {
+            // No debugger or registered host filter: Windows' documented default is to let the
+            // process terminate, which is `EXCEPTION_EXECUTE_HANDLER`.
+            (1, GdkStatus::Success)
+        }
         _ => return Ok(None),
     };
     Ok(Some(result))
@@ -365,6 +539,406 @@ fn write_u32(
         .write(pointer, &value.to_le_bytes())
         .map_err(|_| GdkError::GuestMemory(pointer, 4))?;
     Ok((0, GdkStatus::Success))
+}
+
+/// Implements the UCRT's `__stdio_common_vsprintf` entry point from the documented six-argument
+/// form. The guest `va_list` is a pointer to the first variadic slot in the Microsoft x64 calling
+/// convention; integer and pointer arguments are eight-byte slots there. Conversion follows the
+/// C printf grammar and checks every guest read, so a malformed format reports a guest-memory
+/// error instead of formatting host data.
+fn stdio_common_vsprintf(
+    memory: &mut dyn Memory,
+    arguments: &[u64],
+) -> Result<u64, GdkError> {
+    let buffer = argument(arguments, 1);
+    let capacity = argument(arguments, 2) as usize;
+    let format_pointer = argument(arguments, 3);
+    let mut argument_pointer = argument(arguments, 5);
+    if capacity == 0 {
+        return Ok(0);
+    }
+    let format = read_guest_string(memory, format_pointer, 4096)?;
+    let mut output = String::new();
+    let mut index = 0_usize;
+    while index < format.len() {
+        let byte = format[index];
+        index += 1;
+        if byte != b'%' {
+            output.push(char::from(byte));
+            continue;
+        }
+        if index < format.len() && format[index] == b'%' {
+            output.push('%');
+            index += 1;
+            continue;
+        }
+        let mut left = false;
+        let mut plus = false;
+        let mut space = false;
+        let mut alternate = false;
+        let mut zero = false;
+        while index < format.len() {
+            match format[index] {
+                b'-' => left = true,
+                b'+' => plus = true,
+                b' ' => space = true,
+                b'#' => alternate = true,
+                b'0' => zero = true,
+                _ => break,
+            }
+            index += 1;
+        }
+        let mut width = 0_usize;
+        if index < format.len() && format[index] == b'*' {
+            index += 1;
+            let raw = read_guest_argument(memory, &mut argument_pointer)? as i32;
+            if raw < 0 {
+                left = true;
+                width = (-i64::from(raw)) as usize;
+            } else {
+                width = raw as usize;
+            }
+        } else {
+            while index < format.len() && format[index].is_ascii_digit() {
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(format[index] - b'0'));
+                index += 1;
+            }
+        }
+        let mut precision = None;
+        if index < format.len() && format[index] == b'.' {
+            index += 1;
+            let mut value = 0_usize;
+            let mut omitted = false;
+            if index < format.len() && format[index] == b'*' {
+                index += 1;
+                let raw = read_guest_argument(memory, &mut argument_pointer)? as i32;
+                if raw >= 0 {
+                    value = raw as usize;
+                    precision = Some(value);
+                } else {
+                    omitted = true;
+                }
+            } else {
+                while index < format.len() && format[index].is_ascii_digit() {
+                    value = value
+                        .saturating_mul(10)
+                        .saturating_add(usize::from(format[index] - b'0'));
+                    index += 1;
+                }
+            }
+            if !omitted && precision.is_none() {
+                precision = Some(value);
+            }
+        }
+        let mut length = 0_u8;
+        while index < format.len() {
+            match format[index] {
+                b'h' | b'l' | b'j' | b'z' | b't' | b'L' | b'I' => {
+                    let current = format[index];
+                    index += 1;
+                    if current == b'h' {
+                        if index < format.len() && format[index] == b'h' {
+                            length = 1;
+                            index += 1;
+                        } else {
+                            length = 3;
+                        }
+                    } else if index < format.len() && format[index] == current && current == b'l' {
+                        length = 2;
+                        index += 1;
+                    } else if current == b'I' {
+                        if index + 1 < format.len()
+                            && format[index] == b'6'
+                            && format[index + 1] == b'4'
+                        {
+                            length = 2;
+                            index += 2;
+                        } else if index + 1 < format.len()
+                            && format[index] == b'3'
+                            && format[index + 1] == b'2'
+                        {
+                            length = 0;
+                            index += 2;
+                        }
+                    } else if matches!(current, b'z' | b'j' | b't') {
+                        length = 2;
+                    } else {
+                        // Windows `long` is 32-bit on x64; `ll` above is the 64-bit form.
+                        length = if current == b'l' { 4 } else { 0 };
+                    }
+                }
+                _ => break,
+            }
+        }
+        if index >= format.len() {
+            output.push('%');
+            break;
+        }
+        let conversion = format[index];
+        index += 1;
+        let mut text = String::new();
+        match conversion {
+            b'c' => {
+                let value = read_guest_argument(memory, &mut argument_pointer)? as u8;
+                text.push(char::from(value));
+            }
+            b's' | b'S' => {
+                let pointer = read_guest_argument(memory, &mut argument_pointer)?;
+                if pointer == 0 {
+                    text.push_str("(null)");
+                } else if length == 2 || conversion == b'S' {
+                    let wide = read_guest_wide_string(memory, pointer, 1 << 20)?;
+                    text.push_str(&wide);
+                } else {
+                    let raw = read_guest_string(memory, pointer, 1 << 20)?;
+                    text.push_str(&String::from_utf8_lossy(&raw));
+                }
+                if let Some(limit) = precision {
+                    let mut end = limit.min(text.len());
+                    while end > 0 && !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.truncate(end);
+                }
+            }
+            b'd' | b'i' => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let value = match length {
+                    1 => i64::from(raw as i8),
+                    3 => i64::from(raw as i16),
+                    2 => raw as i64,
+                    _ => i64::from(raw as i32),
+                };
+                text = if plus && value >= 0 {
+                    format!("+{value}")
+                } else if space && value >= 0 {
+                    format!(" {value}")
+                } else {
+                    value.to_string()
+                };
+            }
+            b'u' | b'o' | b'x' | b'X' => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let value = match length {
+                    1 => raw & 0xff,
+                    3 => raw & 0xffff,
+                    2 => raw,
+                    _ => raw & 0xffff_ffff,
+                };
+                text = match conversion {
+                    b'u' => value.to_string(),
+                    b'o' => {
+                        if alternate {
+                            format!("0{value:o}")
+                        } else {
+                            format!("{value:o}")
+                        }
+                    }
+                    b'x' => {
+                        if alternate {
+                            format!("0x{value:x}")
+                        } else {
+                            format!("{value:x}")
+                        }
+                    }
+                    _ => {
+                        if alternate {
+                            format!("0X{value:X}")
+                        } else {
+                            format!("{value:X}")
+                        }
+                    }
+                };
+            }
+            b'p' => {
+                let value = read_guest_argument(memory, &mut argument_pointer)?;
+                text = format!("0x{value:x}");
+            }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let value = f64::from_bits(raw);
+                let precision = precision.unwrap_or(6);
+                text = match conversion {
+                    b'f' | b'F' => format!("{value:.precision$}"),
+                    b'e' | b'E' => format!("{value:.precision$e}"),
+                    _ => format!("{value:.precision$}"),
+                };
+                if plus && value >= 0.0 {
+                    text.insert(0, '+');
+                }
+            }
+            b'n' => {
+                let pointer = read_guest_argument(memory, &mut argument_pointer)?;
+                if pointer != 0 {
+                    let count = output.len() as i32;
+                    memory
+                        .write(pointer, &count.to_le_bytes())
+                        .map_err(|_| GdkError::GuestMemory(pointer, 4))?;
+                }
+            }
+            other => {
+                output.push('%');
+                output.push(char::from(other));
+                continue;
+            }
+        }
+        if let Some(precision) = precision {
+            if matches!(conversion, b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'p') {
+                let prefix = if text.starts_with(['+', '-', ' ']) {
+                    1
+                } else if text.starts_with("0x") || text.starts_with("0X") {
+                    2
+                } else {
+                    0
+                };
+                let digits = text.len().saturating_sub(prefix);
+                if precision > digits {
+                    text.insert_str(prefix, &"0".repeat(precision - digits));
+                }
+            }
+        }
+        let length = text.chars().count();
+        if width > length {
+            let padding = width - length;
+            if left {
+                output.push_str(&text);
+                output.extend(std::iter::repeat_n(' ', padding));
+            } else {
+                let integer = matches!(conversion, b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'p');
+                let fill = if zero && !(integer && precision.is_some()) {
+                    '0'
+                } else {
+                    ' '
+                };
+                if fill == '0' {
+                    // Zero padding goes after the sign or 0x prefix, as printf specifies.
+                    let prefix = if text.starts_with(['+', '-', ' ']) {
+                        1
+                    } else if text.starts_with("0x") || text.starts_with("0X") {
+                        2
+                    } else {
+                        0
+                    };
+                    output.push_str(&text[..prefix]);
+                    output.extend(std::iter::repeat_n(fill, padding));
+                    output.push_str(&text[prefix..]);
+                } else {
+                    output.extend(std::iter::repeat_n(fill, padding));
+                    output.push_str(&text);
+                }
+            }
+        } else {
+            output.push_str(&text);
+        }
+    }
+    let bytes = output.as_bytes();
+    let written = bytes.len().min(capacity.saturating_sub(1));
+    memory
+        .write(buffer, &bytes[..written])
+        .map_err(|_| GdkError::GuestMemory(buffer, written))?;
+    memory
+        .write(buffer + written as u64, &[0_u8])
+        .map_err(|_| GdkError::GuestMemory(buffer + written as u64, 1))?;
+    Ok(written as u64)
+}
+
+fn read_guest_argument(memory: &dyn Memory, pointer: &mut u64) -> Result<u64, GdkError> {
+    let mut bytes = [0_u8; 8];
+    memory
+        .read(*pointer, &mut bytes)
+        .map_err(|_| GdkError::GuestMemory(*pointer, 8))?;
+    *pointer = pointer.wrapping_add(8);
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn read_guest_string(
+    memory: &dyn Memory,
+    pointer: u64,
+    limit: usize,
+) -> Result<Vec<u8>, GdkError> {
+    let mut output = Vec::new();
+    let mut offset = 0_u64;
+    while output.len() < limit {
+        let mut byte = [0_u8; 1];
+        memory
+            .read(pointer.wrapping_add(offset), &mut byte)
+            .map_err(|_| GdkError::GuestMemory(pointer.wrapping_add(offset), 1))?;
+        if byte[0] == 0 {
+            return Ok(output);
+        }
+        output.push(byte[0]);
+        offset += 1;
+    }
+    Err(GdkError::GuestMemory(pointer, limit))
+}
+
+fn read_guest_wide_string(
+    memory: &dyn Memory,
+    pointer: u64,
+    limit: usize,
+) -> Result<String, GdkError> {
+    let mut output = String::new();
+    for index in 0..limit {
+        let address = pointer.wrapping_add((index as u64) * 2);
+        let mut bytes = [0_u8; 2];
+        memory
+            .read(address, &mut bytes)
+            .map_err(|_| GdkError::GuestMemory(address, 2))?;
+        let value = u16::from_le_bytes(bytes);
+        if value == 0 {
+            return Ok(output);
+        }
+        output.push(char::from_u32(u32::from(value)).unwrap_or('\u{fffd}'));
+    }
+    Err(GdkError::GuestMemory(pointer, limit))
+}
+
+/// Fills SYSTEM_LOGICAL_PROCESSOR_INFORMATION entries for the host's logical processors.
+///
+/// Each entry describes one processor core with a one-bit affinity mask; cache entries are not
+/// reported because this runtime has no cache topology to expose. The required-length query is
+/// the documented two-call pattern (ERROR_INSUFFICIENT_BUFFER, then the caller's buffer).
+fn get_logical_processor_information(
+    memory: &mut dyn Memory,
+    buffer: u64,
+    length_pointer: u64,
+) -> Result<(u64, GdkStatus), GdkError> {
+    if length_pointer == 0 {
+        return Ok((0, GdkStatus::InvalidParameter));
+    }
+    let processors = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(64);
+    let required = (processors * 32) as u32;
+    if buffer == 0 {
+        write_u32(memory, length_pointer, required)?;
+        set_last_error(122);
+        return Ok((0, GdkStatus::Success));
+    }
+    let mut supplied = [0_u8; 4];
+    memory
+        .read(length_pointer, &mut supplied)
+        .map_err(|_| GdkError::GuestMemory(length_pointer, 4))?;
+    if u32::from_le_bytes(supplied) < required {
+        write_u32(memory, length_pointer, required)?;
+        set_last_error(122);
+        return Ok((0, GdkStatus::Success));
+    }
+    let mut entries = vec![0_u8; required as usize];
+    for index in 0..processors {
+        let mask = 1_u64 << index;
+        entries[index * 32..index * 32 + 8].copy_from_slice(&mask.to_le_bytes());
+        // Relationship = RelationProcessorCore (0), union flags are zero.
+    }
+    memory
+        .write(buffer, &entries)
+        .map_err(|_| GdkError::GuestMemory(buffer, required as usize))?;
+    write_u32(memory, length_pointer, required)?;
+    set_last_error(0);
+    Ok((1, GdkStatus::Success))
 }
 
 const MAX_CRT_BLOCK: u64 = 256 * 1024 * 1024;
@@ -525,6 +1099,42 @@ fn strlen(memory: &dyn Memory, pointer: u64) -> Result<(u64, GdkStatus), GdkErro
         0,
         GdkStatus::NotSupported("string is not NUL-terminated within 1 MiB"),
     ))
+}
+
+/// ANSI string comparison with the CRT's return convention: the signed difference of the first
+/// differing bytes, or zero. `limit` is the maximum number of bytes inspected (`None` means the
+/// strings are compared through their NUL terminators).
+fn ansi_compare(
+    memory: &dyn Memory,
+    left: u64,
+    right: u64,
+    limit: Option<u64>,
+    case_insensitive: bool,
+) -> Result<(u64, GdkStatus), GdkError> {
+    let maximum = limit.unwrap_or(1_048_576).min(1_048_576);
+    for offset in 0..maximum {
+        let mut a = [0_u8; 1];
+        let mut b = [0_u8; 1];
+        memory
+            .read(left + offset, &mut a)
+            .map_err(|_| GdkError::GuestMemory(left + offset, 1))?;
+        memory
+            .read(right + offset, &mut b)
+            .map_err(|_| GdkError::GuestMemory(right + offset, 1))?;
+        let (a, b) = if case_insensitive {
+            (a[0].to_ascii_lowercase(), b[0].to_ascii_lowercase())
+        } else {
+            (a[0], b[0])
+        };
+        if a != b {
+            let difference = i32::from(a) - i32::from(b);
+            return Ok((difference as i64 as u64, GdkStatus::Success));
+        }
+        if a == 0 {
+            break;
+        }
+    }
+    Ok((0, GdkStatus::Success))
 }
 
 fn current_last_error() -> u32 {
@@ -746,5 +1356,45 @@ mod tests {
             .expect("oversized memset")
             .expect("implemented");
         assert!(!refused.is_success(), "oversized requests are refused");
+    }
+
+    fn sprintf(format: &str, arguments: &[u64]) -> String {
+        let mut memory = Buffer(vec![0_u8; 0x4000]);
+        memory
+            .write(0x10, format.as_bytes())
+            .expect("format fits");
+        memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
+        for (index, value) in arguments.iter().enumerate() {
+            memory
+                .write(0x200 + index as u64 * 8, &value.to_le_bytes())
+                .expect("argument fits");
+        }
+        stdio_common_vsprintf(
+            &mut memory,
+            &[0, 0x1000, 0x1000, 0x10, 0, 0x200],
+        )
+        .expect("printf");
+        let end = memory.0[0x1000..]
+            .iter()
+            .position(|byte| *byte == 0)
+            .expect("terminator");
+        String::from_utf8(memory.0[0x1000..0x1000 + end].to_vec()).expect("utf-8")
+    }
+
+    #[test]
+    fn printf_handles_sign_padding_star_width_and_integer_lengths() {
+        assert_eq!(sprintf("%d", &[(-42_i64) as u64]), "-42");
+        assert_eq!(sprintf("%05d", &[(-42_i64) as u64]), "-0042");
+        assert_eq!(sprintf("%*d", &[5, 42]), "   42");
+        assert_eq!(sprintf("%*d", &[(-5_i64) as u64, 42]), "42   ");
+        assert_eq!(sprintf("%zu", &[0x1_0000_0000]), "4294967296");
+        assert_eq!(sprintf("%I64d", &[u64::MAX]), "-1");
+        assert_eq!(sprintf("%hhd", &[0x1234]), "52");
+        assert_eq!(sprintf("%hd", &[0x12345]), "9029");
+        assert_eq!(sprintf("%ld", &[0x1_0000_0000]), "0");
+        assert_eq!(sprintf("%.5d", &[42]), "00042");
+        assert_eq!(sprintf("%.5x", &[42]), "0002a");
+        // The 0 flag is ignored for an integer conversion that has a precision.
+        assert_eq!(sprintf("%08.5d", &[42]), "   00042");
     }
 }

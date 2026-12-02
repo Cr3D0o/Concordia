@@ -24,6 +24,10 @@ const EXTRA_SPACE: u64 = 0x2_0000;
 /// The GDK heap reserved inside the guest space when an image is loaded. Allocations the guest
 /// receives from `XMemVirtualAlloc` live here, so the guest can dereference them directly.
 pub const DEFAULT_GDK_HEAP: u64 = 8 * 1024 * 1024;
+/// Virtual address space kept free for the two GPU virtual-memory reservations the Xbox D3D12
+/// startup contract requests (2 x 24 GiB). It is reserved, never committed in bulk; pages become
+/// readable and writable when the guest actually allocates a GPU resource in the range.
+const GPU_VIRTUAL_RESERVE: u64 = 48 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoadOptions {
@@ -395,10 +399,22 @@ impl Memory for LoadedXbox {
                 out.copy_from_slice(&bytes);
                 Ok(())
             }
-            _ => Err(CpuError::Memory {
-                rip: address,
-                length,
-            }),
+            other => {
+                if std::env::var_os("ARCANE_TRACE").is_some() {
+                    let region = self.space.with(|space| {
+                        space.region_at(address).map(|region| {
+                            format!("{} 0x{:x}+0x{:x}", region.label, region.start, region.len)
+                        })
+                    });
+                    eprintln!(
+                        "[MEMFAIL] read 0x{address:x} len={length} region={region:?} error={other:?}"
+                    );
+                }
+                Err(CpuError::Memory {
+                    rip: address,
+                    length,
+                })
+            }
         }
     }
 
@@ -460,6 +476,7 @@ pub fn load(
         .reservation_size
         .checked_add(EXTRA_SPACE)
         .and_then(|size| size.checked_add(DEFAULT_GDK_HEAP))
+        .and_then(|size| size.checked_add(GPU_VIRTUAL_RESERVE))
         .ok_or_else(|| LoadError::Plan("the reservation overflows".to_owned()))?;
     let requested_base = options.image_base.unwrap_or(plan.image_base);
     let mut space = GuestSpace::reserve(requested_base, reserved)?;

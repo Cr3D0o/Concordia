@@ -22,11 +22,29 @@ use crate::threads::ThreadMemory;
 use crate::tls::TlsLayout;
 use arcane_cpu::{CpuError, GuestState, HostCall, Interpreter, Memory};
 use arcane_mem::{Protection, RegionKind};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+/// Dynamic host-call tokens live above guest addresses and below no host pointer. The
+/// interpreter checks this map before fetching an instruction, so a token need not be mapped.
+const DYNAMIC_TOKEN_BASE: u64 = 0xe1fb_0000_0000_0000;
+/// Dynamic exports with a real implementation. Modules are the API-set spellings the title
+/// requests; `kernel32` is included as the conventional alias.
+const DYNAMIC_MODULES: [&str; 3] = [
+    "api-ms-win-core-synch-l1-2-0.dll",
+    "api-ms-win-core-synch-l1-1-0.dll",
+    "kernel32.dll",
+];
+const CONDITION_EXPORTS: [&str; 4] = [
+    "InitializeConditionVariable",
+    "SleepConditionVariableCS",
+    "WakeConditionVariable",
+    "WakeAllConditionVariable",
+];
 
 /// Registers that carry the first four Microsoft x64 arguments: RCX, RDX, R8, R9.
 pub const ARGUMENT_REGISTERS: [usize; 4] = [1, 2, 8, 9];
@@ -178,8 +196,18 @@ impl HostCall for GdkImport {
         for (index, slot) in arguments.iter_mut().take(count.min(8)).enumerate() {
             *slot = read_argument(memory, state, index)?;
         }
+        if self.function == "RtlCaptureContext" {
+            return capture_context(state, memory, arguments[0]);
+        }
         if matches!(self.function.as_str(), "_initterm" | "_initterm_e") {
             return self.initterm(state, memory, &arguments[..count]);
+        }
+        if CONDITION_EXPORTS.contains(&self.function.as_str())
+        {
+            return self.condition_call(state, memory, &arguments[..count]);
+        }
+        if let Some(result) = crt_math(&self.function, state) {
+            return result;
         }
         if let Some(runtime) = &self.runtime {
             if is_thread_export(&self.module, &self.function) {
@@ -229,7 +257,10 @@ impl GdkImport {
         arguments: &[u64],
     ) -> Result<(), CpuError> {
         const MAX_INITIALIZERS: u64 = 4096;
-        const INITIALIZER_LIMIT: u64 = 10_000_000;
+        // A single static initializer can legitimately decode a large embedded table (the
+        // arithmetic decoder below is instruction dense), so this guard is deliberately well
+        // above normal initialization cost while still bounding a runaway guest loop.
+        const INITIALIZER_LIMIT: u64 = 500_000_000;
         let begin = arguments.first().copied().unwrap_or(0);
         let end = arguments.get(1).copied().unwrap_or(0);
         if end < begin || (end - begin) % 8 != 0 {
@@ -367,6 +398,65 @@ impl GdkImport {
         }
         Ok(())
     }
+
+    fn condition_call(
+        &self,
+        state: &mut GuestState,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(), CpuError> {
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            CpuError::Host(format!(
+                "{}!{} needs the guest thread runtime",
+                self.module, self.function
+            ))
+        })?;
+        let address = arguments.first().copied().unwrap_or(0);
+        let value = match self.function.as_str() {
+            "InitializeConditionVariable" => {
+                if address == 0 {
+                    crate::windows::set_last_error(87);
+                    0
+                } else {
+                    1
+                }
+            }
+            "WakeConditionVariable" => runtime.wake_condition(address, false)?,
+            "WakeAllConditionVariable" => runtime.wake_condition(address, true)?,
+            "SleepConditionVariableCS" => {
+                let critical_section = arguments.get(1).copied().unwrap_or(0);
+                let timeout = arguments.get(2).copied().unwrap_or(INFINITE) as u32;
+                if trace_enabled() {
+                    // x64 register order: RAX, RCX, RDX, RBX, RSP, ...
+                    let guard_pointer = state.registers[3];
+                    let mut guard = [0_u8; 4];
+                    let guard_value = memory
+                        .read(guard_pointer, &mut guard)
+                        .map(|()| i32::from_le_bytes(guard))
+                        .unwrap_or(i32::MIN);
+                    eprintln!(
+                        "[CV] call return=0x{:x} cv=0x{:x} cs=0x{:x} timeout={} rbx=0x{:x} guard={}",
+                        state.rip, address, critical_section, timeout, guard_pointer, guard_value
+                    );
+                }
+                runtime.sleep_condition_cs(
+                    address,
+                    critical_section,
+                    timeout,
+                    memory,
+                    &self.gdk,
+                )?
+            }
+            other => {
+                return Err(CpuError::Host(format!(
+                    "{}!{other} is not a condition-variable export",
+                    self.module
+                )));
+            }
+        };
+        state.registers[GuestState::RAX] = value;
+        Ok(())
+    }
 }
 
 fn initializer_return_slot(stack: u64) -> Result<u64, CpuError> {
@@ -448,6 +538,7 @@ impl XboxDispatch {
     ) -> DispatchReport {
         if let Ok(mut gdk) = self.gdk.lock() {
             gdk.set_image_base(loaded.image_base);
+            gdk.bind_guest_space(Arc::clone(&loaded.space));
         }
         self.install_imports_with_tls(
             &loaded.imports,
@@ -471,7 +562,7 @@ impl XboxDispatch {
         interpreter: &mut Interpreter,
         tls: Option<Arc<TlsLayout>>,
     ) -> DispatchReport {
-        let routes: Vec<Route> = imports
+        let mut routes: Vec<Route> = imports
             .symbols
             .iter()
             .filter_map(|symbol| {
@@ -483,6 +574,28 @@ impl XboxDispatch {
                 })
             })
             .collect();
+        // Dynamic exports are not in the static IAT. Give each implemented one a host-call
+        // token now, register the aliases the guest may request, and tell GDK which tokens
+        // `GetProcAddress` may return. A name outside this table still resolves to NULL.
+        let mut dynamic_exports = HashMap::new();
+        for (index, function) in CONDITION_EXPORTS.iter().enumerate() {
+            let token = DYNAMIC_TOKEN_BASE + (index as u64) * 0x10;
+            for module in DYNAMIC_MODULES {
+                dynamic_exports.insert(
+                    (gdk::normalize_module(module), (*function).to_owned()),
+                    token,
+                );
+            }
+            routes.push(Route {
+                module: "api-ms-win-core-synch-l1-2-0.dll".to_owned(),
+                function: (*function).to_owned(),
+                token,
+                probe: false,
+            });
+        }
+        if let Ok(mut gdk) = self.gdk.lock() {
+            gdk.set_dynamic_exports(dynamic_exports);
+        }
         let routes = Arc::new(routes);
         let runtime = Arc::new(ThreadRuntime::new(Arc::clone(&routes)).with_tls_layout(tls));
         let mut report = DispatchReport::default();
@@ -542,6 +655,18 @@ impl XboxDispatch {
                 }
             }
         }
+        for route in routes.iter().filter(|route| route.token >= DYNAMIC_TOKEN_BASE) {
+            interpreter.register_host(
+                route.token,
+                Box::new(GdkImport {
+                    module: route.module.clone(),
+                    function: route.function.clone(),
+                    gdk: Arc::clone(&self.gdk),
+                    runtime: Some(Arc::clone(&runtime)),
+                    routes: Arc::clone(&routes),
+                }),
+            );
+        }
         self.report = report.clone();
         report
     }
@@ -589,6 +714,35 @@ struct GuestEvent {
     signaled: bool,
 }
 
+struct GuestSemaphore {
+    handle: u64,
+    count: u32,
+    maximum: u32,
+}
+
+/// A Windows mutex is recursive and owned by the thread that acquired it. The count records
+/// nested acquisitions, as `ReleaseMutex` must unwind exactly as many times as `WaitForSingleObject`
+/// acquired it before another thread can take ownership.
+struct GuestMutex {
+    handle: u64,
+    owner: Option<u32>,
+    count: u32,
+}
+
+/// One guest condition variable. Waiters register before releasing their critical section, so a
+/// wake cannot be lost between the release and the wait; the guest predicate remains protected by
+/// the guest critical section as Windows requires.
+struct GuestCondition {
+    state: Mutex<ConditionState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct ConditionState {
+    next_waiter: u64,
+    waiters: HashSet<u64>,
+}
+
 /// Host-backed guest threads and the handles the guest waits on.
 ///
 /// A thread is a real host thread running its own interpreter over the same
@@ -602,7 +756,10 @@ struct ThreadRuntime {
     next_event_handle: AtomicU64,
     next_id: AtomicU32,
     events: Mutex<Vec<GuestEvent>>,
+    semaphores: Mutex<Vec<GuestSemaphore>>,
+    mutexes: Mutex<Vec<GuestMutex>>,
     event_condition: Condvar,
+    conditions: Mutex<HashMap<u64, Arc<GuestCondition>>>,
     tls: Option<Arc<TlsLayout>>,
 }
 
@@ -615,7 +772,10 @@ impl ThreadRuntime {
             next_event_handle: AtomicU64::new(0x1000),
             next_id: AtomicU32::new(2),
             events: Mutex::new(Vec::new()),
+            semaphores: Mutex::new(Vec::new()),
+            mutexes: Mutex::new(Vec::new()),
             event_condition: Condvar::new(),
+            conditions: Mutex::new(HashMap::new()),
             tls: None,
         }
     }
@@ -635,6 +795,10 @@ impl ThreadRuntime {
         match function {
             "CreateThread" => self.create(arguments, memory, gdk),
             "CreateEventW" | "CreateEventA" => self.create_event(arguments),
+            "CreateMutexW" | "CreateMutexA" => self.create_mutex(arguments),
+            "ReleaseMutex" => self.release_mutex(arguments),
+            "CreateSemaphoreExW" => self.create_semaphore(arguments),
+            "ReleaseSemaphore" => self.release_semaphore(arguments, memory),
             "SetEvent" => self.set_event(arguments),
             "ResetEvent" => self.reset_event(arguments),
             "WaitForSingleObject" | "WaitForSingleObjectEx" => self.wait(arguments),
@@ -913,7 +1077,25 @@ impl ThreadRuntime {
             .iter()
             .any(|record| record.handle == handle);
         if !is_thread {
-            return self.wait_event(handle, timeout);
+            let is_mutex = self
+                .mutexes
+                .lock()
+                .map_err(|_| CpuError::Host("the guest mutex table is poisoned".to_owned()))?
+                .iter()
+                .any(|mutex| mutex.handle == handle);
+            if is_mutex {
+                return self.wait_mutex(handle, timeout);
+            }
+            let is_event = self
+                .events
+                .lock()
+                .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?
+                .iter()
+                .any(|event| event.handle == handle);
+            if is_event {
+                return self.wait_event(handle, timeout);
+            }
+            return self.wait_semaphore(handle, timeout);
         }
         let (receiver, join) = {
             let mut threads = self
@@ -986,7 +1168,26 @@ impl ThreadRuntime {
                 .lock()
                 .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?;
             let Some(index) = events.iter().position(|event| event.handle == handle) else {
-                return Ok(0);
+                drop(events);
+                let mut semaphores = self
+                    .semaphores
+                    .lock()
+                    .map_err(|_| CpuError::Host("the guest semaphore table is poisoned".to_owned()))?;
+                let Some(index) = semaphores.iter().position(|item| item.handle == handle) else {
+                    drop(semaphores);
+                    let mut mutexes = self.mutexes.lock().map_err(|_| {
+                        CpuError::Host("the guest mutex table is poisoned".to_owned())
+                    })?;
+                    let Some(index) = mutexes.iter().position(|item| item.handle == handle)
+                    else {
+                        return Ok(0);
+                    };
+                    mutexes.remove(index);
+                    self.event_condition.notify_all();
+                    return Ok(1);
+                };
+                semaphores.remove(index);
+                return Ok(1);
             };
             events.remove(index);
             return Ok(1);
@@ -1033,6 +1234,217 @@ impl ThreadRuntime {
             );
         }
         Ok(handle)
+    }
+
+    fn create_mutex(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        if arguments.get(2).copied().unwrap_or(0) != 0 {
+            return Err(CpuError::Host(
+                "kernel32!CreateMutex: named mutexes are not implemented".to_owned(),
+            ));
+        }
+        let initial_owner = arguments.get(1).copied().unwrap_or(0) != 0;
+        let handle = self.next_event_handle.fetch_add(1, Ordering::Relaxed);
+        let owner = initial_owner.then(|| CURRENT_THREAD_ID.with(std::cell::Cell::get));
+        self.mutexes
+            .lock()
+            .map_err(|_| CpuError::Host("the guest mutex table is poisoned".to_owned()))?
+            .push(GuestMutex {
+                handle,
+                owner,
+                count: u32::from(initial_owner),
+            });
+        if trace_enabled() {
+            eprintln!("[MUTEX] created handle=0x{handle:x} initial_owner={initial_owner}");
+        }
+        Ok(handle)
+    }
+
+    fn wait_mutex(&self, handle: u64, timeout: u32) -> Result<u64, CpuError> {
+        let current = CURRENT_THREAD_ID.with(std::cell::Cell::get);
+        let mut mutexes = self
+            .mutexes
+            .lock()
+            .map_err(|_| CpuError::Host("the guest mutex table is poisoned".to_owned()))?;
+        let deadline = (u64::from(timeout) != INFINITE)
+            .then(|| std::time::Instant::now() + Duration::from_millis(u64::from(timeout)));
+        loop {
+            let mutex = mutexes
+                .iter_mut()
+                .find(|mutex| mutex.handle == handle)
+                .ok_or_else(|| {
+                    CpuError::Host(format!("WaitForSingleObject: handle {handle} is not open"))
+                })?;
+            if mutex.owner.is_none() {
+                mutex.owner = Some(current);
+                mutex.count = 1;
+                if trace_enabled() {
+                    eprintln!("[MUTEX] wait handle=0x{handle:x} thread={current} acquired");
+                }
+                return Ok(WAIT_OBJECT_0);
+            }
+            if mutex.owner == Some(current) {
+                mutex.count = mutex.count.saturating_add(1);
+                if trace_enabled() {
+                    eprintln!(
+                        "[MUTEX] wait handle=0x{handle:x} thread={current} recursive count={}",
+                        mutex.count
+                    );
+                }
+                return Ok(WAIT_OBJECT_0);
+            }
+            let now = std::time::Instant::now();
+            if let Some(deadline) = deadline {
+                if now >= deadline {
+                    return Ok(WAIT_TIMEOUT);
+                }
+                let (next, timed_out) = self
+                    .event_condition
+                    .wait_timeout(mutexes, deadline.saturating_duration_since(now))
+                    .map_err(|_| CpuError::Host("the guest mutex table is poisoned".to_owned()))?;
+                mutexes = next;
+                if timed_out.timed_out() && std::time::Instant::now() >= deadline {
+                    return Ok(WAIT_TIMEOUT);
+                }
+            } else {
+                mutexes = self
+                    .event_condition
+                    .wait(mutexes)
+                    .map_err(|_| CpuError::Host("the guest mutex table is poisoned".to_owned()))?;
+            }
+        }
+    }
+
+    fn release_mutex(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let current = CURRENT_THREAD_ID.with(std::cell::Cell::get);
+        let mut mutexes = self
+            .mutexes
+            .lock()
+            .map_err(|_| CpuError::Host("the guest mutex table is poisoned".to_owned()))?;
+        let Some(mutex) = mutexes.iter_mut().find(|mutex| mutex.handle == handle) else {
+            return Ok(0);
+        };
+        if mutex.owner != Some(current) {
+            return Ok(0);
+        }
+        mutex.count = mutex.count.saturating_sub(1);
+        if mutex.count == 0 {
+            mutex.owner = None;
+            drop(mutexes);
+            self.event_condition.notify_all();
+        }
+        if trace_enabled() {
+            eprintln!("[MUTEX] release handle=0x{handle:x} thread={current}");
+        }
+        Ok(1)
+    }
+
+    fn create_semaphore(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        if arguments.get(3).copied().unwrap_or(0) != 0 {
+            return Err(CpuError::Host(
+                "kernel32!CreateSemaphoreExW: named semaphores are not implemented".to_owned(),
+            ));
+        }
+        let initial = arguments.get(1).copied().unwrap_or(0) as u32;
+        let maximum = arguments.get(2).copied().unwrap_or(0) as u32;
+        if maximum == 0 || initial > maximum {
+            return Ok(0);
+        }
+        let handle = self.next_event_handle.fetch_add(1, Ordering::Relaxed);
+        self.semaphores
+            .lock()
+            .map_err(|_| CpuError::Host("the guest semaphore table is poisoned".to_owned()))?
+            .push(GuestSemaphore {
+                handle,
+                count: initial,
+                maximum,
+            });
+        if trace_enabled() {
+            eprintln!("[SEM] created handle=0x{handle:x} initial={initial} max={maximum}");
+        }
+        Ok(handle)
+    }
+
+    fn release_semaphore(
+        &self,
+        arguments: &[u64],
+        memory: &mut dyn Memory,
+    ) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let release = arguments.get(1).copied().unwrap_or(0) as u32;
+        let previous_pointer = arguments.get(2).copied().unwrap_or(0);
+        if release == 0 {
+            return Ok(0);
+        }
+        let mut semaphores = self
+            .semaphores
+            .lock()
+            .map_err(|_| CpuError::Host("the guest semaphore table is poisoned".to_owned()))?;
+        let Some(semaphore) = semaphores.iter_mut().find(|item| item.handle == handle) else {
+            return Ok(0);
+        };
+        let Some(next) = semaphore.count.checked_add(release) else {
+            return Ok(0);
+        };
+        if next > semaphore.maximum {
+            return Ok(0);
+        }
+        let previous = semaphore.count;
+        semaphore.count = next;
+        drop(semaphores);
+        if previous_pointer != 0 {
+            memory.write(previous_pointer, &previous.to_le_bytes())?;
+        }
+        self.event_condition.notify_all();
+        if trace_enabled() {
+            eprintln!(
+                "[SEM] release handle=0x{handle:x} count={release} previous={previous} now={next}"
+            );
+        }
+        Ok(1)
+    }
+
+    fn wait_semaphore(&self, handle: u64, timeout: u32) -> Result<u64, CpuError> {
+        let mut semaphores = self
+            .semaphores
+            .lock()
+            .map_err(|_| CpuError::Host("the guest semaphore table is poisoned".to_owned()))?;
+        let deadline = (u64::from(timeout) != INFINITE)
+            .then(|| std::time::Instant::now() + Duration::from_millis(u64::from(timeout)));
+        loop {
+            let semaphore = semaphores
+                .iter_mut()
+                .find(|item| item.handle == handle)
+                .ok_or_else(|| {
+                    CpuError::Host(format!("WaitForSingleObject: handle {handle} is not open"))
+                })?;
+            if semaphore.count > 0 {
+                semaphore.count -= 1;
+                if trace_enabled() {
+                    eprintln!("[SEM] wait handle=0x{handle:x} -> WAIT_OBJECT_0");
+                }
+                return Ok(WAIT_OBJECT_0);
+            }
+            let Some(deadline) = deadline else {
+                semaphores = self
+                    .event_condition
+                    .wait(semaphores)
+                    .map_err(|_| CpuError::Host("the guest semaphore table is poisoned".to_owned()))?;
+                continue;
+            };
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Ok(WAIT_TIMEOUT);
+            }
+            let (next, timed_out) = self
+                .event_condition
+                .wait_timeout(semaphores, deadline.saturating_duration_since(now))
+                .map_err(|_| CpuError::Host("the guest semaphore table is poisoned".to_owned()))?;
+            semaphores = next;
+            if timed_out.timed_out() && std::time::Instant::now() >= deadline {
+                return Ok(WAIT_TIMEOUT);
+            }
+        }
     }
 
     fn wait_event(&self, handle: u64, timeout: u32) -> Result<u64, CpuError> {
@@ -1118,6 +1530,165 @@ impl ThreadRuntime {
         event.signaled = false;
         Ok(1)
     }
+
+    fn condition(&self, address: u64) -> Result<Arc<GuestCondition>, CpuError> {
+        let mut conditions = self
+            .conditions
+            .lock()
+            .map_err(|_| CpuError::Host("the guest condition table is poisoned".to_owned()))?;
+        Ok(Arc::clone(conditions.entry(address).or_insert_with(|| {
+            Arc::new(GuestCondition {
+                state: Mutex::new(ConditionState::default()),
+                wake: Condvar::new(),
+            })
+        })))
+    }
+
+    fn wake_condition(&self, address: u64, all: bool) -> Result<u64, CpuError> {
+        if address == 0 {
+            crate::windows::set_last_error(87); // ERROR_INVALID_PARAMETER
+            return Ok(0);
+        }
+        let condition = self.condition(address)?;
+        let mut state = condition
+            .state
+            .lock()
+            .map_err(|_| CpuError::Host("a guest condition is poisoned".to_owned()))?;
+        if state.waiters.is_empty() {
+            return Ok(1);
+        }
+        if all {
+            state.waiters.clear();
+            condition.wake.notify_all();
+        } else {
+            if let Some(waiter) = state.waiters.iter().next().copied() {
+                state.waiters.remove(&waiter);
+                condition.wake.notify_one();
+            }
+        }
+        Ok(1)
+    }
+
+    /// Windows' atomic condition-variable wait: register before releasing the critical section,
+    /// then block on the host condition. The critical section is reacquired before returning, so
+    /// the guest's predicate remains protected. No wake is manufactured on timeout.
+    fn sleep_condition_cs(
+        &self,
+        address: u64,
+        critical_section: u64,
+        timeout: u32,
+        memory: &mut dyn Memory,
+        gdk: &Arc<Mutex<Gdk>>,
+    ) -> Result<u64, CpuError> {
+        if address == 0 || critical_section == 0 {
+            crate::windows::set_last_error(87); // ERROR_INVALID_PARAMETER
+            return Ok(0);
+        }
+        let condition = self.condition(address)?;
+        let mut state = condition
+            .state
+            .lock()
+            .map_err(|_| CpuError::Host("a guest condition is poisoned".to_owned()))?;
+        let waiter = state.next_waiter;
+        state.next_waiter = state.next_waiter.wrapping_add(1);
+        state.waiters.insert(waiter);
+
+        // Registering the waiter while still holding the critical section closes the lost-wake
+        // race: a waker cannot set the predicate and call WakeAll until the guest section is
+        // released, which happens after the registration above.
+        let released = {
+            let mut gdk = gdk
+                .lock()
+                .map_err(|_| CpuError::Host("the GDK state is poisoned".to_owned()))?;
+            gdk.leave_critical_section(memory, &[critical_section])
+                .map_err(|error| {
+                    CpuError::Host(format!("SleepConditionVariableCS: {error}"))
+                })?
+        };
+        if !released.1.is_success() {
+            state.waiters.remove(&waiter);
+            crate::windows::set_last_error(87); // ERROR_INVALID_PARAMETER
+            return Ok(0);
+        }
+
+        let deadline = (u64::from(timeout) != INFINITE).then(|| {
+            std::time::Instant::now() + Duration::from_millis(u64::from(timeout))
+        });
+        let mut timed_out = false;
+        while state.waiters.contains(&waiter) {
+            let Some(deadline) = deadline else {
+                state = condition
+                    .wake
+                    .wait(state)
+                    .map_err(|_| CpuError::Host("a guest condition is poisoned".to_owned()))?;
+                continue;
+            };
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                timed_out = true;
+                break;
+            }
+            let (next, outcome) = condition
+                .wake
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .map_err(|_| CpuError::Host("a guest condition is poisoned".to_owned()))?;
+            state = next;
+            if outcome.timed_out() && std::time::Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+        }
+        state.waiters.remove(&waiter);
+        drop(state);
+
+        // Reacquire the guest critical section even after a timeout, as Windows does. The
+        // single-thread CRT path never contends; a real waker can still hold the section while
+        // this thread wakes, so retry without holding the GDK mutex. This is not a fake success:
+        // the wait result is real and the guest state is written by the normal enter path.
+        loop {
+            let entered = {
+                let mut gdk = gdk
+                    .lock()
+                    .map_err(|_| CpuError::Host("the GDK state is poisoned".to_owned()))?;
+                gdk.enter_critical_section(memory, &[critical_section])
+                    .map_err(|error| {
+                        CpuError::Host(format!("SleepConditionVariableCS: {error}"))
+                    })?
+            };
+            match entered.1 {
+                GdkStatus::Success => break,
+                GdkStatus::NotSupported(_) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                status => {
+                    return Err(CpuError::Host(format!(
+                        "SleepConditionVariableCS: could not reacquire the critical section ({})",
+                        status.label()
+                    )));
+                }
+            }
+        }
+
+        if timed_out {
+            crate::windows::set_last_error(1460); // ERROR_TIMEOUT
+            if trace_enabled() {
+                eprintln!(
+                    "[CV] SleepConditionVariableCS cv=0x{:x} cs=0x{:x} timeout={} -> TIMEOUT",
+                    address, critical_section, timeout
+                );
+            }
+            Ok(0)
+        } else {
+            crate::windows::set_last_error(0);
+            if trace_enabled() {
+                eprintln!(
+                    "[CV] SleepConditionVariableCS cv=0x{:x} cs=0x{:x} -> WAKE",
+                    address, critical_section
+                );
+            }
+            Ok(1)
+        }
+    }
 }
 
 /// Optional, environment-controlled diagnostics for the real GTA VI trace. The output is concise
@@ -1138,6 +1709,11 @@ pub fn is_thread_export(module: &str, function: &str) -> bool {
             "CreateThread"
                 | "CreateEventW"
                 | "CreateEventA"
+                | "CreateMutexW"
+                | "CreateMutexA"
+                | "ReleaseMutex"
+                | "CreateSemaphoreExW"
+                | "ReleaseSemaphore"
                 | "SetEvent"
                 | "ResetEvent"
                 | "WaitForSingleObject"
@@ -1148,12 +1724,82 @@ pub fn is_thread_export(module: &str, function: &str) -> bool {
         )
 }
 
+/// Floating-point CRT math uses the Microsoft x64 convention: arguments arrive in XMM0..XMM3
+/// and the scalar result returns in XMM0. The generic integer dispatcher cannot represent that,
+/// so these exports are executed from the guest register state directly.
+fn crt_math(function: &str, state: &mut GuestState) -> Option<Result<(), CpuError>> {
+    let x = f32::from_bits(state.xmm[0] as u32);
+    let y = f32::from_bits(state.xmm[1] as u32);
+    let single = match function {
+        "tanf" => x.tan(),
+        "sinf" => x.sin(),
+        "cosf" => x.cos(),
+        "atanf" => x.atan(),
+        "asinf" => x.asin(),
+        "acosf" => x.acos(),
+        "sqrtf" => x.sqrt(),
+        "fabsf" => x.abs(),
+        "floorf" => x.floor(),
+        "ceilf" => x.ceil(),
+        "truncf" => x.trunc(),
+        "expf" => x.exp(),
+        "exp2f" => x.exp2(),
+        "logf" => x.ln(),
+        "log2f" => x.log2(),
+        "log10f" => x.log10(),
+        "powf" => x.powf(y),
+        "fmodf" => x % y,
+        "atan2f" => x.atan2(y),
+        "fminf" => x.min(y),
+        "fmaxf" => x.max(y),
+        _ => {
+            let x = f64::from_bits(state.xmm[0] as u64);
+            let y = f64::from_bits(state.xmm[1] as u64);
+            let value = match function {
+                "tan" => x.tan(),
+                "sin" => x.sin(),
+                "cos" => x.cos(),
+                "atan" => x.atan(),
+                "asin" => x.asin(),
+                "acos" => x.acos(),
+                "sqrt" => x.sqrt(),
+                "fabs" => x.abs(),
+                "floor" => x.floor(),
+                "ceil" => x.ceil(),
+                "exp" => x.exp(),
+                "log" => x.ln(),
+                "pow" => x.powf(y),
+                "fmod" => x % y,
+                "atan2" => x.atan2(y),
+                _ => return None,
+            };
+            state.xmm[0] = u128::from(value.to_bits());
+            state.registers[GuestState::RAX] = 0;
+            return Some(Ok(()));
+        }
+    };
+    state.xmm[0] = u128::from(single.to_bits());
+    state.registers[GuestState::RAX] = 0;
+    Some(Ok(()))
+}
+
 /// How many arguments an export takes, so only real arguments are read from the stack.
 pub fn argument_count(module: &str, function: &str) -> usize {
+    match function {
+        "InitializeConditionVariable" | "WakeConditionVariable" | "WakeAllConditionVariable" => {
+            return 1;
+        }
+        "SleepConditionVariableCS" => return 3,
+        _ => {}
+    }
     if is_thread_export(module, function) {
         return match function {
             "CreateThread" => 6,
             "CreateEventW" | "CreateEventA" => 4,
+            "CreateMutexW" | "CreateMutexA" => 3,
+            "ReleaseMutex" => 1,
+            "CreateSemaphoreExW" => 6,
+            "ReleaseSemaphore" => 3,
             "SetEvent" | "ResetEvent" => 1,
             "WaitForSingleObject" => 2,
             "WaitForSingleObjectEx" => 3,
@@ -1168,7 +1814,7 @@ pub fn argument_count(module: &str, function: &str) -> usize {
         }
     }
     match (gdk::normalize_module(module).as_str(), function) {
-        ("xmem", "XMemVirtualAlloc") => 4,
+        ("xmem", "XMemVirtualAlloc") => 5,
         ("xmem", "XMemVirtualFree") => 3,
         ("xmem", "XMemGetStats") => 1,
         ("xgameruntime", "XGameGetXboxTitleId") => 1,
@@ -1180,6 +1826,7 @@ pub fn argument_count(module: &str, function: &str) -> usize {
         ("kernel32", "CloseHandle") => 1,
         ("kernel32", "GetCurrentThreadId") => 0,
         ("kernel32", "Sleep") => 1,
+        (_, "D3D12ConfigureVirtualMemoryX") => 1,
         (_, function) if function.starts_with("D3D12X") => 3,
         _ => 0,
     }
@@ -1202,6 +1849,56 @@ fn read_argument(memory: &dyn Memory, state: &GuestState, index: usize) -> Resul
         .read(address, &mut bytes)
         .map_err(|_| CpuError::Host(format!("cannot read guest argument at 0x{address:x}")))?;
     Ok(u64::from_le_bytes(bytes))
+}
+
+/// Fills an AMD64 `CONTEXT` with the live guest register state for `RtlCaptureContext`.
+///
+/// The layout is the documented x64 CONTEXT: control fields at 0x30, integer registers as
+/// 16-byte slots from 0x78, and RIP at 0x178. Capturing the real state (rather than a canned
+/// record) keeps stack-relative feature probes and exception machinery consistent.
+fn capture_context(
+    state: &GuestState,
+    memory: &mut dyn Memory,
+    pointer: u64,
+) -> Result<(), CpuError> {
+    if pointer == 0 {
+        return Err(CpuError::Host(
+            "RtlCaptureContext needs a non-null CONTEXT pointer".to_owned(),
+        ));
+    }
+    const CONTEXT_SIZE: usize = 0x4d0;
+    let mut raw = [0_u8; CONTEXT_SIZE];
+    raw[0x30..0x34].copy_from_slice(&0x0010_000f_u32.to_le_bytes());
+    raw[0x34..0x38].copy_from_slice(&0x1f80_u32.to_le_bytes());
+    raw[0x38..0x3a].copy_from_slice(&0x33_u16.to_le_bytes());
+    raw[0x3a..0x3c].copy_from_slice(&0x2b_u16.to_le_bytes());
+    raw[0x42..0x44].copy_from_slice(&0x2b_u16.to_le_bytes());
+    raw[0x44..0x48].copy_from_slice(&(state.rflags as u32).to_le_bytes());
+    let register_offsets = [
+        0x78_usize, // RAX
+        0x88,       // RCX
+        0x98,       // RDX
+        0xa8,       // RBX
+        0xb8,       // RSP
+        0xc8,       // RBP
+        0xd8,       // RSI
+        0xe8,       // RDI
+        0xf8,       // R8
+        0x108,      // R9
+        0x118,      // R10
+        0x128,      // R11
+        0x138,      // R12
+        0x148,      // R13
+        0x158,      // R14
+        0x168,      // R15
+    ];
+    for (index, offset) in register_offsets.into_iter().enumerate() {
+        raw[offset..offset + 8].copy_from_slice(&state.registers[index].to_le_bytes());
+    }
+    raw[0x178..0x180].copy_from_slice(&state.rip.to_le_bytes());
+    memory
+        .write(pointer, &raw)
+        .map_err(|_| CpuError::Host(format!("cannot write CONTEXT at 0x{pointer:x}")))
 }
 
 #[cfg(test)]
@@ -1568,7 +2265,9 @@ mod tests {
             usize::try_from(loaded.heap.len).expect("heap length"),
         );
         let mut dispatch = XboxDispatch::new(gdk);
-        let mut interpreter = Interpreter::new().with_stack_top(stack);
+        // Leave the caller's shadow space and the fifth argument slot inside the mapped stack;
+        // `XMemVirtualAlloc` takes five arguments and the entry point is a normal call target.
+        let mut interpreter = Interpreter::new().with_stack_top(stack - 0x100);
         dispatch.install(&loaded, &mut interpreter);
         let entry = loaded.entry;
         let run = interpreter

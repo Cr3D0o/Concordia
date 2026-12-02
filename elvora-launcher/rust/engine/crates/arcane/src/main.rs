@@ -280,11 +280,12 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
         }
     };
     // The heap is the one the loader reserved inside this image's guest space, not a second arena.
-    let gdk = arcane_xbox::gdk::Gdk::new(
+    let mut gdk = arcane_xbox::gdk::Gdk::new(
         0,
         loaded.heap.start,
         usize::try_from(loaded.heap.len).unwrap_or(usize::MAX),
     );
+    gdk.set_command_line(image_path.display().to_string());
     let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
     let mut interpreter = Interpreter::new()
         .with_instruction_limit(limit)
