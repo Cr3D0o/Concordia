@@ -63,6 +63,20 @@ identifier="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$unpacked/
 [ "$built" = "$version" ] || { echo "the zip holds Elvora $built, not $version" >&2; exit 1; }
 [ "$identifier" = "org.elvora.launcher" ] || { echo "the zip holds $identifier, not org.elvora.launcher" >&2; exit 1; }
 
+commit="$(git -C "$root" rev-parse HEAD)"
+cat > "$out/BUILD-INFO" <<EOF
+version=$version
+tag=v$version
+commit=$commit
+built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+rustc=$(rustc --version 2>/dev/null || echo unknown)
+swift=$(swift --version 2>/dev/null | head -n 1)
+archive=Elvora-macOS.zip
+archive_sha256=$(cut -d' ' -f1 "$out/SHA256SUMS")
+signing_key=release-2026-11
+signature=SHA256SUMS.sig
+EOF
+
 echo
 echo "release $version in $out"
 ls -lh "$out"

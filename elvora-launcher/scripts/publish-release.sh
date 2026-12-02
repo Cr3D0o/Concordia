@@ -118,7 +118,7 @@ out="$root/dist/releases/$version"
 
 create_release() {
     gh release create "v$version" \
-        "$out/Elvora-macOS.zip" "$out/SHA256SUMS" "$out/SHA256SUMS.sig" \
+        "$out/Elvora-macOS.zip" "$out/SHA256SUMS" "$out/SHA256SUMS.sig" "$out/BUILD-INFO" \
         --title "Elvora $version" --notes-file "$body" --target "$(git rev-parse HEAD)" "$@"
 }
 if [ "$prerelease" -eq 1 ]; then
