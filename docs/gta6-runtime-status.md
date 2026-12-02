@@ -26,7 +26,7 @@ cargo test -p xbox-detect --lib
 ```
 
 Use a bounded process timeout when reproducing the execution trace. `_initterm_e` completes,
-but `_initterm` does not: its one non-null callback (`0x145c1b680`) enters the CRT's
+but `_initterm` does not: its first non-null callback (index 1, `0x145c1b680`) enters the CRT's
 console-initialization loop and waits 100 ms at a time on guest event `0x1000`, which nothing
 signals. A 120 s run with `--execute 150000` logged 1,109 `WAIT_TIMEOUT`s and never reached the
 instruction limit. The event is created by the `_initterm_e` callback at `0x1455dd354` as the
@@ -59,7 +59,7 @@ get further and is not evidence that those imports work.
 | Import inventory and binding | 47 imports bound, 540 unresolved, 68 modules; every unresolved symbol is listed by `xbox-load` |
 | TLS directory, zero-based index, TEB slot | 5,248-byte template, 2 callbacks, index 0, TEB TLS block installed |
 | TLS callbacks | Both callbacks ran (`0x1455dd4f4`, `0x1455e2ebc`) before entry |
-| Guest entry and CRT startup | Entry `0x1456a1ec8` begins; `_initterm_e` (4-entry table, three callbacks) completes. `_initterm` (1115-entry table) starts its one non-null callback `0x145c1b680`, which answers the OEM `ConsoleMode` probe and then blocks in `WaitForSingleObjectEx` on event `0x1000`; 1,109 timeouts were logged in 120 s and the event is never signaled |
+| Guest entry and CRT startup | Entry `0x1456a1ec8` begins; `_initterm_e` (4-entry table, three callbacks) completes. `_initterm` (1115-entry table) starts its first non-null callback (index 1, `0x145c1b680`), which answers the OEM `ConsoleMode` probe and then blocks in `WaitForSingleObjectEx` on event `0x1000`; 1,109 timeouts were logged in 120 s and the event is never signaled |
 | Windows providers | Time/profile/process/thread identity, last error, QPC/QPF, ticks, CRT initializer execution, TLS-backed globals, per-thread TEB/TLS for `CreateThread`, critical-section state, events, module-handle HLE, bounded memory primitives, synthetic registry with a guest-accepted OEM `ConsoleMode` |
 | Interpreter additions | `movdqu`, VEX-128, YMM upper state and 256-bit moves/logical/add, `vzeroupper`/`vzeroall`, `ret imm16`, 16-bit `C7`, register `BT/BTS/BTR/BTC` |
 | Regression suites | `arcane-cpu`: 35 passed; `arcane-xbox`: 66 passed; `xbox-detect`: 54 passed |
@@ -74,8 +74,8 @@ read-only. No test writes to the game directory.
 guest helper at `0x1455deb88` classifies the DWORD and its caller at `0x141e1cf60` accepts
 only statuses whose bit is set in `0x1c2` (1, 6, 7 and 8); every other status traps at
 `0x141e1d574`. A zero value classifies as status 0 and is rejected, which is why the 0.1.11
-build stopped at that `int3`. `0x60` is the first value the helper classifies as a supported
-console (status 6), so the synthetic registry answers it.
+build stopped at that `int3`. `0x60` is the lowest value whose returned status the caller accepts
+(status 6), so the synthetic registry answers it.
 
 That gets `_initterm`'s callback at `0x145c1b680` past the guard, but it then enters the
 console-initialization loop and waits on guest event `0x1000`. The event is the fallback the

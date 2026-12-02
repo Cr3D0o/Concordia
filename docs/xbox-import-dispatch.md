@@ -8,10 +8,10 @@ applies the Microsoft x64 calling convention.
 > **Current startup coverage (2026-12-02).** The retail title now binds **47** imports and leaves
 > **540 unresolved** across 68 modules. The bound set is no longer only GDK: it includes the
 > Windows system-info, profile, library-loader, interlocked, synchronization and CRT runtime/stdio
-> exports listed below. `xbox-load --probe-unresolved` completes `_initterm` and `_initterm_e`
-> without blocking: a synthetic registry answers the OEM `ConsoleMode` value the CRT probes, so
-> the condition-variable fallback event is created but never waited on. `GetProcAddress` still
-> returns `NULL` with `ERROR_PROC_NOT_FOUND`; implementing `SleepConditionVariableCS` and
+> exports listed below. `xbox-load --probe-unresolved` completes `_initterm_e`; `_initterm`'s
+> first non-null callback (index 1) gets past the synthetic OEM `ConsoleMode` guard and then
+> blocks on the condition-variable fallback event `0x1000`, which nothing signals. `GetProcAddress`
+> still returns `NULL` with `ERROR_PROC_NOT_FOUND`; implementing `SleepConditionVariableCS` and
 > `WakeAllConditionVariable` remains the semantic fix.
 
 ## Pipeline
@@ -58,7 +58,7 @@ applies the Microsoft x64 calling convention.
 | `api-ms-win-core-interlocked` | `InitializeSListHead` | 1 | `windows` | writes the 16-byte zeroed x64 SLIST header | yes | unit |
 | `api-ms-win-crt-runtime/stdio/locale` | `_initterm`, `_initterm_e`, `_set_app_type`, `_configure_narrow_argv`, `_initialize_narrow_environment`, `_set_fmode`, `_get_fmode`, `__p__commode`, `__p__fmode`, `_register_onexit_function`, `_configthreadlocale` | varies | dispatch + `Gdk` | re-entrant initializer execution, guest-backed globals, onexit registry, locale state | yes | guest trace + unit |
 | `vcruntime140` / CRT string | `memset`, `memcpy`, `memmove`, `memcmp`, `strlen` | 3/1 | `windows` | bounded/chunked guest-memory semantics; 256 MiB per-call safety limit and explicit refusal above it | yes | unit |
-| `advapi32` | `RegOpenKeyW`, `RegQueryValueExW`, `RegCloseKey` | 3, 6, 1 | `GdkImport` | synthetic monotonic handles for predefined hives; HKLM OEM `ConsoleMode` is a synthetic `0x60` DWORD (the first console type the guest's classifier accepts; zero trips its assertion), every other value is `ERROR_FILE_NOT_FOUND`, a closed handle is invalid | yes | unit |
+| `advapi32` | `RegOpenKeyW`, `RegQueryValueExW`, `RegCloseKey` | 3, 6, 1 | `GdkImport` | synthetic monotonic handles for predefined hives; HKLM OEM `ConsoleMode` is a synthetic `0x60` DWORD (the lowest value whose returned status the caller accepts; zero trips its assertion), every other value is `ERROR_FILE_NOT_FOUND`, a closed handle is invalid | yes | unit |
 | `d3d12_xs` | `D3D12X*` | 3 | `GdkImport` | bound, then explicit `NotSupported` | yes for graphics | refusal test |
 
 Everything else in `xgameruntime` or `xmem` is `Unresolved` at load time rather than bound to a

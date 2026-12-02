@@ -44,8 +44,8 @@ pub const GDK_MODULES: [&str; 4] = [
 /// The synthetic OEM `ConsoleMode` DWORD the CRT probes during startup. The guest helper at
 /// `0x1455deb88` classifies it and its caller at `0x141e1cf60` accepts only statuses whose bit is
 /// set in `0x1c2` (1, 6, 7 and 8). `0` and `0x10` are rejected there and trap at `0x141e1d574`,
-/// so this answers the first value the helper classifies as a supported console (`0x60`, status
-/// 6). It is a synthetic value, not a reading of a real registry.
+/// so this answers the lowest value whose returned status the caller accepts (`0x60`, status 6).
+/// It is a synthetic value, not a reading of a real registry.
 pub const OEM_CONSOLE_MODE: u32 = 0x60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
