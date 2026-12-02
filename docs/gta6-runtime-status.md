@@ -1,4 +1,4 @@
-# GTA VI Xbox runtime status — 2026-12-01
+# GTA VI Xbox runtime status — 2026-12-02
 
 This is an evidence report for the installed, read-only package at
 `/Volumes/T7 Shield/PS5/GTA6`. It records what the runtime actually did and where it stopped. It
@@ -25,10 +25,12 @@ cargo test -p arcane-xbox --lib
 cargo test -p xbox-detect --lib
 ```
 
-Use a bounded process timeout when reproducing the execution trace. With the ConsoleMode
-registry value returning success, the trace now completes CRT startup (`_initterm` and
-`_initterm_e`) without the event-wait fallback. The event handle 0x1000 is still created
-by the `_initterm_e` callback at 0x1455dd354 but is no longer waited on.
+Use a bounded process timeout when reproducing the execution trace. `_initterm_e` completes,
+but `_initterm` does not: its one non-null callback (`0x145c1b680`) enters the CRT's
+console-initialization loop and waits 100 ms at a time on guest event `0x1000`, which nothing
+signals. A 120 s run with `--execute 150000` logged 1,109 `WAIT_TIMEOUT`s and never reached the
+instruction limit. The event is created by the `_initterm_e` callback at `0x1455dd354` as the
+fallback for `SleepConditionVariableCS`/`WakeAllConditionVariable`.
 
 ## Current staged result
 
@@ -57,8 +59,8 @@ get further and is not evidence that those imports work.
 | Import inventory and binding | 47 imports bound, 540 unresolved, 68 modules; every unresolved symbol is listed by `xbox-load` |
 | TLS directory, zero-based index, TEB slot | 5,248-byte template, 2 callbacks, index 0, TEB TLS block installed |
 | TLS callbacks | Both callbacks ran (`0x1455dd4f4`, `0x1455e2ebc`) before entry |
-| Guest entry and CRT startup | Entry `0x1456a1ec8` begins; the `_initterm` 1115-entry table (one non-null callback ran) and the `_initterm_e` 4-entry table (three callbacks ran) complete. The synthetic registry answers the OEM `ConsoleMode` probe, so the fallback event 0x1000 is created but not waited on |
-| Windows providers | Time/profile/process/thread identity, last error, QPC/QPF, ticks, CRT initializer execution, TLS-backed globals, per-thread TEB/TLS for `CreateThread`, critical-section state, events, module-handle HLE, bounded memory primitives, synthetic registry with OEM `ConsoleMode` |
+| Guest entry and CRT startup | Entry `0x1456a1ec8` begins; `_initterm_e` (4-entry table, three callbacks) completes. `_initterm` (1115-entry table) starts its one non-null callback `0x145c1b680`, which answers the OEM `ConsoleMode` probe and then blocks in `WaitForSingleObjectEx` on event `0x1000`; 1,109 timeouts were logged in 120 s and the event is never signaled |
+| Windows providers | Time/profile/process/thread identity, last error, QPC/QPF, ticks, CRT initializer execution, TLS-backed globals, per-thread TEB/TLS for `CreateThread`, critical-section state, events, module-handle HLE, bounded memory primitives, synthetic registry with a guest-accepted OEM `ConsoleMode` |
 | Interpreter additions | `movdqu`, VEX-128, YMM upper state and 256-bit moves/logical/add, `vzeroupper`/`vzeroall`, `ret imm16`, 16-bit `C7`, register `BT/BTS/BTR/BTC` |
 | Regression suites | `arcane-cpu`: 35 passed; `arcane-xbox`: 66 passed; `xbox-detect`: 54 passed |
 
@@ -67,25 +69,29 @@ read-only. No test writes to the game directory.
 
 ## CRT initialization progress
 
-The trace now completes CRT startup (`_initterm` and `_initterm_e`) without blocking. The
-root cause was a missing registry value: the CRT queries `ConsoleMode` under
-`Software\Microsoft\Windows NT\CurrentVersion\OEM` (HKEY_LOCAL_MACHINE). When this query
-returns an error (value not found), the CRT falls back to a condition-variable emulation
-path that creates a manual-reset, initially unsignaled event (handle 0x1000) and waits on
-it in a 100 ms loop. No producer exists for this event, so the wait never resolves.
+`_initterm_e` completes, but `_initterm` blocks. The CRT queries `ConsoleMode` under
+`Software\Microsoft\Windows NT\CurrentVersion\OEM` (HKEY_LOCAL_MACHINE) during startup. The
+guest helper at `0x1455deb88` classifies the DWORD and its caller at `0x141e1cf60` accepts
+only statuses whose bit is set in `0x1c2` (1, 6, 7 and 8); every other status traps at
+`0x141e1d574`. A zero value classifies as status 0 and is rejected, which is why the 0.1.11
+build stopped at that `int3`. `0x60` is the first value the helper classifies as a supported
+console (status 6), so the synthetic registry answers it.
 
-The `_initterm_e` callback at 0x1455dd354 first attempts `GetModuleHandleW`/`GetProcAddress`
-for `SleepConditionVariableCS` and `WakeAllConditionVariable`; when those return null (as in
-this runtime), it falls back to `CreateEventW`. Implementing the condition-variable APIs
-would be the fully semantic fix; returning success for the `ConsoleMode` value is an
-experimental compatibility change that lets the CRT take the path that does not wait.
+That gets `_initterm`'s callback at `0x145c1b680` past the guard, but it then enters the
+console-initialization loop and waits on guest event `0x1000`. The event is the fallback the
+`_initterm_e` callback at `0x1455dd354` creates after `GetModuleHandleW`/`GetProcAddress` for
+`SleepConditionVariableCS` and `WakeAllConditionVariable` return null. No thread calls
+`SetEvent`, and the guest never calls `CreateThread`, so the 100 ms wait repeats forever. The
+fully semantic fix is dynamic export support for the condition-variable APIs (or another
+producer for the event), not a different synthetic registry value.
 
-The event handle 0x1000 is still created but is no longer waited on. The synthetic registry now
-resolves each opened key to its own handle, and `RegQueryValueExW` writes DWORD-sized outputs
-(`lpType`, `lpcbData` and the value) within the caller's buffer.
+The synthetic registry resolves each opened key to its own monotonic handle, and
+`RegQueryValueExW` writes DWORD-sized outputs (`lpType`, `lpcbData` and the value) within the
+caller's buffer.
 
-After that, the next hard boundaries are the 540 unresolved imports (Windows CRT/API-set and
-console modules), a real D3D12.X device implementation, Metal presentation, and RDNA decoding.
+After that, the next hard boundaries are the console-initialization wait, the 540 unresolved
+imports (Windows CRT/API-set and console modules), a real D3D12.X device implementation, Metal
+presentation, and RDNA decoding.
 
 ## Runtime dependency graph
 
@@ -97,8 +103,8 @@ PE32+ parse
   -> TLS template, index 0, TEB slot array
   -> TLS callbacks (2/2 ran)
   -> guest entry
-  -> CRT startup (_initterm/_initterm_e providers; both complete with ConsoleMode registry fix)
-  -> [PARTIAL] guest CRT initialization (event wait avoided; further GDK initialization depends on unresolved imports)
+  -> CRT startup (_initterm_e completes; _initterm enters the console wait on event 0x1000)
+  -> [BLOCKED] guest CRT initialization (the event has no producer; unresolved imports remain)
        -> GDK runtime initialization
        -> D3D12.X device (currently structured refusal)
        -> Metal device / command submission
@@ -125,8 +131,10 @@ PE32+ parse
 
 ## Honest limits
 
-- The title executes guest instructions through CRT startup, but it has not reached GDK service
-  initialization, graphics initialization, asset loading, rendering, or gameplay.
+- The title executes guest instructions through `_initterm_e` and into the first `_initterm`
+  callback, where it waits on an event no producer signals. It has not completed CRT startup and
+  has not reached GDK service initialization, graphics initialization, asset loading, rendering,
+  or gameplay.
 - No result in this report relies on simulated Xbox services, a fake GPU device, or an invented
   successful initialization.
 - The `--probe-unresolved` mode is diagnostic only. A probe stops execution and is never presented

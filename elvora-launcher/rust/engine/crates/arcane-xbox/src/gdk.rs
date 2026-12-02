@@ -41,6 +41,13 @@ pub const GDK_MODULES: [&str; 4] = [
     "kernel32.dll",
 ];
 
+/// The synthetic OEM `ConsoleMode` DWORD the CRT probes during startup. The guest helper at
+/// `0x1455deb88` classifies it and its caller at `0x141e1cf60` accepts only statuses whose bit is
+/// set in `0x1c2` (1, 6, 7 and 8). `0` and `0x10` are rejected there and trap at `0x141e1d574`,
+/// so this answers the first value the helper classifies as a supported console (`0x60`, status
+/// 6). It is a synthetic value, not a reading of a real registry.
+pub const OEM_CONSOLE_MODE: u32 = 0x60;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GdkStatus {
     Success,
@@ -177,6 +184,8 @@ pub struct Gdk {
     registry_requests: Vec<(u64, String)>,
     /// Synthetic registry handles mapped back to the key they were opened for.
     registry_handles: HashMap<u64, (u64, String)>,
+    /// Next never-zero handle handed to the guest, independent of any output pointer.
+    next_registry_handle: u64,
 }
 
 impl Gdk {
@@ -221,6 +230,7 @@ impl Gdk {
             critical_sections: HashMap::new(),
             registry_requests: Vec::new(),
             registry_handles: HashMap::new(),
+            next_registry_handle: 1,
         }
     }
 
@@ -619,6 +629,8 @@ impl Gdk {
     /// probes during startup. Every other value is absent, as it is in the empty registry this
     /// layer models. `lpcbData`, `lpType` and the data are all DWORD-sized, so each write is four
     /// bytes.
+    ///
+    /// The value is [OEM_CONSOLE_MODE]: a synthetic console type, not a real registry reading.
     fn reg_query_value(
         &mut self,
         memory: &mut dyn Memory,
@@ -686,7 +698,7 @@ impl Gdk {
         }
         if data_pointer != 0 {
             memory
-                .write(data_pointer, &0_u32.to_le_bytes())
+                .write(data_pointer, &OEM_CONSOLE_MODE.to_le_bytes())
                 .map_err(|_| GdkError::GuestMemory(data_pointer, 4))?;
         }
         memory
@@ -743,7 +755,8 @@ impl Gdk {
             eprintln!("[REG] hive=0x{:x} subkey={}", hive, subkey);
         }
         self.registry_requests.push((hive, subkey.clone()));
-        let fake_handle = output_pointer.wrapping_add(0x1000);
+        let fake_handle = self.next_registry_handle;
+        self.next_registry_handle = self.next_registry_handle.wrapping_add(1).max(1);
         memory
             .write(output_pointer, &fake_handle.to_le_bytes())
             .map_err(|_| GdkError::GuestMemory(output_pointer, 8))?;
@@ -1396,7 +1409,11 @@ mod tests {
             .expect("query");
         assert_eq!(queried.value, 0, "ERROR_SUCCESS");
         assert_eq!(&image.0[0x140..0x144], &4_u32.to_le_bytes(), "REG_DWORD");
-        assert_eq!(&image.0[0x160..0x164], &0_u32.to_le_bytes(), "value data");
+        assert_eq!(
+            &image.0[0x160..0x164],
+            &super::OEM_CONSOLE_MODE.to_le_bytes(),
+            "a console type the guest accepts"
+        );
         assert_eq!(
             &image.0[0x180..0x184],
             &4_u32.to_le_bytes(),

@@ -358,10 +358,10 @@ impl GdkImport {
             }
         }
         let _ = shared.with(|space| space.unmap(sentinel.start));
+        outcome?;
         if trace_enabled() {
             eprintln!("[CRT] {} completed result={}", self.function, result_code);
         }
-        outcome?;
         if self.function == "_initterm_e" {
             state.registers[GuestState::RAX] = u64::from(result_code);
         }

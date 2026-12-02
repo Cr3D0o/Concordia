@@ -111,6 +111,7 @@ if [ -n "$notes" ]; then
 else
     printf 'Elvora %s for Apple silicon, macOS 14 or later.\n' "$version" > "$body"
 fi
+printf '\n' >> "$body"
 cat "$root/release/notes-template.md" >> "$body"
 out="$root/dist/releases/$version"
 
