@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds a signed release for the GitHub releases page: Elvora.app at the version given,
-# zipped as Elvora-macOS.zip, with SHA256SUMS and SHA256SUMS.sig beside it. The launcher's
-# updater needs all three in one GitHub release.
+# zipped as Elvora-macOS.zip, with SHA256SUMS, SHA256SUMS.sig and BUILD-INFO beside it. The
+# launcher's updater needs SHA256SUMS and its signature; BUILD-INFO ties the archive to its commit.
 #
 #     scripts/make-release.sh <version>       e.g. scripts/make-release.sh 0.1.1
 #

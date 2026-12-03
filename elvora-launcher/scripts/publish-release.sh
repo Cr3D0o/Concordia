@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds and publishes one update: signs Elvora.app, creates GitHub release v<version> on the
-# current commit and uploads Elvora-macOS.zip, SHA256SUMS and SHA256SUMS.sig. The launcher's
-# updater picks the release up as soon as it is live.
+# current commit and uploads Elvora-macOS.zip, SHA256SUMS, SHA256SUMS.sig and BUILD-INFO. The
+# launcher's updater picks the release up as soon as it is live.
 #
 #     scripts/publish-release.sh <version> [--notes <file>] [--prerelease] [--allow-dirty]
 #
@@ -108,7 +108,8 @@ scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 body="$scratch/notes.md"
 if [ -n "$notes" ]; then
-    cat "$notes" > "$body"
+    # The note is the canonical document; the release title already carries its H1.
+    sed '1{/^# /d;}' "$notes" | sed '/./,$!d' > "$body"
 else
     printf 'Elvora %s for Apple silicon, macOS 14 or later.\n' "$version" > "$body"
 fi
