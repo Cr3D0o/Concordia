@@ -1,23 +1,44 @@
 # Xbox runtime: mapper, x86-64 execution, GDK HLE, graphics and audio/input
 
-> **Current status (2026-12-02).** A retail `game_scarlett_master.exe` from the installed
-> `/Volumes/T7 Shield/PS5/GTA6` package is mapped read-only at `0x140000000`: 120,179,340 section
-> bytes, 598,282 DIR64 relocations, 93 bound imports and 494 unresolved imports across 68 modules.
-> The TLS template is 5,248 bytes with two callbacks; TLS index 0 and the main thread's TEB slot
-> are installed. Both TLS callbacks run and guest entry executes under the diagnostic probe path.
-> The trace completes `_initterm_e`, passes the CRT stack-cookie check, and reaches initializer
-> `0x14271a3f0`, where a virtual call through vtable slot `+0x30` lands on the intentional `int3`
-> stub at `0x1422106e0`. No GDK service, graphics device or frame has been reached. The
-> `xbox-stages` command reports this staged state; it does not execute.
+> **Later 2026-12-03 status — supersedes the block below.** `docs/gta6-runtime-status.md` is the
+> canonical evidence report. The current real run reports **139 bound / 448 unresolved** imports,
+> invokes the v0 `GameInputCreate` path and `RegisterDeviceCallback`, obtains the DirectStorage
+> factory, allocates a real 32 MiB staging buffer, opens `G:\\appdata0.rpf` through `OpenFile` and
+> `CreateFileW`, reads its first two 4 KiB blocks, and stops on a null COM-style object at
+> `0x142237320` after **48,706,413** guest instructions in the latest run (48,698,437 earlier; the count varies slightly with startup timing). No graphics device or frame exists. The
+> 129/458 and “not rerun” text below is retained as historical pre-correction evidence.
+
+> **Historical status (2026-12-03 pre-correction rerun).** The mounted retail `game_scarlett_master.exe` maps at
+> `0x140000000`: 120,179,340 section bytes, 598,282 DIR64 relocations, **129 bound imports and
+> 458 unresolved imports across 68 modules**. The TLS template is 5,248 bytes with two callbacks;
+> TLS index 0, the main TEB slot, the GDK API-impl resolver, the `XThreadingImpl` task queue and
+> Winsock startup all complete. The previous thread-hardening run passed 100,000,000 guest
+> instructions without an instruction, memory or stack fault; this run stops earlier at
+> DirectStorage. This pass implemented `GameInputCreate` as a real
+> per-process `IGameInput` object with an empty device list, added `strtok_s`/`strchr`, and extended
+> the UCRT wide formatter's integer, floating-point, `%a`/`%A`, wide-string precision and C-locale
+> semantics.
+> The title calls `GameInputCreate`, `AddRef`, `Release` and one callback registration before
+> `XCRDAPI.dll!DStorageGetFactory` (guest return `0x141d8e4f5`). The pre-correction trace exposed a
+> v2-labelled 17-slot object, but the callback arguments fit the legacy v0 `RegisterDeviceCallback`
+> slot. The provider now exposes the 22-slot v0 interface, the v0 IID, real empty-device callback
+> tokens and legacy stop/unregister semantics; focused unit, synthetic-guest and full library tests
+> pass. The external game volume disappeared before the corrected build could be rerun, so the
+> latest real-title evidence is still the pre-correction trace and 129/458 is carried forward.
+> DirectStorage has no factory or queue, so that import remains unresolved rather than bound to a
+> dummy. **No graphics device, frame, asset stream, save/user service, or gameplay has been
+> reached.**
 >
-> Earlier text below that says “no GTA6 folder”, “TLS index written to 1”, “AVX/VEX unsupported”
-> or “PE IAT binding and relocations are missing” is superseded by this section and by the current
-> implementation/tests. The concrete test commands are at the end of this document.
+> Every earlier count, “volume unmounted” statement, or “next stop unknown” claim below is
+> superseded by this rerun and is retained only as history. The last measured counts are
+> 129 bound / 458 unresolved; the corrected GameInput build has not been rerun. The concrete
+> commands are at the end of this document.
 
 This document records what was implemented beyond the read-only preflight, and — with equal
-weight — what is still missing. The retail package is present at `/Volumes/T7 Shield/PS5/GTA6` and
-was exercised read-only; see the current-status block above. Earlier synthetic-fixture commands
-below remain reproducible without the game.
+weight — what is still missing. The retail package at `/Volumes/T7 Shield/PS5/GTA6` was exercised
+read-only for the last verified trace, but the external volume is currently unmounted, so the
+corrected GameInput build has not been rerun. See the current-status block above. Earlier
+synthetic-fixture commands below remain reproducible without the game.
 
 ## Verified command output
 
@@ -78,17 +99,18 @@ The interpreter now runs a documented subset with a real flags register:
 | --- | --- |
 | Moves | `mov` r/r/m, imm8/imm32/imm64, `movzx`, `movsx`, `movsxd`, `lea` |
 | ALU | `add`, `or`, `adc`, `sbb`, `and`, `sub`, `xor`, `cmp`, `test`, `inc`, `dec`, `not`, `neg` |
-| Control | `jmp`, `jcc` (rel8/rel32), `call`, `ret`, `push`, `pop`, `hlt` |
+| Control | `jmp`, `jcc` (rel8/rel32), `call`, `ret`, `push`, `pop`, `hlt`, `pause` (`F3 90`) |
 | Multiply/divide | one- and two-operand `imul`, `mul`, `div`, `idiv` (32/64-bit) |
 | Shifts | `shl`, `sal`, `shr`, `sar` (imm8 and `cl`) |
-| SSE/SSE2 subset | `movups`, `movaps`, `movdqa`, `xorps`/`pxor`, `addps`, `ucomiss`/`comiss`; 16-byte XMM file |
+| SSE/SSE2 subset | `movups`, `movaps`, `movdqa`, `xorps`/`pxor`, `addps`, `ucomiss`/`comiss`; 16-byte XMM file; MXCSR save/restore (`stmxcsr`/`ldmxcsr` and VEX forms) |
 | Strings | `movs`, `stos`, `lods`, `cmps`, `scas` in 8/16/32/64-bit forms, `REP`/`REPE`/`REPNE`, `CLD`/`STD` |
 | Leaves | `cpuid` (virtual vendor, implemented feature bits, extended long-mode leaf), `rdtsc` (monotonic virtual nanoseconds shared by all interpreters in the process) |
 | Addressing | ModR/M, SIB, RIP-relative, disp8/disp32, REX, high-byte registers |
 | Boundary | host dispatch through a patched GOT/IAT token |
 
-Anything outside this subset — most AVX-256 arithmetic, SSE3+, packed-double forms, x87, 16-bit
-operand size — is a `CpuError::Unsupported` naming the instruction address and rejected opcode. The prefix pairs
+Anything outside this subset — most AVX-256 arithmetic, SSE3+, packed-double forms, x87, and
+16-bit operand size except the verified word moves/CMOVcc and locked `cmpxchg`/`xadd` forms — is a
+`CpuError::Unsupported` naming the instruction address and rejected opcode. The prefix pairs
 that would name those forms (for example `F3 0F 10` for `movss`, `66 0F 28` for `movapd`) are
 rejected rather than executed as their packed-single lookalike. `66` or `F2`/`F3` on any other
 `0F` form is rejected (for example `66 0F B6` would be 16-bit `movzx` and `F3 0F B6` is not a
@@ -105,7 +127,11 @@ protections are enforced by the arena rather than assumed.
 | --- | --- | --- |
 | `xgameruntime.dll` | initialize/uninitialize, initialized query, title id out-parameter, activate/deactivate, active query | Xbox Live, suspend/resume, user sign-in |
 | `xmem.dll` | heap range reserved inside the loaded guest space, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics | physical-page, GPU-memory and title-budget APIs |
-| `d3d12_xs.dll` | call accounting and a structured refusal with a stable reason | device, queues, swap chains, root signatures |
+| `d3d12_xs.dll` | `D3D12ConfigureVirtualMemoryX` policy validation; unsupported graphics exports return a structured refusal | device, queues, swap chains, root signatures |
+
+`xgameruntime.dll` also implements the six API-impl resolver exports, an `XThreadingImpl` COM
+object and the task-queue lifecycle; `XNetworkingImpl` is refused with the documented
+`0x80070032`. Of the title's twelve `xmem.dll` imports, only `XMemVirtualAlloc` is bound.
 
 `Gdk::call` returns a `GdkStatus`; unsupported exports are recorded, never returned as success.
 An unknown module is an error instead of a silent success. Each call is logged with module,
@@ -120,16 +146,17 @@ boundary, an allocation past it is `OutOfMemory`, and the region's protection is
 space records. `HeapStats` reports free fragments, largest free run, peak use, requests and
 failures. The detached `xbox-map` path still uses the conventional base `0x7f00_0000_0000`.
 
-## 4. D3D12.X → Metal and RDNA shaders (`arcane-xbox::graphics`)
+## 4. D3D12.X command lowering, shader IR and Metal status (`arcane-xbox::graphics`)
 
 Implemented and tested:
 
-* A D3D12.X-shaped command list (`Clear`, `Draw`) lowers onto the engine's `GpuBackend`, so a
-  translated stream produces real pixels on any backend (`lower` is covered by a rasterisation
-  test).
+* A D3D12.X-shaped command list (`Clear`, `Draw`) lowers onto the engine's software `GpuBackend`,
+  so a translated stream produces real CPU pixels (`lower` is covered by a rasterisation test).
+  This is not a guest D3D12 command stream and no Metal backend exists.
 * An RDNA program container parses up to `s_endpgm` (`0xBF81_0000`) with a bounded scan and
   explicit empty/unterminated/oversized errors.
-* A scalar shader IR emits compilable Metal Shading Language, with balanced braces asserted.
+* A scalar shader IR emits Metal Shading Language text; the test checks structure, not compilation
+  or execution by a Metal pipeline.
 
 Not implemented, and refused rather than approximated: decoding RDNA ALU instructions, resource
 binding, root signatures and a `MTLDevice`. `translate_to_msl` therefore rejects any program with
@@ -205,7 +232,8 @@ Each import gets one 16-byte stub token in a read-only page and an 8-byte IAT sl
 * a GDK export it does not implement → the slot holds zero and the report says
   `unresolved` with the reason;
 * a module that is not part of the GDK surface → `missing-module`;
-* an ordinal import → `unresolved`: the GDK is matched by name, not by an ordinal table.
+* an ordinal import → `unresolved` unless its module has a published ordinal mapping; `ws2_32`
+  ordinal 115 maps to `WSAStartup`, while the GDK is matched by name.
 
 No unresolved slot is pointed at a different function. The interpreter dispatches a call by
 seeing guest `rip` reach a registered token, so a zero slot faults in the guest.
@@ -307,7 +335,8 @@ bound tokens, the zero unbound slot, the relocated pointer, the TLS index and bl
 
 The interpreter now decodes a verified SSE/SSE2 subset with an XMM register file, VEX-encoded
 128-bit AVX forms (`vmovaps`/`vmovups`/`vmovdqa`/`vmovdqu`, `vxorps`/`vxorpd`/`vpxor`, `vaddps`),
-256-bit moves/logical/add forms with explicit YMM upper state, and `vzeroupper`/`vzeroall`. It also
+256-bit moves/logical/add forms with explicit YMM upper state, scalar-SS and packed 128/256-bit
+FMA, and `vzeroupper`/`vzeroall`. It also
 implements `movdqu`, `ret imm16`, 16-bit `C7` stores, register `BT/BTS/BTR/BTC`, `CMPXCHG`, and the five x86
 string operations with `REP`/`REPE`/`REPNE` and the direction flag, `CLD`/`STD`, `CPUID` and
 `RDTSC`. Every encoding is exercised by an exact-byte test, including misaligned `movaps`, the
@@ -316,8 +345,9 @@ REPE early-exit count, the rejected `movss`/`movapd`/VEX forms and the rejected 
 CMOV, SSE, SSE2, long mode) and returns a virtual vendor string; it does not claim AVX or x87.
 `RDTSC` reads one process-wide monotonic virtual nanosecond counter, so guest threads and nested
 interpreters cannot observe contradictory timelines; it is not the host TSC. Still absent: most
-AVX-256 arithmetic, SSE3+, FMA, packed double precision, x87, `SYSCALL`, exceptions and 16-bit
-operand-size semantics generally.
+AVX-256 arithmetic beyond the implemented moves/logical/add and FMA forms, SSE3+ forms outside
+the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exceptions and
+16-bit operand-size semantics generally.
 
 ### What this can and cannot do
 
@@ -332,29 +362,33 @@ operand-size semantics generally.
 * The guest heap, thread stacks and the stub page are all regions of the same guest space, so a
   pointer from one subsystem is valid in another and protections apply uniformly.
 * D3D12.X and RDNA remain unimplemented (below).
-* AVX-128 and the listed AVX-256 moves/logical/add forms are implemented; AVX-256 arithmetic
-  beyond `vaddps`, SSE3+, FMA, x87 and most scalar forms remain unsupported, and the interpreter
-  stops with the exact encoding.
-* The retail title is present and was exercised read-only; end-to-end game behavior is still
-  unverified because execution stops in CRT startup.
+* AVX-128 and the listed AVX-256 moves/logical/add and FMA forms are implemented; most other
+  AVX-256 arithmetic, SSE3+ outside the implemented scalar forms, x87 and most scalar forms
+  remain unsupported, and the interpreter stops with the exact encoding.
+* The retail title was exercised read-only on 2026-12-03. It is now verified through the
+  `DStorageGetFactory` stop: the earlier wide formatter, thread and precise-time startup path, and
+  `strtok_s`/`strchr` calls are passed. `GameInputCreate` created a real empty-device object and
+  the trace logged `AddRef`, `Release` and one callback registration; the pre-correction provider
+  labelled that callback with the v2 slot. The provider now uses the legacy v0 ABI, but the
+  external volume is unmounted and the corrected build has not been rerun. No frame was reached.
 
 ## What still blocks a GTA VI boot
 
-1. The title's CRT startup spins waiting for a guest lock/event with no live producer thread;
-   per-thread CRT/TEB state and the missing producer path are the earliest current blocker.
-2. 494 imports remain unresolved across Windows CRT/API-set and console modules; every one is
-   listed by `xbox-load`/`xbox-stages`, and no unresolved import is bound to a dummy.
+1. The next title-level blocker is `XCRDAPI.dll!DStorageGetFactory`: there is no DirectStorage
+   factory or queue, so the import stays unresolved and no dummy factory is returned.
+2. 458 imports are unresolved in the last real-title run; every one is listed by
+   `xbox-load`/`xbox-stages`, and no unresolved import is bound to a dummy.
 3. Per-thread TLS attach/detach callbacks, `ExitThread` and APC delivery are incomplete.
 4. `d3d12_xs` has no device, so no frame is ever produced by the title.
 5. RDNA decoding and resource binding do not exist, so no title shader can be translated.
 
 ## Next gates
 
-1. Resolve the `int3` virtual thunk at `0x1422106e0` by determining whether the object at
-   `0x1471c1560` requires an initializer or a different vtable that is not reached yet. Do not patch
-   the stub or treat it as a return.
+1. Implement DirectStorage (`XCRDAPI!DStorageGetFactory`) only with a real queue and IO backend,
+   then rerun the real title and capture the genuine import or instruction stop. Do not infer it
+   from the static import list and do not bind a dummy factory.
 2. Load the game-local support PEs and implement their required loader/dynamic-export interfaces;
-   this is the main path to reducing the 494 unresolved imports.
+   this is the main path to reducing the 458 unresolved imports.
 3. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
 4. Replace the `d3d12_xs` refusal with a device object and a command-queue translation onto the
    existing `GpuBackend`, then add a real Metal backend behind that trait.

@@ -176,7 +176,10 @@ fn xbox_map(path: &Path, options: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            println!("execute: stopped at entry=0x{entry:x}: {error}");
+            println!(
+                "execute: stopped at entry=0x{entry:x}: {error} (instructions={})",
+                interpreter.last_instructions()
+            );
             ExitCode::SUCCESS
         }
     }
@@ -373,6 +376,9 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
     );
     gdk.set_command_line(image_path.display().to_string());
     gdk.set_image_path(image_path.display().to_string());
+    if let Some(root) = locate_package_root(&image_path) {
+        gdk.set_game_root(root);
+    }
     let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
     if let Some((start, end)) = trace_range {
         arcane_cpu::set_trace_range(start, end, 20_000);
@@ -462,7 +468,10 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                     )
                 );
             }
-            println!("execute: stopped at entry=0x{entry:x}: {error}");
+            println!(
+                "execute: stopped at entry=0x{entry:x}: {error} (instructions={})",
+                interpreter.last_instructions()
+            );
             for call in dispatch.calls() {
                 let reason = call.status.reason().unwrap_or("");
                 println!(
@@ -513,6 +522,24 @@ fn locate_title_image(path: &Path) -> Result<PathBuf, String> {
             arcane_xbox::clean(&path.display().to_string())
         )
     })
+}
+
+/// Finds the directory that the title sees as `G:`. The supplied dump has the executable at the
+/// top level and the package payload in one versioned child; both layouts are accepted, but only
+/// when a real package file is present. This never guesses a directory by name.
+fn locate_package_root(image: &Path) -> Option<PathBuf> {
+    let parent = image.parent()?;
+    if parent.join("appdata0.rpf").is_file() {
+        return Some(parent.to_path_buf());
+    }
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry.path();
+        if candidate.is_dir() && candidate.join("appdata0.rpf").is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// A staged, read-only compatibility report. Each stage has its own result; a passing early stage
@@ -620,6 +647,30 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
         },
         installed.registered,
         installed.skipped
+    );
+    // This command is intentionally static: it installs handlers but executes no guest code.
+    // GameInput is therefore reported as implemented-but-not-exercised, never as a created
+    // object. The real-title evidence is recorded in docs/gta6-runtime-status.md.
+    let gameinput_symbols: Vec<_> = loaded
+        .imports
+        .symbols
+        .iter()
+        .filter(|symbol| arcane_xbox::gdk::normalize_module(&symbol.module) == "gameinput")
+        .collect();
+    let gameinput_bound = gameinput_symbols
+        .iter()
+        .filter(|symbol| symbol.status == arcane_xbox::imports::ImportStatus::Bound)
+        .count();
+    let gameinput_stage = if gameinput_symbols.is_empty() {
+        "NOT PRESENT — the title imports no GameInput export"
+    } else if gameinput_bound == gameinput_symbols.len() {
+        "PARTIAL — legacy v0 empty-device provider bound; this static command executes no guest code"
+    } else {
+        "BLOCKED — one or more GameInput imports have no provider"
+    };
+    println!(
+        "G-INPUT: {gameinput_stage} ({} import(s), {gameinput_bound} bound)",
+        gameinput_symbols.len()
     );
     let d3d_symbols: Vec<_> = loaded
         .imports

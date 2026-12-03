@@ -25,7 +25,7 @@ use arcane_mem::{Protection, RegionKind};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -156,11 +156,46 @@ impl HostCall for ProbeImport {
         &mut self,
         token: u64,
         state: &mut GuestState,
-        _memory: &mut dyn Memory,
+        memory: &mut dyn Memory,
     ) -> Result<(), CpuError> {
+        let count = argument_count(&self.module, &self.function).min(8);
+        let mut arguments = [0_u64; 8];
+        for (index, slot) in arguments.iter_mut().take(count).enumerate() {
+            *slot = read_argument(memory, state, index)?;
+        }
+        let mut detail = String::new();
+        if gdk::normalize_module(&self.module) == "xcrdapi"
+            && self.function == "DStorageGetFactory"
+            && arguments[0] != 0
+        {
+            // The first argument is a REFIID. Capturing it turns the next unresolved-probe run
+            // into evidence for the factory interface instead of requiring a guessed vtable.
+            let mut guid = [0_u8; 16];
+            if memory.read(arguments[0], &mut guid).is_ok() {
+                detail = format!(" riid={}", gdk::guid_text(&guid));
+            }
+        }
+        if self.function == "GetFileAttributesW" && arguments[0] != 0 {
+            let mut path = String::new();
+            for index in 0..2048_u64 {
+                let mut unit = [0_u8; 2];
+                if memory.read(arguments[0] + index * 2, &mut unit).is_err() {
+                    break;
+                }
+                let unit = u16::from_le_bytes(unit);
+                if unit == 0 {
+                    break;
+                }
+                path.push(char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}'));
+            }
+            detail = format!(" path={path:?}");
+        }
         Err(CpuError::Host(format!(
-            "unresolved import {}!{} (probe token 0x{token:x}, guest return 0x{:x})",
-            self.module, self.function, state.rip
+            "unresolved import {}!{} (probe token 0x{token:x}, guest return 0x{:x}) args={:x?}{detail}",
+            self.module,
+            self.function,
+            state.rip,
+            &arguments[..count]
         )))
     }
 }
@@ -184,17 +219,42 @@ impl HostCall for GdkImport {
 
     fn call_with_memory(
         &mut self,
-        _token: u64,
+        token: u64,
         state: &mut GuestState,
         memory: &mut dyn Memory,
     ) -> Result<(), CpuError> {
         if trace_enabled() {
             eprintln!("[CALL] {}!{}", self.module, self.function);
+            if gdk::normalize_module(&self.module) == "xcrdapi"
+                && self.function == "DStorageUnsupported"
+            {
+                let slot = token.saturating_sub(gdk::DSTORAGE_TOKEN_BASE) / 0x10;
+                eprintln!("[DSTORAGE] unverified vtable slot {slot}");
+            }
         }
         let count = argument_count(&self.module, &self.function);
         let mut arguments = [0_u64; 8];
         for (index, slot) in arguments.iter_mut().take(count.min(8)).enumerate() {
             *slot = read_argument(memory, state, index)?;
+        }
+        if trace_enabled()
+            && gdk::normalize_module(&self.module) == "xcrdapi"
+            && self.function == "DStorageUnsupported"
+            && token.saturating_sub(gdk::DSTORAGE_TOKEN_BASE) / 0x10 == 4
+            && count >= 4
+        {
+            let mut detail = [0_u8; 32];
+            if memory.read(arguments[1], &mut detail).is_ok() {
+                eprintln!("[DSTORAGE] slot4 arg1={detail:x?}");
+            }
+            let mut iid = [0_u8; 16];
+            if memory.read(arguments[2], &mut iid).is_ok() {
+                eprintln!(
+                    "[DSTORAGE] slot4 iid={} out=0x{:x}",
+                    gdk::guid_text(&iid),
+                    arguments[3]
+                );
+            }
         }
         if trace_enabled() && gdk::normalize_module(&self.module) == "xgameruntime" {
             eprintln!(
@@ -644,6 +704,33 @@ impl XboxDispatch {
                 probe: false,
             });
         }
+        for (index, method) in gdk::GAMEINPUT_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "GameInput.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::gameinput_token(index),
+                probe: false,
+            });
+        }
+        // `DStorageGetFactory` returns a COM factory. Its vtable uses host tokens too; only slot
+        // 8 (`SetStagingBufferSize`) was observed in the real title, and every other slot routes
+        // to an explicit E_NOTIMPL handler rather than a guessed method identity.
+        for (index, method) in gdk::DSTORAGE_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "XCRDAPI.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::dstorage_token(index),
+                probe: false,
+            });
+        }
+        for (index, method) in gdk::DSTORAGE_FILE_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "XCRDAPI.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::dstorage_file_token(index),
+                probe: false,
+            });
+        }
         if let Ok(mut gdk) = self.gdk.lock() {
             gdk.set_dynamic_exports(dynamic_exports);
         }
@@ -754,9 +841,16 @@ struct Route {
 
 struct GuestThread {
     handle: u64,
+    id: u32,
+    canonical: u64,
     done: Option<Receiver<Result<u64, String>>>,
     join: Option<std::thread::JoinHandle<()>>,
     finished: bool,
+    resume: Option<Sender<()>>,
+    suspend_count: u32,
+    priority: i32,
+    affinity_group: u16,
+    affinity_mask: u64,
 }
 
 struct GuestEvent {
@@ -810,6 +904,8 @@ struct ThreadRuntime {
     semaphores: Mutex<Vec<GuestSemaphore>>,
     mutexes: Mutex<Vec<GuestMutex>>,
     event_condition: Condvar,
+    mutex_condition: Condvar,
+    semaphore_condition: Condvar,
     conditions: Mutex<HashMap<u64, Arc<GuestCondition>>>,
     tls: Option<Arc<TlsLayout>>,
 }
@@ -818,14 +914,28 @@ impl ThreadRuntime {
     fn new(routes: Arc<Vec<Route>>) -> Self {
         Self {
             routes,
-            threads: Mutex::new(Vec::new()),
-            next_handle: AtomicU64::new(1),
+            threads: Mutex::new(vec![GuestThread {
+                handle: 1,
+                id: 1,
+                canonical: 1,
+                done: None,
+                join: None,
+                finished: false,
+                resume: None,
+                suspend_count: 0,
+                priority: 0,
+                affinity_group: 0,
+                affinity_mask: 1,
+            }]),
+            next_handle: AtomicU64::new(2),
             next_event_handle: AtomicU64::new(0x1000),
             next_id: AtomicU32::new(2),
             events: Mutex::new(Vec::new()),
             semaphores: Mutex::new(Vec::new()),
             mutexes: Mutex::new(Vec::new()),
             event_condition: Condvar::new(),
+            mutex_condition: Condvar::new(),
+            semaphore_condition: Condvar::new(),
             conditions: Mutex::new(HashMap::new()),
             tls: None,
         }
@@ -843,8 +953,27 @@ impl ThreadRuntime {
         memory: &mut dyn Memory,
         gdk: &Arc<Mutex<Gdk>>,
     ) -> Result<u64, CpuError> {
+        if function == "CloseHandle" {
+            let handle = arguments.first().copied().unwrap_or(0);
+            if let Ok(mut gdk) = gdk.lock() {
+                if gdk.close_host_file(handle) {
+                    return Ok(1);
+                }
+            }
+        }
         match function {
             "CreateThread" => self.create(arguments, memory, gdk),
+            "OpenThread" => self.open_thread(arguments),
+            "GetThreadId" => self.get_thread_id(arguments),
+            "ResumeThread" => self.resume(arguments),
+            "SetThreadPriority" => self.set_thread_priority(arguments),
+            "GetThreadPriority" => self.get_thread_priority(arguments),
+            "SetProcessPriorityBoost" => self.set_priority_boost(arguments),
+            "GetProcessPriorityBoost" => self.get_priority_boost(arguments, memory),
+            "SetThreadPriorityBoost" => self.set_priority_boost(arguments),
+            "GetThreadPriorityBoost" => self.get_priority_boost(arguments, memory),
+            "GetThreadGroupAffinity" => self.get_thread_group_affinity(arguments, memory),
+            "SetThreadGroupAffinity" => self.set_thread_group_affinity(arguments, memory),
             "CreateEventW" | "CreateEventA" => self.create_event(arguments),
             "CreateMutexW" | "CreateMutexA" => self.create_mutex(arguments),
             "ReleaseMutex" => self.release_mutex(arguments),
@@ -893,13 +1022,7 @@ impl ThreadRuntime {
             return Ok(0);
         }
         let flags = arguments.get(4).copied().unwrap_or(0);
-        if flags & 0x4 != 0 {
-            // CREATE_SUSPENDED would need a resume path this runtime does not have; refuse it
-            // rather than silently running a thread the guest believes is suspended.
-            return Err(CpuError::Host(
-                "kernel32!CreateThread: CREATE_SUSPENDED is not implemented".to_owned(),
-            ));
-        }
+        let suspended = flags & 0x4 != 0;
         let parameter = arguments.get(3).copied().unwrap_or(0);
         let thread_id_pointer = arguments.get(5).copied().unwrap_or(0);
         let requested = arguments.get(1).copied().unwrap_or(0);
@@ -959,14 +1082,14 @@ impl ThreadRuntime {
                 .map_err(|error| format!("the host refused an executable return page: {error}"))?;
             // Windows x64 function entry has RSP % 16 == 8, because the caller's call pushed
             // the return address. The guest start routine is entered the same way.
-            let entry_rsp = stack.start + stack.len - 8;
+            let entry_rsp = stack.start + stack.len - 0x28;
             space
                 .write(entry_rsp, &sentinel.start.to_le_bytes())
                 .map_err(|error| error.to_string())?;
             Ok(())
         });
         let entry_rsp = match prepared {
-            Ok(Ok(())) => stack.start + stack.len - 8,
+            Ok(Ok(())) => stack.start + stack.len - 0x28,
             Ok(Err(error)) => {
                 let _ = shared.with(|space| {
                     let _ = space.unmap(sentinel.start);
@@ -1001,6 +1124,12 @@ impl ThreadRuntime {
             }
         }
         let (sender, receiver) = mpsc::channel();
+        let (resume_sender, resume_receiver) = if suspended {
+            let (sender, receiver) = mpsc::channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
         let runtime_for_thread = Arc::clone(self);
         let routes = Arc::clone(&self.routes);
         let gdk = Arc::clone(gdk);
@@ -1009,6 +1138,11 @@ impl ThreadRuntime {
         let spawned = std::thread::Builder::new()
             .name(format!("guest-{id}"))
             .spawn(move || {
+                if let Some(receiver) = resume_receiver {
+                    if receiver.recv().is_err() {
+                        return;
+                    }
+                }
                 CURRENT_THREAD_ID.with(|current| current.set(id));
                 if trace_enabled() {
                     eprintln!("[THREAD] worker {} scheduled", id);
@@ -1115,14 +1249,212 @@ impl ThreadRuntime {
             .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?
             .push(GuestThread {
                 handle,
+                id,
+                canonical: handle,
                 done: Some(receiver),
                 join,
                 finished: false,
+                resume: resume_sender,
+                suspend_count: u32::from(suspended),
+                priority: 0,
+                affinity_group: 0,
+                affinity_mask: 1,
             });
         if trace_enabled() {
             eprintln!("[THREAD] guest thread {} created handle=0x{:x}", id, handle);
         }
         Ok(handle)
+    }
+
+    fn open_thread(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        let id = arguments.get(2).copied().unwrap_or(0) as u32;
+        let mut threads = self
+            .threads
+            .lock()
+            .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?;
+        let Some(canonical) = threads
+            .iter()
+            .find(|thread| thread.id == id)
+            .map(|thread| thread.handle)
+        else {
+            return Ok(0);
+        };
+        let source = threads
+            .iter()
+            .find(|thread| thread.handle == canonical)
+            .expect("the canonical thread exists");
+        let alias = GuestThread {
+            handle: self.next_handle.fetch_add(1, Ordering::Relaxed),
+            id,
+            canonical,
+            done: None,
+            join: None,
+            finished: source.finished,
+            resume: None,
+            suspend_count: source.suspend_count,
+            priority: source.priority,
+            affinity_group: source.affinity_group,
+            affinity_mask: source.affinity_mask,
+        };
+        let handle = alias.handle;
+        threads.push(alias);
+        Ok(handle)
+    }
+
+    fn get_thread_id(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let threads = self
+            .threads
+            .lock()
+            .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?;
+        Ok(canonical_thread(&threads, handle).map_or(0, |index| {
+            u64::from(threads[index].id)
+        }))
+    }
+
+    fn resume(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let mut threads = self
+            .threads
+            .lock()
+            .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?;
+        let Some(index) = canonical_thread(&threads, handle) else {
+            return Ok(u64::from(u32::MAX));
+        };
+        let thread = &mut threads[index];
+        if thread.suspend_count == 0 {
+            return Ok(0);
+        }
+        thread.suspend_count = 0;
+        if let Some(sender) = thread.resume.take() {
+            let _ = sender.send(());
+        }
+        Ok(1)
+    }
+
+    fn set_thread_priority(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let priority = arguments.get(1).copied().unwrap_or(0) as i32;
+        // THREAD_PRIORITY_* values are -15..15. The host scheduler does not apply them (macOS has
+        // no portable mapping), but the guest-visible call succeeds and the value is queryable.
+        if !(-15..=15).contains(&priority) {
+            return Ok(0);
+        }
+        let mut threads = self
+            .threads
+            .lock()
+            .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?;
+        let Some(index) = canonical_thread(&threads, handle) else {
+            return Ok(if handle == u64::MAX - 1 { 1 } else { 0 });
+        };
+        threads[index].priority = priority;
+        Ok(1)
+    }
+
+    fn set_priority_boost(&self, _arguments: &[u64]) -> Result<u64, CpuError> {
+        // The title toggles whether the OS should temporarily raise this thread's priority.
+        // The interpreter schedules no guest threads, so the call is accepted and the setting
+        // reads back as disabled; it never changes host scheduling.
+        Ok(1)
+    }
+
+    fn get_priority_boost(
+        &self,
+        arguments: &[u64],
+        memory: &mut dyn Memory,
+    ) -> Result<u64, CpuError> {
+        let pointer = arguments.get(1).copied().unwrap_or(0);
+        if pointer == 0 {
+            return Ok(0);
+        }
+        memory
+            .write(pointer, &0_u32.to_le_bytes())
+            .map_err(|_| CpuError::Host(format!("cannot write a BOOL at 0x{pointer:x}")))?;
+        Ok(1)
+    }
+
+    fn get_thread_priority(&self, arguments: &[u64]) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let threads = self
+            .threads
+            .lock()
+            .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?;
+        if let Some(index) = canonical_thread(&threads, handle) {
+            return Ok(threads[index].priority as u32 as u64);
+        }
+        Ok(if handle == u64::MAX - 1 {
+            0
+        } else {
+            0x7fff_ffff_u64
+        })
+    }
+
+    fn get_thread_group_affinity(
+        &self,
+        arguments: &[u64],
+        memory: &mut dyn Memory,
+    ) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let pointer = arguments.get(1).copied().unwrap_or(0);
+        if pointer == 0 {
+            return Ok(0);
+        }
+        let (group, mask) = {
+            let threads = self
+                .threads
+                .lock()
+                .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?;
+            match canonical_thread(&threads, handle) {
+                Some(index) => (threads[index].affinity_group, threads[index].affinity_mask),
+                None if handle == u64::MAX - 1 => (0, 1),
+                None => return Ok(0),
+            }
+        };
+        write_group_affinity(memory, pointer, group, mask)?;
+        Ok(1)
+    }
+
+    fn set_thread_group_affinity(
+        &self,
+        arguments: &[u64],
+        memory: &mut dyn Memory,
+    ) -> Result<u64, CpuError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let pointer = arguments.get(1).copied().unwrap_or(0);
+        let previous_pointer = arguments.get(2).copied().unwrap_or(0);
+        if pointer == 0 {
+            return Ok(0);
+        }
+        let mut affinity = [0_u8; 16];
+        memory
+            .read(pointer, &mut affinity)
+            .map_err(|_| CpuError::Host(format!("cannot read GROUP_AFFINITY at 0x{pointer:x}")))?;
+        let group = u16::from_le_bytes(affinity[..2].try_into().expect("group"));
+        let mask = u64::from_le_bytes(affinity[8..16].try_into().expect("mask"));
+        if mask == 0 {
+            return Ok(0);
+        }
+        let old = {
+            let mut threads = self
+                .threads
+                .lock()
+                .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?;
+            match canonical_thread(&threads, handle) {
+                Some(index) => {
+                    let thread = &mut threads[index];
+                    let old = (thread.affinity_group, thread.affinity_mask);
+                    thread.affinity_group = group;
+                    thread.affinity_mask = mask;
+                    old
+                }
+                None if handle == u64::MAX - 1 => (0, 1),
+                None => return Ok(0),
+            }
+        };
+        if previous_pointer != 0 {
+            write_group_affinity(memory, previous_pointer, old.0, old.1)?;
+        }
+        Ok(1)
     }
 
     fn wait(&self, arguments: &[u64]) -> Result<u64, CpuError> {
@@ -1242,7 +1574,7 @@ impl ThreadRuntime {
                         return Ok(0);
                     };
                     mutexes.remove(index);
-                    self.event_condition.notify_all();
+                    self.mutex_condition.notify_all();
                     return Ok(1);
                 };
                 semaphores.remove(index);
@@ -1357,7 +1689,7 @@ impl ThreadRuntime {
                     return Ok(WAIT_TIMEOUT);
                 }
                 let (next, timed_out) = self
-                    .event_condition
+                    .mutex_condition
                     .wait_timeout(mutexes, deadline.saturating_duration_since(now))
                     .map_err(|_| CpuError::Host("the guest mutex table is poisoned".to_owned()))?;
                 mutexes = next;
@@ -1366,7 +1698,7 @@ impl ThreadRuntime {
                 }
             } else {
                 mutexes = self
-                    .event_condition
+                    .mutex_condition
                     .wait(mutexes)
                     .map_err(|_| CpuError::Host("the guest mutex table is poisoned".to_owned()))?;
             }
@@ -1390,7 +1722,7 @@ impl ThreadRuntime {
         if mutex.count == 0 {
             mutex.owner = None;
             drop(mutexes);
-            self.event_condition.notify_all();
+            self.mutex_condition.notify_all();
         }
         if trace_enabled() {
             eprintln!("[MUTEX] release handle=0x{handle:x} thread={current}");
@@ -1454,7 +1786,7 @@ impl ThreadRuntime {
         if previous_pointer != 0 {
             memory.write(previous_pointer, &previous.to_le_bytes())?;
         }
-        self.event_condition.notify_all();
+        self.semaphore_condition.notify_all();
         if trace_enabled() {
             eprintln!(
                 "[SEM] release handle=0x{handle:x} count={release} previous={previous} now={next}"
@@ -1486,7 +1818,7 @@ impl ThreadRuntime {
             }
             let Some(deadline) = deadline else {
                 semaphores = self
-                    .event_condition
+                    .semaphore_condition
                     .wait(semaphores)
                     .map_err(|_| CpuError::Host("the guest semaphore table is poisoned".to_owned()))?;
                 continue;
@@ -1496,7 +1828,7 @@ impl ThreadRuntime {
                 return Ok(WAIT_TIMEOUT);
             }
             let (next, timed_out) = self
-                .event_condition
+                .semaphore_condition
                 .wait_timeout(semaphores, deadline.saturating_duration_since(now))
                 .map_err(|_| CpuError::Host("the guest semaphore table is poisoned".to_owned()))?;
             semaphores = next;
@@ -1762,10 +2094,22 @@ pub fn is_thread_export(module: &str, function: &str) -> bool {
     (module == "kernel32"
         || module.starts_with("api-ms-win-core-synch-")
         || module.starts_with("api-ms-win-core-processthreads-")
+        || module.starts_with("api-ms-win-core-processtopology-")
         || module.starts_with("api-ms-win-core-handle-"))
         && matches!(
             function,
             "CreateThread"
+                | "OpenThread"
+                | "GetThreadId"
+                | "ResumeThread"
+                | "SetThreadPriority"
+                | "GetThreadPriority"
+                | "SetProcessPriorityBoost"
+                | "GetProcessPriorityBoost"
+                | "SetThreadPriorityBoost"
+                | "GetThreadPriorityBoost"
+                | "GetThreadGroupAffinity"
+                | "SetThreadGroupAffinity"
                 | "CreateEventW"
                 | "CreateEventA"
                 | "CreateMutexW"
@@ -1789,6 +2133,7 @@ pub fn is_thread_export(module: &str, function: &str) -> bool {
 fn thread_call_status(function: &str, value: u64) -> GdkStatus {
     let failed = match function {
         "CreateThread"
+        | "OpenThread"
         | "CreateEventW"
         | "CreateEventA"
         | "CreateMutexW"
@@ -1800,7 +2145,16 @@ fn thread_call_status(function: &str, value: u64) -> GdkStatus {
         | "ResetEvent"
         | "ReleaseMutex"
         | "ReleaseSemaphore" => value == 0,
-        "WaitForSingleObject" | "WaitForSingleObjectEx" => value == u64::from(u32::MAX),
+        "WaitForSingleObject" | "WaitForSingleObjectEx" | "ResumeThread" => {
+            value == u64::from(u32::MAX)
+        }
+        "SetThreadPriority"
+        | "SetProcessPriorityBoost"
+        | "SetThreadPriorityBoost" => value == 0,
+        "GetThreadPriority" => value == 0x7fff_ffff,
+        "GetProcessPriorityBoost" | "GetThreadPriorityBoost" => value == 0,
+        "GetThreadId" => value == 0,
+        "GetThreadGroupAffinity" | "SetThreadGroupAffinity" => value == 0,
         _ => false,
     };
     if failed {
@@ -1878,9 +2232,33 @@ pub fn argument_count(module: &str, function: &str) -> usize {
         "SleepConditionVariableCS" => return 3,
         _ => {}
     }
+    if gdk::normalize_module(module) == "gameinput" {
+        if function == "GameInputCreate" {
+            return 1;
+        }
+        if let Some(count) = gdk::gameinput_argument_count(function) {
+            return count;
+        }
+    }
+    if gdk::normalize_module(module) == "xcrdapi" {
+        // `DStorageGetFactory(REFIID riid, void **ppv)` and the observed factory methods. The
+        // export has a real provider now; the probe path is no longer what answers it.
+        if let Some(count) = gdk::dstorage_argument_count(function) {
+            return count;
+        }
+    }
     if is_thread_export(module, function) {
-        return match function {
+            return match function {
             "CreateThread" => 6,
+            "OpenThread" => 3,
+            "GetThreadId" => 1,
+            "ResumeThread" => 1,
+            "SetThreadPriority" => 2,
+            "GetThreadPriority" => 1,
+            "SetProcessPriorityBoost" | "GetProcessPriorityBoost" => 2,
+            "SetThreadPriorityBoost" | "GetThreadPriorityBoost" => 2,
+            "GetThreadGroupAffinity" => 2,
+            "SetThreadGroupAffinity" => 3,
             "CreateEventW" | "CreateEventA" => 4,
             "CreateMutexW" | "CreateMutexA" => 3,
             "ReleaseMutex" => 1,
@@ -1937,6 +2315,28 @@ pub fn argument_count(module: &str, function: &str) -> usize {
         (_, function) if function.starts_with("D3D12X") => 3,
         _ => 0,
     }
+}
+
+fn canonical_thread(threads: &[GuestThread], handle: u64) -> Option<usize> {
+    let canonical = threads
+        .iter()
+        .find(|thread| thread.handle == handle)?
+        .canonical;
+    threads.iter().position(|thread| thread.handle == canonical)
+}
+
+fn write_group_affinity(
+    memory: &mut dyn Memory,
+    pointer: u64,
+    group: u16,
+    mask: u64,
+) -> Result<(), CpuError> {
+    let mut affinity = [0_u8; 16];
+    affinity[..2].copy_from_slice(&group.to_le_bytes());
+    affinity[8..16].copy_from_slice(&mask.to_le_bytes());
+    memory
+        .write(pointer, &affinity)
+        .map_err(|_| CpuError::Host(format!("cannot write GROUP_AFFINITY at 0x{pointer:x}")))
 }
 
 /// Reads one Microsoft x64 argument: the first four from registers, the rest from the stack
@@ -2092,6 +2492,269 @@ mod tests {
 
     fn gdk() -> Gdk {
         Gdk::new(0x1234_5678, crate::gdk::HEAP_GUEST_BASE, 0x4_0000)
+    }
+
+    #[test]
+    fn gameinput_vtable_metadata_matches_the_legacy_v0_header() {
+        // GTA VI's callback call fits the v0 slot 9 (RegisterDeviceCallback), not the v2 slot 9
+        // (RegisterSystemButtonCallback). The exposed object must therefore be the legacy v0
+        // interface whose raw GameInputCreate export returns it directly.
+        assert_eq!(gdk::GAMEINPUT_METHODS.len(), 22);
+        assert_eq!(gdk::GAMEINPUT_METHODS[9], "RegisterDeviceCallback");
+        assert!(!gdk::GAMEINPUT_METHODS.contains(&"RegisterSystemButtonCallback"));
+        assert_eq!(argument_count("GameInput.dll", "GameInputCreate"), 1);
+        assert_eq!(argument_count("GameInput.dll", "GetCurrentReading"), 4);
+        assert_eq!(argument_count("GameInput.dll", "GetNextReading"), 5);
+        assert_eq!(argument_count("GameInput.dll", "GetTemporalReading"), 4);
+        assert_eq!(argument_count("GameInput.dll", "RegisterReadingCallback"), 7);
+        assert_eq!(argument_count("GameInput.dll", "RegisterDeviceCallback"), 8);
+        assert_eq!(argument_count("GameInput.dll", "RegisterGuideButtonCallback"), 5);
+        assert_eq!(argument_count("GameInput.dll", "RegisterKeyboardLayoutCallback"), 5);
+        assert_eq!(argument_count("GameInput.dll", "UnregisterCallback"), 3);
+        assert_eq!(argument_count("GameInput.dll", "FindDeviceFromObject"), 3);
+        assert_eq!(argument_count("GameInput.dll", "CreateAggregateDevice"), 3);
+        assert_eq!(argument_count("GameInput.dll", "EnableOemDeviceSupport"), 5);
+        assert_eq!(argument_count("GameInput.dll", "CreateDispatcher"), 2);
+        assert_eq!(
+            argument_count("XCRDAPI.dll", "DStorageGetFactory"),
+            2,
+            "the unresolved probe still reads REFIID and the output pointer"
+        );
+        assert!(gdk::resolve_export("GameInput.dll", "GameInputCreate").is_ok());
+    }
+
+    #[test]
+    fn unresolved_dstorage_probe_captures_the_riid_and_arguments() {
+        let mut memory = Bytes(vec![0_u8; 0x1000]);
+        let guid = [
+            0x11, 0x9d, 0x95, 0x62, 0x5f, 0xd4, 0x84, 0x48, 0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2,
+            0x43, 0xae,
+        ];
+        memory.0[0x100..0x110].copy_from_slice(&guid);
+        let mut state = GuestState::at(0x141d8e4f5);
+        state.registers[1] = 0x100; // RCX: REFIID
+        state.registers[2] = 0x200; // RDX: factory out pointer
+        let mut probe = ProbeImport {
+            module: "XCRDAPI.dll".to_owned(),
+            function: "DStorageGetFactory".to_owned(),
+        };
+        let error = probe
+            .call_with_memory(0x14b06e380, &mut state, &mut memory)
+            .expect_err("a probe must never return a value");
+        let text = error.to_string();
+        assert!(text.contains("args=[100, 200]"), "{text}");
+        assert!(
+            text.contains("riid=62959d11-d45f-4884-a0a3-f7862ea243ae"),
+            "{text}"
+        );
+        assert!(text.contains("guest return 0x141d8e4f5"), "{text}");
+    }
+
+    #[test]
+    fn gameinput_vtable_handler_dispatches_the_empty_reading_result() {
+        let mut gdk = Gdk::new(0x1234_5678, 0x1_0000, 0x4_0000);
+        let mut memory = Bytes(vec![0_u8; 0x5_0000]);
+        let created = gdk
+            .call(
+                &mut memory,
+                "GameInput.dll",
+                "GameInputCreate",
+                &[0x40],
+            )
+            .expect("create");
+        assert_eq!(created.value, 0);
+        let object = u64::from_le_bytes(memory.0[0x40..0x48].try_into().expect("object"));
+        assert_ne!(object, 0, "GameInputCreate returned a null object");
+        let mut state = GuestState::at(0x1000);
+        state.registers[1] = object; // RCX: this.
+        state.registers[2] = 0; // RDX: any-device filter.
+        state.registers[8] = 0; // R8: any-input-kind filter.
+        state.registers[9] = 0x80; // R9: reading out-pointer.
+        let mut handler = GdkImport {
+            module: "GameInput.dll".to_owned(),
+            function: "GetCurrentReading".to_owned(),
+            gdk: Arc::new(Mutex::new(gdk)),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        handler
+            .call_with_memory(gdk::gameinput_token(4), &mut state, &mut memory)
+            .expect("vtable token dispatches");
+        assert_eq!(state.rax(), 0x838a_0003, "GAMEINPUT_E_READING_NOT_FOUND");
+        assert_eq!(&memory.0[0x80..0x88], &0_u64.to_le_bytes());
+    }
+
+    /// A synthetic guest executes real x64 call instructions through the legacy v0 GameInput
+    /// object: create, QueryInterface, read with no device, register a device callback, and
+    /// unregister it. This proves the vtable slots and register/stack argument convention, not
+    /// merely that the host methods can be called directly.
+    #[test]
+    fn a_synthetic_guest_uses_the_legacy_gameinput_vtable() {
+        const CREATE_TOKEN: u64 = 0x1_5000_0000;
+        const CODE: u64 = 0x1000;
+        const STACK_TOP: u64 = 0x8000;
+        let gdk = Arc::new(Mutex::new(Gdk::new(0x1234_5678, 0x1_0000, 0x4_0000)));
+        let mut memory = Bytes(vec![0_u8; 0x10_0000]);
+        let mut code = Vec::new();
+        // sub rsp, 0x48 (room for the 5th..8th arguments and shadow space)
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x48]);
+        // mov rcx, 0x2000; mov rax, CREATE_TOKEN; call rax
+        code.extend_from_slice(&[0x48, 0xB9]);
+        code.extend_from_slice(&0x2000_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xB8]);
+        code.extend_from_slice(&CREATE_TOKEN.to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0]);
+        // mov rcx, [0x2000]; mov rdx, 0x2100; mov r8, 0x2200; call QueryInterface
+        code.extend_from_slice(&[0x48, 0xB9]);
+        code.extend_from_slice(&0x2000_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x8B, 0x09]);
+        code.extend_from_slice(&[0x48, 0xBA]);
+        code.extend_from_slice(&0x2100_u64.to_le_bytes());
+        code.extend_from_slice(&[0x49, 0xB8]);
+        code.extend_from_slice(&0x2200_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xB8]);
+        code.extend_from_slice(&gdk::gameinput_token(0).to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0]);
+        // mov rcx, [0x2000]; xor edx, edx; xor r8d, r8d; mov r9, 0x2300; call GetCurrentReading
+        code.extend_from_slice(&[0x48, 0xB9]);
+        code.extend_from_slice(&0x2000_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x8B, 0x09]);
+        code.extend_from_slice(&[0x31, 0xD2, 0x45, 0x31, 0xC0]);
+        code.extend_from_slice(&[0x49, 0xB9]);
+        code.extend_from_slice(&0x2300_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xB8]);
+        code.extend_from_slice(&gdk::gameinput_token(4).to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0]);
+        // mov rcx, 0x2320; mov [rcx], rax (retain the empty-reading HRESULT for the assertion)
+        code.extend_from_slice(&[0x48, 0xB9]);
+        code.extend_from_slice(&0x2320_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0x01]);
+        // RegisterDeviceCallback:
+        // rcx=this, rdx=null device, r8d=GameInputKindGamepad, r9d=Connected,
+        // [rsp+0x20]=NoEnumeration, [rsp+0x28]=context, [rsp+0x30]=callback,
+        // [rsp+0x38]=token out.
+        code.extend_from_slice(&[0x48, 0xB9]);
+        code.extend_from_slice(&0x2000_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x8B, 0x09]);
+        code.extend_from_slice(&[0x31, 0xD2]);
+        code.extend_from_slice(&[0x41, 0xB8]);
+        code.extend_from_slice(&0x0004_0000_u32.to_le_bytes());
+        code.extend_from_slice(&[0x41, 0xB9]);
+        code.extend_from_slice(&1_u32.to_le_bytes());
+        for (offset, value) in [(0x20_u8, 0_u32), (0x28, 0x1234), (0x30, 0x40_0000), (0x38, 0x2400)] {
+            code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, offset]);
+            code.extend_from_slice(&value.to_le_bytes());
+        }
+        code.extend_from_slice(&[0x48, 0xB8]);
+        code.extend_from_slice(&gdk::gameinput_token(9).to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0]);
+        // UnregisterCallback(this, [0x2400], 0). The v0 method takes the timeout argument.
+        code.extend_from_slice(&[0x48, 0xB9]);
+        code.extend_from_slice(&0x2000_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x8B, 0x09]);
+        code.extend_from_slice(&[0x48, 0xBA]);
+        code.extend_from_slice(&0x2400_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x8B, 0x12]);
+        code.extend_from_slice(&[0x45, 0x31, 0xC0]);
+        code.extend_from_slice(&[0x48, 0xB8]);
+        code.extend_from_slice(&gdk::gameinput_token(13).to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0]);
+        // RegisterReadingCallback has a float in the fourth argument slot (XMM3). The fifth,
+        // sixth and seventh arguments are therefore context/callback/token at [rsp+0x20],
+        // [rsp+0x28] and [rsp+0x30].
+        code.extend_from_slice(&[0x48, 0xB9]);
+        code.extend_from_slice(&0x2000_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x8B, 0x09]);
+        code.extend_from_slice(&[0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+        code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x20]);
+        code.extend_from_slice(&0x5678_u32.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x28]);
+        code.extend_from_slice(&0x40_0000_u32.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x30]);
+        code.extend_from_slice(&0x2410_u32.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xB8]);
+        code.extend_from_slice(&gdk::gameinput_token(8).to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0]);
+        // Unregister the reading callback too; the final RAX is 1 for a live token.
+        code.extend_from_slice(&[0x48, 0xB9]);
+        code.extend_from_slice(&0x2000_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x8B, 0x09]);
+        code.extend_from_slice(&[0x48, 0xBA]);
+        code.extend_from_slice(&0x2410_u64.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x8B, 0x12]);
+        code.extend_from_slice(&[0x45, 0x31, 0xC0]);
+        code.extend_from_slice(&[0x48, 0xB8]);
+        code.extend_from_slice(&gdk::gameinput_token(13).to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0xD0, 0xF4]);
+        memory.0[CODE as usize..CODE as usize + code.len()].copy_from_slice(&code);
+        memory.0[0x2100..0x2110].copy_from_slice(&gdk::GAMEINPUT_ID);
+
+        let mut interpreter = Interpreter::new().with_stack_top(STACK_TOP);
+        let hosts: [(u64, &str); 6] = [
+            (CREATE_TOKEN, "GameInputCreate"),
+            (gdk::gameinput_token(0), "QueryInterface"),
+            (gdk::gameinput_token(4), "GetCurrentReading"),
+            (gdk::gameinput_token(8), "RegisterReadingCallback"),
+            (gdk::gameinput_token(9), "RegisterDeviceCallback"),
+            (gdk::gameinput_token(13), "UnregisterCallback"),
+        ];
+        for (token, function) in hosts {
+            interpreter.register_host(
+                token,
+                Box::new(GdkImport {
+                    module: "GameInput.dll".to_owned(),
+                    function: function.to_owned(),
+                    gdk: Arc::clone(&gdk),
+                    runtime: None,
+                    routes: Arc::new(Vec::<Route>::new()),
+                }),
+            );
+        }
+        let run = interpreter
+            .execute(&mut memory, CODE)
+            .expect("synthetic guest GameInput sequence");
+        assert_eq!(run.state.rax(), 1, "legacy UnregisterCallback found the token");
+        let object = u64::from_le_bytes(memory.0[0x2000..0x2008].try_into().expect("object"));
+        assert_ne!(object, 0);
+        assert_eq!(
+            u64::from_le_bytes(memory.0[0x2200..0x2208].try_into().expect("query result")),
+            object,
+            "QueryInterface returned the same legacy object"
+        );
+        assert_eq!(
+            u64::from_le_bytes(memory.0[0x2300..0x2308].try_into().expect("reading")),
+            0,
+            "no synthetic reading is written"
+        );
+        assert_eq!(
+            u64::from_le_bytes(memory.0[0x2320..0x2328].try_into().expect("reading result")),
+            0x838a_0003,
+            "GAMEINPUT_E_READING_NOT_FOUND"
+        );
+        assert_ne!(
+            u64::from_le_bytes(memory.0[0x2400..0x2408].try_into().expect("token")),
+            0,
+            "the device callback registration returned a real token"
+        );
+        assert_ne!(
+            u64::from_le_bytes(memory.0[0x2410..0x2418].try_into().expect("token")),
+            0,
+            "the reading callback registration returned a real token"
+        );
+        let calls = gdk.lock().expect("gdk").calls().to_vec();
+        let names: Vec<&str> = calls.iter().map(|call| call.function.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "GameInputCreate",
+                "QueryInterface",
+                "GetCurrentReading",
+                "RegisterDeviceCallback",
+                "UnregisterCallback",
+                "RegisterReadingCallback",
+                "UnregisterCallback"
+            ]
+        );
     }
 
     #[test]
@@ -2825,11 +3488,70 @@ mod tests {
             thread_call_status("WaitForSingleObject", u64::from(u32::MAX)),
             GdkStatus::Failure
         );
+        // GetThreadPriority returns THREAD_PRIORITY_ERROR_RETURN (0x7fffffff), not
+        // 0xffffffff, which is the legitimate representation of priority -1.
+        assert_eq!(
+            thread_call_status("GetThreadPriority", 0x7fff_ffff),
+            GdkStatus::Failure
+        );
+        assert_eq!(
+            thread_call_status("GetThreadPriority", u64::from(u32::MAX)),
+            GdkStatus::Success
+        );
         assert_eq!(
             thread_call_status("WaitForSingleObject", WAIT_TIMEOUT),
             GdkStatus::Success
         );
         assert_eq!(thread_call_status("Sleep", 0), GdkStatus::Success);
+    }
+
+    #[test]
+    fn an_opened_thread_alias_updates_the_owning_thread_state() {
+        use std::sync::Arc;
+        let runtime = ThreadRuntime::new(Arc::new(Vec::<Route>::new()));
+        let alias = runtime.open_thread(&[0, 0, 1]).expect("open");
+        assert_ne!(alias, 0);
+        assert_eq!(runtime.get_thread_id(&[alias]).expect("id"), 1);
+        assert_eq!(
+            runtime.set_thread_priority(&[alias, 2]).expect("priority"),
+            1
+        );
+        assert_eq!(runtime.get_thread_priority(&[alias]).expect("alias"), 2);
+        assert_eq!(runtime.get_thread_priority(&[1]).expect("canonical"), 2);
+
+        let mut affinity = Bytes(vec![0; 0x40]);
+        affinity.0[0x10] = 3;
+        affinity.0[0x18..0x20].copy_from_slice(&0b101_u64.to_le_bytes());
+        assert_eq!(
+            runtime
+                .set_thread_group_affinity(&[alias, 0x10, 0], &mut affinity)
+                .expect("set affinity"),
+            1
+        );
+        assert_eq!(
+            runtime
+                .get_thread_group_affinity(&[1, 0x20], &mut affinity)
+                .expect("get affinity"),
+            1
+        );
+        assert_eq!(&affinity.0[0x20..0x22], &3_u16.to_le_bytes());
+        assert_eq!(&affinity.0[0x28..0x30], &0b101_u64.to_le_bytes());
+        assert_eq!(runtime.open_thread(&[0, 0, 999]).expect("missing"), 0);
+    }
+
+    #[test]
+    fn priority_boost_calls_are_accepted_and_read_back_disabled() {
+        use std::sync::Arc;
+        let runtime = ThreadRuntime::new(Arc::new(Vec::<Route>::new()));
+        assert_eq!(runtime.set_priority_boost(&[u64::MAX, 1]).expect("set"), 1);
+        let mut memory = Bytes(vec![0xff; 0x20]);
+        assert_eq!(
+            runtime
+                .get_priority_boost(&[u64::MAX, 0x10], &mut memory)
+                .expect("get"),
+            1
+        );
+        assert_eq!(&memory.0[0x10..0x14], &0_u32.to_le_bytes());
     }
 
     #[test]
@@ -2857,5 +3579,188 @@ mod tests {
         let result = runtime.wait_event(handle, 25).expect("wait event");
         assert_eq!(result, WAIT_TIMEOUT);
         assert!(started.elapsed() >= std::time::Duration::from_millis(20));
+    }
+
+    fn test_event(runtime: &ThreadRuntime, manual: bool, signaled: bool) -> u64 {
+        runtime
+            .create_event(&[0, u64::from(manual), u64::from(signaled), 0])
+            .expect("create event")
+    }
+
+    #[test]
+    fn an_initially_signaled_auto_reset_event_is_consumed_by_one_wait() {
+        let runtime = ThreadRuntime::new(Arc::new(Vec::<Route>::new()));
+        let handle = test_event(&runtime, false, true);
+        assert_eq!(
+            runtime.wait_event(handle, 100).expect("first wait"),
+            WAIT_OBJECT_0
+        );
+        assert_eq!(
+            runtime.wait_event(handle, 20).expect("second wait"),
+            WAIT_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn a_manual_reset_event_stays_signaled_until_it_is_reset() {
+        let runtime = ThreadRuntime::new(Arc::new(Vec::<Route>::new()));
+        let handle = test_event(&runtime, true, false);
+        assert_eq!(runtime.set_event(&[handle]).expect("set"), 1);
+        assert_eq!(
+            runtime.wait_event(handle, 100).expect("first wait"),
+            WAIT_OBJECT_0
+        );
+        assert_eq!(
+            runtime.wait_event(handle, 100).expect("second wait"),
+            WAIT_OBJECT_0,
+            "a manual-reset event remains signaled across waiters"
+        );
+        assert_eq!(runtime.reset_event(&[handle]).expect("reset"), 1);
+        assert_eq!(
+            runtime.wait_event(handle, 20).expect("wait after reset"),
+            WAIT_TIMEOUT
+        );
+        assert_eq!(runtime.set_event(&[handle]).expect("set again"), 1);
+        assert_eq!(
+            runtime.wait_event(handle, 100).expect("wait after set"),
+            WAIT_OBJECT_0
+        );
+    }
+
+    #[test]
+    fn an_auto_reset_event_wakes_exactly_one_of_several_waiters() {
+        use std::sync::mpsc;
+        use std::sync::Barrier;
+
+        let runtime = Arc::new(ThreadRuntime::new(Arc::new(Vec::<Route>::new())));
+        let handle = test_event(&runtime, false, false);
+        let barrier = Arc::new(Barrier::new(4));
+        let (sender, receiver) = mpsc::channel();
+        let mut workers = Vec::new();
+        for _ in 0..3 {
+            let runtime = Arc::clone(&runtime);
+            let barrier = Arc::clone(&barrier);
+            let sender = sender.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let result = runtime.wait_event(handle, 500).expect("event wait");
+                sender.send(result).expect("result channel");
+            }));
+        }
+        barrier.wait();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(runtime.set_event(&[handle]).expect("set event"), 1);
+        let mut results: Vec<u64> = (0..3)
+            .map(|_| {
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("waiter result")
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("waiter");
+        }
+        results.sort_unstable();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| **result == WAIT_OBJECT_0)
+                .count(),
+            1,
+            "one signal satisfies one auto-reset waiter: {results:?}"
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| **result == WAIT_TIMEOUT)
+                .count(),
+            2,
+            "the other waiters time out rather than succeeding: {results:?}"
+        );
+    }
+
+    #[test]
+    fn a_manual_reset_event_wakes_all_waiters() {
+        use std::sync::mpsc;
+        use std::sync::Barrier;
+
+        let runtime = Arc::new(ThreadRuntime::new(Arc::new(Vec::<Route>::new())));
+        let handle = test_event(&runtime, true, false);
+        let barrier = Arc::new(Barrier::new(4));
+        let (sender, receiver) = mpsc::channel();
+        let mut workers = Vec::new();
+        for _ in 0..3 {
+            let runtime = Arc::clone(&runtime);
+            let barrier = Arc::clone(&barrier);
+            let sender = sender.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let result = runtime.wait_event(handle, 500).expect("event wait");
+                sender.send(result).expect("result channel");
+            }));
+        }
+        barrier.wait();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(runtime.set_event(&[handle]).expect("set event"), 1);
+        for _ in 0..3 {
+            assert_eq!(
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("waiter result"),
+                WAIT_OBJECT_0,
+                "a manual-reset signal is observed by every waiter"
+            );
+        }
+        for worker in workers {
+            worker.join().expect("waiter");
+        }
+    }
+
+    #[test]
+    fn invalid_and_destroyed_event_handles_fail_without_a_fake_wait_result() {
+        let runtime = ThreadRuntime::new(Arc::new(Vec::<Route>::new()));
+        assert!(runtime.wait_event(0xdead, 10).is_err());
+        assert_eq!(runtime.set_event(&[0xdead]).expect("set"), 0);
+        assert_eq!(runtime.reset_event(&[0xdead]).expect("reset"), 0);
+        assert_eq!(runtime.close(&[0xdead]).expect("close"), 0);
+
+        let handle = test_event(&runtime, false, false);
+        assert_eq!(runtime.close(&[handle]).expect("close live event"), 1);
+        assert!(
+            runtime.wait_event(handle, 10).is_err(),
+            "a closed event handle is not a live event"
+        );
+        assert_eq!(runtime.set_event(&[handle]).expect("set closed"), 0);
+        assert_eq!(runtime.reset_event(&[handle]).expect("reset closed"), 0);
+        assert_eq!(runtime.close(&[handle]).expect("double close"), 0);
+    }
+
+    #[test]
+    fn a_crt_style_worker_wait_is_released_only_by_the_main_thread_signal() {
+        use std::sync::mpsc;
+
+        let runtime = Arc::new(ThreadRuntime::new(Arc::new(Vec::<Route>::new())));
+        let handle = test_event(&runtime, false, false);
+        let (started, started_receiver) = mpsc::channel();
+        let worker = {
+            let runtime = Arc::clone(&runtime);
+            std::thread::spawn(move || {
+                started.send(()).expect("started");
+                let began = std::time::Instant::now();
+                let result = runtime.wait_event(handle, 2_000).expect("worker wait");
+                (result, began.elapsed())
+            })
+        };
+        started_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("worker entered wait");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(runtime.set_event(&[handle]).expect("main signal"), 1);
+        let (result, elapsed) = worker.join().expect("worker");
+        assert_eq!(result, WAIT_OBJECT_0);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(20),
+            "the wait was not auto-satisfied before the signal: {elapsed:?}"
+        );
     }
 }

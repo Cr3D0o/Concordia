@@ -1,53 +1,76 @@
-# Xbox runtime engineering report — 2026-12-02
+# Xbox runtime engineering report — 2026-12-03
 
-This report records what the Elvora Xbox runtime does with the installed
-`/Volumes/T7 Shield/PS5/GTA6` package, what changed in the loader/interpreter hardening pass, and
-what remains unimplemented. It is not a playability claim.
+This report records what the Elvora Xbox runtime does with the read-only
+`/Volumes/T7 Shield/PS5/GTA6` package, what changed in the loader/interpreter/thread hardening
+pass, and what remains unimplemented. The package was mounted for the 2026-12-03 rerun below. This
+is not a playability claim.
+
+> **Later 2026-12-03 status — supersedes the verdict below.** `docs/gta6-runtime-status.md` is the
+> canonical report. The current real run reports **139 bound / 448 unresolved** imports, invokes the
+> legacy v0 `GameInputCreate`/`RegisterDeviceCallback` path, obtains the DirectStorage factory,
+> allocates a real 32 MiB staging buffer, opens `G:\\appdata0.rpf` through `OpenFile` and a real
+> read-only `CreateFileW`, reads two 4 KiB blocks, and stops on a null COM-style object at
+> `0x142237320` after **48,706,413** guest instructions in the latest run. No graphics device, frame, asset stream or
+> gameplay exists. The 129/458 and DirectStorage-stop text below is historical pre-correction
+> evidence.
 
 ## Verdict
 
 **GTA VI is not playable and has not reached a graphics frame.**
 
-- A normal read-only load parses, maps and relocates the title, installs TLS, and stops short of a
-  startable image because **475 imports have no provider**. `xbox-stages` reports stage D as
-  `PARTIAL` and stage F as `BLOCKED`.
-- The diagnostic probe path (`--probe-unresolved`) enters guest code, runs both TLS callbacks,
-  completes `_initterm_e`, passes the CRT stack-cookie check, completes initializer `0x14271a3f0`,
-  resolves the GDK API-impl table, creates a real `XThreadingImpl` task queue, starts Winsock, and
-  stops at the wide CRT formatter `__stdio_common_vswprintf_s`.
-- No result in this report relies on a simulated Xbox service, a fake graphics device, a dummy
-  import binding, or a successful initialization that did not happen.
+- The mounted 2026-12-03 rerun parses, maps and relocates the title, installs TLS, and reports
+  **129 bound / 458 unresolved imports across 68 modules**. The previous thread-hardening run
+  passed 100,000,000 guest instructions without an instruction, memory or stack fault; this run
+  stops earlier at DirectStorage. `xbox-stages` reports stage D as `PARTIAL` and stages F/G/H as
+  `BLOCKED`.
+- The diagnostic path enters guest code, runs both TLS callbacks, completes `_initterm_e`, passes
+  the CRT stack-cookie check, completes initializer `0x14271a3f0`, resolves the GDK API-impl table,
+  creates a real `XThreadingImpl` task queue, starts Winsock, and exercises the new thread/affinity,
+  priority-boost, precise-time and locale/geo startup path plus `strtok_s` and `strchr`. It invokes
+  `GameInputCreate`, `AddRef`, `Release` and one callback registration on the empty-device object,
+  then reaches `XCRDAPI.dll!DStorageGetFactory` (guest return `0x141d8e4f5`). The callback
+  arguments identify the legacy v0 `RegisterDeviceCallback` slot; the provider now exposes the
+  correct 22-slot v0 interface and real callback tokens. Focused tests pass, but the corrected
+  build was not rerun because the external game volume disappeared. No DirectStorage factory or
+  queue exists, so the import stays unresolved; no dummy factory is returned. The wide formatter
+  has expanded UCRT integer, float, `%a`/`%A`, wide-string precision and C-locale coverage in
+  focused tests.
+- No result in this report relies on a simulated Xbox service, a fake graphics device or controller,
+  a dummy import binding, or a successful initialization that did not happen.
 
 ## Stage result
 
-Measured with `cargo run -q -p arcane -- xbox-stages "/Volumes/T7 Shield/PS5/GTA6"`:
+Current binding/stage summary (from the latest `xbox-load` and `xbox-stages` runs):
+
 
 ```text
 A PARSE: READY — PE32+ accepted, 11 section(s)
 B MAP: READY — base 0x140000000, image 0xb06d000, 120179340 mapped section byte(s)
 C RELOC: READY — 598282 applied (0 HIGHLOW, 598282 DIR64), delta +0, 0 unsupported
-D IAT: PARTIAL — 112 bound, 475 unresolved across 68 module(s)
+D IAT: PARTIAL — 129 bound, 458 unresolved across 68 module(s)
 E TLS: PARTIAL — index 0 at 0x146e08b2c, 5248 byte template, 2 callback(s), TEB slot block 0x14b073000
 F ENTRY: BLOCKED — entry 0x1456a1ec8, executable=true, imports_resolved=false
-G GDK: BLOCKED — 112 host handler(s), 475 import(s) without a provider
+G GDK: BLOCKED — 129 host handler(s), 458 import(s) without a provider
 H GFX: BLOCKED — 3 d3d12_xs import(s), 1 policy-only handler(s), 2 unresolved
 I ASSET: NOT RUN — 22 RPF package(s), 17 PE file(s) discovered read-only
-J RENDER: BLOCKED — depends on H and a sustained guest run
+J RENDER: BLOCKED — depends on H and a sustained guest run; the title currently stops at DStorageGetFactory
 ```
 
 Measured diagnostic execution with
-`cargo run -q -p arcane -- xbox-load ".../game_scarlett_master.exe" --probe-unresolved --execute 30000000`:
+`cargo run -q -p arcane -- xbox-load ".../game_scarlett_master.exe" --probe-unresolved --execute 100000000`:
 
 ```text
-imports: 112 bound, 475 unresolved, 68 module(s)
+imports: 129 bound, 458 unresolved, 68 module(s)
 tls callback: 0x1455dd4f4 rax=0x0 instructions=4
 tls callback: 0x1455e2ebc rax=0x14b88ffa8 instructions=19
-execute: stopped at entry=0x1456a1ec8: host call failed: unresolved import
-  api-ms-win-crt-stdio-l1-1-0.dll!__stdio_common_vswprintf_s (guest return 0x145b8a604)
+execute: stopped at entry=0x1456a1ec8: host call failed: unresolved import XCRDAPI.dll!DStorageGetFactory (guest return 0x141d8e4f5)
 ```
 
-The command now returns a failure exit status when guest execution fails. The probe tokens are
-diagnostic only; they are not counted as bindings and do not make `startable` true.
+The command returns a failure exit status when guest execution fails. The probe tokens are
+diagnostic only; they are not counted as bindings and do not make `startable` true. The wide
+formatter now has a real handler, so `__stdio_common_vswprintf_s` is no longer an unresolved stop.
+`GameInputCreate` now returns a real empty-device object and `strtok_s`/`strchr` are implemented; the
+title's current unresolved stop is `XCRDAPI.dll!DStorageGetFactory`.
 
 ## Implemented in this pass
 
@@ -111,13 +134,13 @@ support executables. Static imports of the title:
 | `d3d12_xs.dll` | 3 | 1 | Policy-only `D3D12ConfigureVirtualMemoryX`; device creation and root-signature serialization are unresolved. |
 | `chad.dll` | 5 | 0 | No `XDsp*` provider. |
 | `xg_xs.dll` | 2 | 0 | No texture/swizzle provider. |
-| `XCRDAPI.dll` | 1 | 0 | `DStorageGetFactory` is unresolved. |
+| `XCRDAPI.dll` | 1 | 0 | `DStorageGetFactory` is the measured current unresolved stop; no DirectStorage factory/queue. |
 | `xapu.dll` | 5 | 0 | No `XApu*` provider. |
 | `AcpHal.dll` | 9 | 0 | No `AcpHal*`/`Apu*` provider. |
-| `GameInput.dll` | 1 ordinal | 0 | The ordinal has no provider mapping (ws2_32 is the only module with a published table); no GameInput provider. |
+| `GameInput.dll` | 1 ordinal | 1 | The ordinal maps to `GameInputCreate`, which returns a real per-process empty-device `IGameInput` object. |
 
 Game-local support DLLs (`Bink2Scarlett`, `libHttpClient.GDK`, `XboxBvhBuilder`, FidelityFX,
-`XCurl`, …) are not loaded by the runtime. Around 94 of the 475 unresolved title imports belong to
+`XCurl`, …) are not loaded by the runtime. Around 94 of the 458 unresolved title imports belong to
 these modules, so a support-PE loader and dynamic export resolution are a prerequisite for a real
 boot. The Windows/CRT coverage is real but narrow: CRT math and basic string/memory/synchronization
 work, while file I/O, C++ exception handling, `MSVCP140`, networking, media and COM do not.
@@ -129,14 +152,17 @@ PE parse / plan / section protection                 READY
   -> map into GuestSpace                              READY
   -> 598,282 DIR64 relocations                        READY
   -> TLS template/index/process callbacks             PARTIAL (main thread)
-  -> IAT binding                                      PARTIAL (112 / 475; ws2_32 ordinals)
+  -> IAT binding                                      PARTIAL (last run 129 / 458; next 129 / 458)
        -> support-PE loader + dynamic exports         MISSING
        -> remaining GDK/Windows/CRT providers         PARTIAL
   -> guest entry under diagnostic probes               REACHED
        -> CRT initializers                            COMPLETED (0x14271a3f0 fixed)
             -> xgameruntime API-impl resolver          IMPLEMENTED (XThreading object)
             -> app state, argv, WSAStartup, semaphore REACHED
-            -> __stdio_common_vswprintf_s             BLOCKED (wide CRT formatting)
+            -> __stdio_common_vswprintf_s             IMPLEMENTED
+            -> strtok_s / strchr                      IMPLEMENTED
+            -> GameInputCreate empty-device object     IMPLEMENTED
+            -> XCRDAPI!DStorageGetFactory              UNRESOLVED (current stop)
             -> GDK service initialization             PARTIAL (XNetworking refused)
                  -> D3D12.X device                    BLOCKED
                       -> Metal device/queue/present   MISSING
@@ -176,7 +202,8 @@ A second read-only review found four regressions that were fixed and covered by 
 ## Not implemented
 
 - Loading the shipped support DLLs, export lookup, and the file/package/network APIs they need.
-- The wide CRT formatter `__stdio_common_vswprintf_s`; the narrow `__stdio_common_vsprintf` is implemented. The guest reaches it from `0x145b8a5c0` with return address `0x145b8a604`.
+- DirectStorage: `XCRDAPI!DStorageGetFactory` is the measured next title-level stop; no factory,
+  queue or IO backend exists.
 - GDK classes beyond `XThreadingImpl`: `XNetworkingImpl` is refused with the documented `0x80070032`; user, save, display, system and store classes are not modelled. Task queues have no worker pool and refuse callback submission; app-state notifications never fire; Winsock startup succeeds but no socket provider exists.
 - Per-thread TLS attach/detach callbacks, `ExitThread`, APC delivery and a general exception model.
 - D3D12.X device, queues, resources, root signatures, fences and swap chain; no Rust Metal backend.
@@ -189,8 +216,8 @@ A second read-only review found four regressions that were fixed and covered by 
 ```sh
 cd elvora-launcher/rust
 
-cargo test -p arcane-cpu --lib          # 74 passed
-cargo test -p arcane-xbox --lib         # 123 passed
+cargo test -p arcane-cpu --lib          # 77 passed
+cargo test -p arcane-xbox --lib         # 160 passed
 cargo test -p arcane-mem --lib          # 16 passed
 cargo test -p xbox-detect --lib         # 59 passed
 cargo clippy --workspace --all-targets -- -D warnings
@@ -199,7 +226,7 @@ cargo run -q -p arcane -- xbox-stages "/Volumes/T7 Shield/PS5/GTA6"
 
 cargo run -q -p arcane -- xbox-load \
   "/Volumes/T7 Shield/PS5/GTA6/game_scarlett_master.exe" \
-  --probe-unresolved --execute 30000000
+  --probe-unresolved --execute 100000000
 ```
 
 The staged command is read-only. The diagnostic execution uses only the installed image and guest

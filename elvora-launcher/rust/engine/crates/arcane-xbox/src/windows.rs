@@ -35,6 +35,8 @@ static NEXT_THREAD_ID: AtomicU32 = AtomicU32::new(2);
 static PROCESS_EPOCH: OnceLock<Instant> = OnceLock::new();
 static UNHANDLED_EXCEPTION_FILTER: AtomicU64 = AtomicU64::new(0);
 static NEW_MODE: AtomicU32 = AtomicU32::new(0);
+static INVALID_PARAMETER_HANDLER: AtomicU64 = AtomicU64::new(0);
+static PURECALL_HANDLER: AtomicU64 = AtomicU64::new(0);
 
 fn epoch() -> &'static Instant {
     PROCESS_EPOCH.get_or_init(Instant::now)
@@ -82,6 +84,7 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
         && matches!(
             function,
             "GetSystemTimeAsFileTime"
+                | "GetSystemTimePreciseAsFileTime"
                 | "GetSystemTime"
                 | "GetCurrentProcess"
                 | "GetCurrentProcessId"
@@ -94,6 +97,14 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "GetLogicalProcessorInformation"
                 | "GetTickCount"
                 | "GetTickCount64"
+                | "GetUserDefaultGeoName"
+                | "GetUserDefaultLocaleName"
+                | "GetUserDefaultUILanguage"
+                | "GetSystemDefaultUILanguage"
+                | "GetUserDefaultLCID"
+                | "GetSystemDefaultLCID"
+                | "GetThreadLocale"
+                | "SetThreadLocale"
                 | "IsDebuggerPresent"
                 | "SetUnhandledExceptionFilter"
                 | "_set_new_mode"
@@ -146,6 +157,8 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "_register_thread_local_exe_atexit_callback"
                 | "_get_narrow_winmain_command_line"
                 | "_register_onexit_function"
+                | "_set_invalid_parameter_handler"
+                | "_set_purecall_handler"
                 | "GetCommandLineA"
                 | "GetCommandLineW"
                 | "InitializeSListHead"
@@ -182,6 +195,19 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "memmove"
                 | "memcmp"
                 | "strlen"
+                | "MultiByteToWideChar"
+                | "WideCharToMultiByte"
+                | "GetFileAttributesW"
+                | "CreateFileW"
+                | "ReadFile"
+                | "GetFileSizeEx"
+                | "GetFileSize"
+                | "SetFilePointerEx"
+                | "GetFileTime"
+                | "strchr"
+                | "strcspn"
+                | "strtok_s"
+                | "wcslen"
                 | "strcmp"
                 | "strncmp"
                 | "_stricmp"
@@ -195,6 +221,7 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "RegCloseKey"
                 | "WaitForSingleObjectEx"
                 | "__stdio_common_vsprintf"
+                | "__stdio_common_vswprintf_s"
                 | "_time64"
                 | "?_Random_device@std@@YAIXZ"
                 | "IsProcessorFeaturePresent"
@@ -236,6 +263,8 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "_crt_atexit" | "_register_thread_local_exe_atexit_callback" => 1,
         "_get_narrow_winmain_command_line" => 0,
         "_register_onexit_function" => 2,
+        "_set_invalid_parameter_handler" => 1,
+        "_set_purecall_handler" => 1,
         "GetCommandLineA" | "GetCommandLineW" => 0,
         "InitializeSListHead" => 1,
         "_configthreadlocale" => 1,
@@ -261,7 +290,18 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "ReleaseSemaphore" => 3,
         "SetEvent" | "ResetEvent" => 1,
         "memset" | "memcpy" | "memmove" | "memcmp" => 3,
-        "strlen" => 1,
+        "MultiByteToWideChar" => 6,
+        "WideCharToMultiByte" => 8,
+        "GetFileAttributesW" => 1,
+        "CreateFileW" => 7,
+        "ReadFile" => 5,
+        "GetFileSizeEx" | "GetFileSize" => 2,
+        "SetFilePointerEx" => 4,
+        "GetFileTime" => 4,
+        "strlen" | "wcslen" => 1,
+        "strchr" => 2,
+        "strcspn" => 2,
+        "strtok_s" => 3,
         "wcsrchr" => 2,
         "strcmp" | "_stricmp" => 2,
         "strncmp" | "_strnicmp" => 3,
@@ -271,6 +311,7 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "RegCloseKey" => 1,
         "WaitForSingleObjectEx" => 3,
         "__stdio_common_vsprintf" => 6,
+        "__stdio_common_vswprintf_s" => 6,
         "_time64" => 1,
         "?_Random_device@std@@YAIXZ" => 0,
         "IsProcessorFeaturePresent" => 1,
@@ -278,6 +319,7 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "RtlLookupFunctionEntry" => 3,
         "UnhandledExceptionFilter" => 1,
         "GetSystemTimeAsFileTime"
+        | "GetSystemTimePreciseAsFileTime"
         | "GetSystemTime"
         | "QueryPerformanceCounter"
         | "QueryPerformanceFrequency" => 1,
@@ -293,7 +335,14 @@ pub fn argument_count(function: &str) -> Option<usize> {
         | "GetLastError"
         | "GetTickCount"
         | "GetTickCount64"
+        | "GetUserDefaultUILanguage"
+        | "GetSystemDefaultUILanguage"
+        | "GetUserDefaultLCID"
+        | "GetSystemDefaultLCID"
+        | "GetThreadLocale"
         | "IsDebuggerPresent" => 0,
+        "GetUserDefaultGeoName" | "GetUserDefaultLocaleName" => 2,
+        "SetThreadLocale" => 1,
         _ => return None,
     })
 }
@@ -310,7 +359,9 @@ pub fn call(
         return Ok(None);
     }
     let result = match function {
-        "GetSystemTimeAsFileTime" => write_file_time(memory, argument(arguments, 0))?,
+        "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime" => {
+            write_file_time(memory, argument(arguments, 0))?
+        }
         "GetSystemTime" => write_system_time(memory, argument(arguments, 0))?,
         "GetCurrentProcess" => (u64::MAX, GdkStatus::Success),
         "GetCurrentProcessId" => (u64::from(std::process::id()), GdkStatus::Success),
@@ -344,6 +395,25 @@ pub fn call(
             GdkStatus::Success,
         ),
         "GetTickCount64" => (epoch().elapsed().as_millis() as u64, GdkStatus::Success),
+        "GetUserDefaultGeoName" => write_wide_name(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+            "US",
+        )?,
+        "GetUserDefaultLocaleName" => write_wide_name(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+            "en-US",
+        )?,
+        "GetUserDefaultUILanguage" | "GetSystemDefaultUILanguage" => {
+            (0x0409, GdkStatus::Success)
+        }
+        "GetUserDefaultLCID" | "GetSystemDefaultLCID" | "GetThreadLocale" => {
+            (0x0409, GdkStatus::Success)
+        }
+        "SetThreadLocale" => (1, GdkStatus::Success),
         "IsDebuggerPresent" => (0, GdkStatus::Success),
         // The host CRT owns these settings. There is no Microsoft CRT state to configure, so
         // accepting the startup call is accurate; no guest-visible allocation or handle is
@@ -413,6 +483,55 @@ pub fn call(
             argument(arguments, 2),
         )?,
         "strlen" => strlen(memory, argument(arguments, 0))?,
+        "MultiByteToWideChar" => multi_byte_to_wide_char(
+            memory,
+            argument(arguments, 0) as u32,
+            argument(arguments, 1) as u32,
+            argument(arguments, 2),
+            argument(arguments, 3) as u32,
+            argument(arguments, 4),
+            argument(arguments, 5) as u32,
+        )?,
+        "WideCharToMultiByte" => wide_char_to_multi_byte(
+            memory,
+            argument(arguments, 0) as u32,
+            argument(arguments, 1) as u32,
+            argument(arguments, 2),
+            argument(arguments, 3) as u32,
+            argument(arguments, 4),
+            argument(arguments, 5) as u32,
+            argument(arguments, 6),
+            argument(arguments, 7),
+        )?,
+        "strcspn" => strcspn(memory, argument(arguments, 0), argument(arguments, 1))?,
+        "strchr" => {
+            let text = argument(arguments, 0);
+            let character = argument(arguments, 1) as u8;
+            let (length, status) = strlen(memory, text)?;
+            if status != GdkStatus::Success {
+                (0, status)
+            } else {
+                let mut found = 0;
+                for offset in 0..=length {
+                    let mut byte = [0_u8; 1];
+                    memory
+                        .read(text + offset, &mut byte)
+                        .map_err(|_| GdkError::GuestMemory(text + offset, 1))?;
+                    if byte[0] == character {
+                        found = text + offset;
+                        break;
+                    }
+                }
+                (found, GdkStatus::Success)
+            }
+        }
+        "strtok_s" => strtok_s(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+            argument(arguments, 2),
+        )?,
+        "wcslen" => wide_strlen(memory, argument(arguments, 0))?,
         "wcsrchr" => wide_character_search(
             memory,
             argument(arguments, 0),
@@ -449,6 +568,9 @@ pub fn call(
         "__stdio_common_vsprintf" => {
             (stdio_common_vsprintf(memory, arguments)?, GdkStatus::Success)
         }
+        "__stdio_common_vswprintf_s" => {
+            (stdio_common_vswprintf_s(memory, arguments)?, GdkStatus::Success)
+        }
         "_time64" => {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -481,6 +603,19 @@ pub fn call(
                 2 | 3 | 7 | 9 | 11 | 13 | 14 | 23 | 37 | 38 | 39 | 40 | 41
             );
             (u64::from(supported), GdkStatus::Success)
+        }
+        "_set_invalid_parameter_handler" => {
+            // Store the guest's function pointer and return the previous one. The runtime does
+            // not invoke an invalid-parameter handler yet; callers that only register one (the
+            // current title does) get the documented replacement semantics without a fake call.
+            let previous = INVALID_PARAMETER_HANDLER.swap(argument(arguments, 0), Ordering::Relaxed);
+            (previous, GdkStatus::Success)
+        }
+        "_set_purecall_handler" => {
+            // Same replacement contract for the C++ pure-virtual-call handler. Storing the
+            // pointer is the whole effect until the guest actually makes a purecall.
+            let previous = PURECALL_HANDLER.swap(argument(arguments, 0), Ordering::Relaxed);
+            (previous, GdkStatus::Success)
         }
         "GetStartupInfoW" => {
             // A console-less GUI process has no title, window placement, character buffer or
@@ -536,6 +671,31 @@ fn write_file_time(memory: &mut dyn Memory, pointer: u64) -> Result<(u64, GdkSta
         .saturating_mul(10_000_000)
         .saturating_add(u64::from(now.subsec_nanos() / 100));
     write_u64(memory, pointer, value)
+}
+
+/// Writes a null-terminated UTF-16 name into a caller buffer, returning the Windows
+/// character count including the terminator, or 0 when the buffer is null or too small.
+fn write_wide_name(
+    memory: &mut dyn Memory,
+    pointer: u64,
+    capacity: u64,
+    text: &str,
+) -> Result<(u64, GdkStatus), GdkError> {
+    if pointer == 0 || capacity == 0 {
+        return Ok((0, GdkStatus::InvalidParameter));
+    }
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    if u64::try_from(units.len()).unwrap_or(u64::MAX) > capacity {
+        return Ok((0, GdkStatus::InvalidParameter));
+    }
+    let mut bytes = Vec::with_capacity(units.len() * 2);
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    memory
+        .write(pointer, &bytes)
+        .map_err(|_| GdkError::GuestMemory(pointer, bytes.len()))?;
+    Ok((u64::try_from(bytes.len() / 2).unwrap_or(0), GdkStatus::Success))
 }
 
 fn write_system_time(memory: &mut dyn Memory, pointer: u64) -> Result<(u64, GdkStatus), GdkError> {
@@ -630,7 +790,10 @@ fn stdio_common_vsprintf(
     let buffer = argument(arguments, 1);
     let capacity = argument(arguments, 2) as usize;
     let format_pointer = argument(arguments, 3);
-    let options = argument(arguments, 4);
+    // UCRT's first argument is `options`; the fifth is the locale, which this host formatter
+    // does not use. Reading options from the locale slot turned every real call into the
+    // options-0 overflow form.
+    let options = argument(arguments, 0);
     let mut argument_pointer = argument(arguments, 5);
     // UCRT options used by the sprintf family. `_snprintf` passes the legacy flag,
     // `vsnprintf` passes the standard flag, and the internal options-0 form has its own
@@ -901,15 +1064,36 @@ fn stdio_common_vsprintf(
                 let value = read_guest_argument(memory, &mut argument_pointer)?;
                 text = format!("0x{value:x}");
             }
-            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+            b'f' | b'F' => {
                 let raw = read_guest_argument(memory, &mut argument_pointer)?;
                 let value = f64::from_bits(raw);
-                let precision = precision.unwrap_or(6);
-                text = match conversion {
-                    b'f' | b'F' => format!("{value:.precision$}"),
-                    b'e' | b'E' => format!("{value:.precision$e}"),
-                    _ => format!("{value:.precision$}"),
-                };
+                text = format!("{value:.precision$}", precision = precision.unwrap_or(6));
+                if plus && value >= 0.0 {
+                    text.insert(0, '+');
+                }
+            }
+            b'e' | b'E' => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let value = f64::from_bits(raw);
+                text = format_exponent(
+                    value,
+                    precision.unwrap_or(6),
+                    conversion == b'E',
+                    alternate,
+                );
+                if plus && value >= 0.0 {
+                    text.insert(0, '+');
+                }
+            }
+            b'g' | b'G' => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let value = f64::from_bits(raw);
+                text = format_general(
+                    value,
+                    precision.unwrap_or(6),
+                    conversion == b'G',
+                    alternate,
+                );
                 if plus && value >= 0.0 {
                     text.insert(0, '+');
                 }
@@ -1068,6 +1252,616 @@ fn stdio_common_vsprintf(
     Ok(required as u64)
 }
 
+/// Implements UCRT's `__stdio_common_vswprintf_s`, the secure wide formatter. The buffer count is
+/// in UTF-16 code units, so capacity, width, precision, and the return value all count code units
+/// rather than characters. Wide strings are copied unit-for-unit and precision counts UTF-16 code
+/// units (matching UCRT's `wcsnlen` path, so a boundary may split a surrogate pair); narrow
+/// `%hs`/`%S` map C-locale bytes to UTF-16 units. Integer precision/alternate forms, floating-point
+/// flags, `%a`/`%A`, C99 infinity/NaN spellings, and `%a`'s standard/legacy rounding option follow
+/// UCRT. The C locale is assumed; non-default locale objects and option-controlled legacy wide
+/// specifiers are not modeled. The secure CRT disables `%n` by default and rejects invalid format
+/// characters. Unlike `_vsnwprintf_s`, a secure destination is never truncated: the call reports -1
+/// and leaves an empty string instead.
+fn stdio_common_vswprintf_s(
+    memory: &mut dyn Memory,
+    arguments: &[u64],
+) -> Result<u64, GdkError> {
+    let options = argument(arguments, 0);
+    // Option bit 5 selects C99 round-to-nearest-even; UCRT's legacy default rounds a
+    // discarded half away from zero. Only the C locale is modeled (locale argument 4 is unused).
+    let standard_rounding = options & (1 << 5) != 0;
+    let buffer = argument(arguments, 1);
+    let capacity = argument(arguments, 2) as usize;
+    let format_pointer = argument(arguments, 3);
+    let mut argument_pointer = argument(arguments, 5);
+    if buffer == 0 || capacity == 0 || format_pointer == 0 {
+        return Ok(printf_result(-1));
+    }
+    let format = read_guest_wide_units(memory, format_pointer, MAX_PRINTF_FIELD)?;
+    let mut output: Vec<u16> = Vec::new();
+    let mut index = 0_usize;
+    while index < format.len() {
+        if output.len() > MAX_PRINTF_OUTPUT {
+            return Err(GdkError::InvalidParameter(format!(
+                "printf output exceeds the {MAX_PRINTF_OUTPUT}-unit limit"
+            )));
+        }
+        let unit = format[index];
+        index += 1;
+        if unit != u16::from(b'%') {
+            output.push(unit);
+            continue;
+        }
+        if index < format.len() && format[index] == u16::from(b'%') {
+            output.push(u16::from(b'%'));
+            index += 1;
+            continue;
+        }
+        let mut left = false;
+        let mut plus = false;
+        let mut space = false;
+        let mut alternate = false;
+        let mut zero = false;
+        while index < format.len() {
+            match format[index] {
+                0x2d => left = true,
+                0x2b => plus = true,
+                0x20 => space = true,
+                0x23 => alternate = true,
+                0x30 => zero = true,
+                _ => break,
+            }
+            index += 1;
+        }
+        let mut width = 0_usize;
+        if index < format.len() && format[index] == u16::from(b'*') {
+            index += 1;
+            let raw = read_guest_argument(memory, &mut argument_pointer)? as i32;
+            if raw < 0 {
+                left = true;
+                width = (-i64::from(raw)) as usize;
+            } else {
+                width = raw as usize;
+            }
+        } else {
+            while index < format.len() && (0x30..=0x39).contains(&format[index]) {
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(format[index] - 0x30));
+                index += 1;
+            }
+        }
+        if width > MAX_PRINTF_FIELD {
+            return Err(GdkError::InvalidParameter(format!(
+                "printf width {width} exceeds the {MAX_PRINTF_FIELD}-unit limit"
+            )));
+        }
+        let mut precision = None;
+        if index < format.len() && format[index] == u16::from(b'.') {
+            index += 1;
+            let mut value = 0_usize;
+            let mut omitted = false;
+            if index < format.len() && format[index] == u16::from(b'*') {
+                index += 1;
+                let raw = read_guest_argument(memory, &mut argument_pointer)? as i32;
+                if raw >= 0 {
+                    value = raw as usize;
+                    precision = Some(value);
+                } else {
+                    omitted = true;
+                }
+            } else {
+                while index < format.len() && (0x30..=0x39).contains(&format[index]) {
+                    value = value
+                        .saturating_mul(10)
+                        .saturating_add(usize::from(format[index] - 0x30));
+                    index += 1;
+                }
+            }
+            if !omitted && precision.is_none() {
+                precision = Some(value);
+            }
+        }
+        if let Some(value) = precision {
+            if value > MAX_PRINTF_FIELD {
+                return Err(GdkError::InvalidParameter(format!(
+                    "printf precision {value} exceeds the {MAX_PRINTF_FIELD}-unit limit"
+                )));
+            }
+        }
+        let mut length = 0_u8;
+        while index < format.len() {
+            let current = format[index];
+            match current {
+                0x68 | 0x6c | 0x6a | 0x7a | 0x74 | 0x4c | 0x49 => {
+                    index += 1;
+                    if current == u16::from(b'h') {
+                        if index < format.len() && format[index] == u16::from(b'h') {
+                            length = 1;
+                            index += 1;
+                        } else {
+                            length = 3;
+                        }
+                    } else if index < format.len()
+                        && format[index] == current
+                        && current == u16::from(b'l')
+                    {
+                        length = 2;
+                        index += 1;
+                    } else if current == u16::from(b'I') {
+                        if index + 1 < format.len()
+                            && format[index] == u16::from(b'6')
+                            && format[index + 1] == u16::from(b'4')
+                        {
+                            length = 2;
+                            index += 2;
+                        } else if index + 1 < format.len()
+                            && format[index] == u16::from(b'3')
+                            && format[index + 1] == u16::from(b'2')
+                        {
+                            length = 0;
+                            index += 2;
+                        }
+                    } else if matches!(current, 0x7a | 0x6a | 0x74) {
+                        length = 2;
+                    } else {
+                        length = if current == u16::from(b'l') { 4 } else { 0 };
+                    }
+                }
+                _ => break,
+            }
+        }
+        if index >= format.len() {
+            return secure_wide_failure(memory, buffer);
+        }
+        let conversion = format[index];
+        index += 1;
+        let mut text: Vec<u16> = Vec::new();
+        match conversion {
+            0x63 | 0x43 => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let wide = conversion == u16::from(b'c') && length != 1 && length != 3;
+                text.push(if wide { raw as u16 } else { u16::from(raw as u8) });
+            }
+            0x73 | 0x53 => {
+                let pointer = read_guest_argument(memory, &mut argument_pointer)?;
+                let wide = conversion == u16::from(b's') && length != 1 && length != 3;
+                let mut units = if pointer == 0 {
+                    "(null)".encode_utf16().collect()
+                } else if wide {
+                    read_guest_wide_units(memory, pointer, 1 << 20)?
+                } else {
+                    // The C locale maps each narrow byte to the corresponding UTF-16 code unit;
+                    // decoding arbitrary bytes as UTF-8 would change the value of `%hs`/`%S`.
+                    let raw = read_guest_string(memory, pointer, 1 << 20)?;
+                    raw.iter().map(|byte| u16::from(*byte)).collect()
+                };
+                if let Some(limit) = precision {
+                    truncate_wide_string(&mut units, limit);
+                }
+                text = units;
+            }
+            0x64 | 0x69 => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let value = match length {
+                    1 => i64::from(raw as i8),
+                    3 => i64::from(raw as i16),
+                    2 => raw as i64,
+                    _ => i64::from(raw as i32),
+                };
+                let digits = if precision == Some(0) && value == 0 {
+                    String::new()
+                } else {
+                    value.unsigned_abs().to_string()
+                };
+                let sign = if value < 0 {
+                    "-"
+                } else if plus {
+                    "+"
+                } else if space {
+                    " "
+                } else {
+                    ""
+                };
+                text = format!("{sign}{digits}").encode_utf16().collect();
+            }
+            0x75 | 0x6f | 0x78 | 0x58 => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let value = match length {
+                    1 => raw & 0xff,
+                    3 => raw & 0xffff,
+                    2 => raw,
+                    _ => raw & 0xffff_ffff,
+                };
+                let rendered = match conversion {
+                    0x75 => {
+                        if precision == Some(0) && value == 0 {
+                            String::new()
+                        } else {
+                            value.to_string()
+                        }
+                    }
+                    0x6f => {
+                        if value == 0 {
+                            // The alternate form needs one leading zero; `0` already is that
+                            // digit, so it must not become `00`. With precision zero and no
+                            // alternate form, the conversion produces no digits at all.
+                            if alternate {
+                                "0".to_owned()
+                            } else if precision == Some(0) {
+                                String::new()
+                            } else {
+                                "0".to_owned()
+                            }
+                        } else {
+                            let digits = format!("{value:o}");
+                            if alternate && !digits.starts_with('0') {
+                                format!("0{digits}")
+                            } else {
+                                digits
+                            }
+                        }
+                    }
+                    0x78 => {
+                        if value == 0 {
+                            if precision == Some(0) {
+                                String::new()
+                            } else {
+                                "0".to_owned()
+                            }
+                        } else if alternate {
+                            format!("0x{value:x}")
+                        } else {
+                            format!("{value:x}")
+                        }
+                    }
+                    _ => {
+                        if value == 0 {
+                            if precision == Some(0) {
+                                String::new()
+                            } else {
+                                "0".to_owned()
+                            }
+                        } else if alternate {
+                            format!("0X{value:X}")
+                        } else {
+                            format!("{value:X}")
+                        }
+                    }
+                };
+                text = rendered.encode_utf16().collect();
+            }
+            0x70 => {
+                // UCRT treats `%p` as a pointer-width hexadecimal integer: sixteen
+                // lowercase hexits on x64, zero-padded, with no `0x` prefix. The
+                // conversion forces that precision, so a format precision and the
+                // `0` flag do not change the digits; only width and left alignment do.
+                let value = read_guest_argument(memory, &mut argument_pointer)?;
+                text = format!("{value:016x}").encode_utf16().collect();
+            }
+            0x66 | 0x46 => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let value = f64::from_bits(raw);
+                if let Some(rendered) = format_nonfinite(value, conversion == 0x46, plus, space) {
+                    text = rendered.encode_utf16().collect();
+                } else {
+                    let digits = precision.unwrap_or(6);
+                    let mut rendered = format!("{value:.digits$}");
+                    if alternate && digits == 0 {
+                        rendered.push('.');
+                    }
+                    text = rendered.encode_utf16().collect();
+                    append_float_sign(&mut text, value, plus, space);
+                }
+            }
+            0x65 | 0x45 => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let value = f64::from_bits(raw);
+                if let Some(rendered) = format_nonfinite(value, conversion == 0x45, plus, space) {
+                    text = rendered.encode_utf16().collect();
+                } else {
+                    let rendered =
+                        format_exponent(value, precision.unwrap_or(6), conversion == 0x45, alternate);
+                    text = rendered.encode_utf16().collect();
+                    append_float_sign(&mut text, value, plus, space);
+                }
+            }
+            0x67 | 0x47 => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let value = f64::from_bits(raw);
+                if let Some(rendered) = format_nonfinite(value, conversion == 0x47, plus, space) {
+                    text = rendered.encode_utf16().collect();
+                } else {
+                    let rendered =
+                        format_general(value, precision.unwrap_or(6), conversion == 0x47, alternate);
+                    text = rendered.encode_utf16().collect();
+                    append_float_sign(&mut text, value, plus, space);
+                }
+            }
+            0x61 | 0x41 => {
+                let raw = read_guest_argument(memory, &mut argument_pointer)?;
+                let value = f64::from_bits(raw);
+                if let Some(rendered) = format_nonfinite(value, conversion == 0x41, plus, space) {
+                    text = rendered.encode_utf16().collect();
+                } else {
+                    let rendered =
+                        format_hex_float(
+                            value,
+                            precision.unwrap_or(13),
+                            conversion == 0x41,
+                            alternate,
+                            standard_rounding,
+                        );
+                    text = rendered.encode_utf16().collect();
+                    append_float_sign(&mut text, value, plus, space);
+                }
+            }
+            0x6e => {
+                // The secure CRT disables `%n` by default; this runtime does not model
+                // `_set_printf_count_output`, so a secure formatter must refuse it.
+                return secure_wide_failure(memory, buffer);
+            }
+            _ => {
+                // Unknown conversions and trailing `%` are invalid formatting characters in
+                // the secure formatter, not literal text to echo.
+                return secure_wide_failure(memory, buffer);
+            }
+        }
+        if let Some(digits) = precision {
+            if matches!(conversion, 0x64 | 0x69 | 0x75 | 0x6f | 0x78 | 0x58) {
+                let prefix = if matches!(text.first(), Some(unit) if *unit == u16::from(b'+') || *unit == u16::from(b'-') || *unit == u16::from(b' '))
+                {
+                    1
+                } else if text.starts_with(&[u16::from(b'0'), u16::from(b'x')])
+                    || text.starts_with(&[u16::from(b'0'), u16::from(b'X')])
+                {
+                    2
+                } else {
+                    0
+                };
+                let existing = text.len().saturating_sub(prefix);
+                if digits > existing {
+                    text.splice(
+                        prefix..prefix,
+                        std::iter::repeat_n(u16::from(b'0'), digits - existing),
+                    );
+                }
+            }
+        }
+        let length = text.len();
+        if width > length {
+            let padding = width - length;
+            if left {
+                output.extend(text);
+                output.extend(std::iter::repeat_n(u16::from(b' '), padding));
+            } else {
+                let integer = matches!(conversion, 0x64 | 0x69 | 0x75 | 0x6f | 0x78 | 0x58);
+                let pointer = conversion == 0x70;
+                let numeric = integer || pointer || matches!(conversion, 0x66 | 0x46 | 0x65 | 0x45 | 0x67 | 0x47 | 0x61 | 0x41);
+                // For integer conversions a specified precision disables zero padding; for
+                // floating-point conversions the zero flag still applies. UCRT forces `%p`
+                // to pointer-width precision, which disables the zero flag, and strings and
+                // characters ignore the zero flag and are space-padded.
+                let fill = if zero && numeric && !pointer && !(integer && precision.is_some()) {
+                    u16::from(b'0')
+                } else {
+                    u16::from(b' ')
+                };
+                if fill == u16::from(b'0') {
+                    let prefix = if matches!(text.first(), Some(unit) if *unit == u16::from(b'+') || *unit == u16::from(b'-') || *unit == u16::from(b' '))
+                    {
+                        1
+                    } else if text.starts_with(&[u16::from(b'0'), u16::from(b'x')])
+                        || text.starts_with(&[u16::from(b'0'), u16::from(b'X')])
+                    {
+                        2
+                    } else {
+                        0
+                    };
+                    output.extend_from_slice(&text[..prefix]);
+                    output.extend(std::iter::repeat_n(fill, padding));
+                    output.extend_from_slice(&text[prefix..]);
+                } else {
+                    output.extend(std::iter::repeat_n(fill, padding));
+                    output.extend(text);
+                }
+            }
+        } else {
+            output.extend(text);
+        }
+    }
+    if output.len().saturating_add(1) > capacity {
+        return secure_wide_failure(memory, buffer);
+    }
+    let mut bytes = Vec::with_capacity((output.len() + 1) * 2);
+    for unit in &output {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    memory
+        .write(buffer, &bytes)
+        .map_err(|_| GdkError::GuestMemory(buffer, bytes.len()))?;
+    Ok(output.len() as u64)
+}
+
+fn format_exponent(value: f64, precision: usize, upper: bool, alternate: bool) -> String {
+    let mut rendered = format!("{value:.precision$e}");
+    let Some((mantissa, exponent)) = rendered.split_once('e') else {
+        return rendered;
+    };
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let mut mantissa = mantissa.to_owned();
+    if alternate && precision == 0 {
+        mantissa.push('.');
+    }
+    rendered = format!(
+        "{mantissa}{}{}{:02}",
+        if upper { 'E' } else { 'e' },
+        if exponent < 0 { '-' } else { '+' },
+        exponent.unsigned_abs()
+    );
+    rendered
+}
+
+fn format_general(value: f64, precision: usize, upper: bool, alternate: bool) -> String {
+    let digits = precision.max(1);
+    let exponent = if value == 0.0 || !value.is_finite() {
+        0
+    } else {
+        value.abs().log10().floor() as i32
+    };
+    let mut rendered = if exponent < -4 || exponent >= digits as i32 {
+        format_exponent(value, digits - 1, upper, alternate)
+    } else {
+        let decimals = (digits as i32 - 1 - exponent).max(0) as usize;
+        format!("{value:.decimals$}")
+    };
+    if !alternate {
+        let marker = rendered.find(['e', 'E']).unwrap_or(rendered.len());
+        let (mantissa, suffix) = rendered.split_at(marker);
+        let trimmed = if mantissa.contains('.') {
+            mantissa.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            mantissa
+        };
+        rendered = format!("{trimmed}{suffix}");
+    }
+    rendered
+}
+
+/// Precision for a wide string is a maximum number of UTF-16 code units, matching UCRT's
+/// `wcsnlen` path. A precision boundary may therefore fall between the two units of a surrogate
+/// pair; that is the UCRT behavior, even though the truncated value is not valid UTF-16.
+fn truncate_wide_string(units: &mut Vec<u16>, limit: usize) {
+    units.truncate(limit.min(units.len()));
+}
+
+/// Formats the C99 infinity/NaN spellings used by the UCRT. A non-finite value ignores precision,
+/// alternate form, and zero padding; sign flags still apply to both infinities and NaNs.
+fn format_nonfinite(value: f64, upper: bool, plus: bool, space: bool) -> Option<String> {
+    if !value.is_nan() && !value.is_infinite() {
+        return None;
+    }
+    let sign = if value.is_sign_negative() {
+        "-"
+    } else if plus {
+        "+"
+    } else if space {
+        " "
+    } else {
+        ""
+    };
+    let name = if value.is_nan() {
+        let fraction = value.to_bits() & ((1_u64 << 52) - 1);
+        let signaling = fraction != 0 && fraction & (1_u64 << 51) == 0;
+        match (signaling, upper) {
+            (true, true) => "NAN(SNAN)",
+            (true, false) => "nan(snan)",
+            (false, true) => "NAN",
+            (false, false) => "nan",
+        }
+    } else if upper {
+        "INF"
+    } else {
+        "inf"
+    };
+    Some(format!("{sign}{name}"))
+}
+
+fn append_float_sign(text: &mut Vec<u16>, value: f64, plus: bool, space: bool) {
+    if value.is_sign_positive() {
+        if plus {
+            text.insert(0, u16::from(b'+'));
+        } else if space {
+            text.insert(0, u16::from(b' '));
+        }
+    }
+}
+
+/// `%a`/`%A`: one leading hexadecimal digit, `precision` hexadecimal digits after the point, and
+/// a binary exponent. This follows UCRT's bit-level representation: normal values lead with `1` and
+/// subnormals with `0` at the fixed `-1022` exponent, without renormalizing a rounded leading digit.
+/// The default precision is 13 because an f64 has 52 fraction bits; values below that precision
+/// round to nearest/even, and zero is represented as `0x0p+0`.
+fn format_hex_float(
+    value: f64,
+    precision: usize,
+    upper: bool,
+    alternate: bool,
+    standard_rounding: bool,
+) -> String {
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    let abs = value.abs();
+    let bits = abs.to_bits();
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let (mut leading, exponent) = if abs == 0.0 {
+        (0_u32, 0_i32)
+    } else if exponent_bits == 0 {
+        (0, -1022)
+    } else {
+        (1, exponent_bits - 1023)
+    };
+    let nibbles: Vec<u8> = (0..13)
+        .map(|index| ((fraction >> (48 - index * 4)) & 0xf) as u8)
+        .collect();
+    let mut rendered_nibbles;
+    if precision < 13 {
+        let mut kept = nibbles[..precision].to_vec();
+        let discarded_bits = 4 * (13 - precision);
+        let discarded = fraction & ((1_u64 << discarded_bits) - 1);
+        let halfway = 1_u64 << (discarded_bits - 1);
+        let retained_digit = kept.last().copied().unwrap_or(leading as u8);
+        let round_up = if standard_rounding {
+            discarded > halfway || (discarded == halfway && retained_digit % 2 == 1)
+        } else {
+            discarded >= halfway
+        };
+        if round_up {
+            let mut carry = 1_u8;
+            for nibble in kept.iter_mut().rev() {
+                let sum = *nibble + carry;
+                if sum >= 16 {
+                    *nibble = 0;
+                    carry = 1;
+                } else {
+                    *nibble = sum;
+                    carry = 0;
+                    break;
+                }
+            }
+            if carry != 0 {
+                leading += 1;
+            }
+        }
+        rendered_nibbles = kept;
+    } else {
+        rendered_nibbles = nibbles;
+        rendered_nibbles.resize(precision, 0);
+    }
+    let mut rendered = format!("{sign}0x{leading:x}");
+    if precision > 0 || alternate {
+        rendered.push('.');
+        for nibble in &rendered_nibbles {
+            rendered.push(char::from_digit(u32::from(*nibble), 16).unwrap_or('0'));
+        }
+    }
+    rendered.push(if upper { 'P' } else { 'p' });
+    rendered.push(if exponent < 0 { '-' } else { '+' });
+    rendered.push_str(&exponent.unsigned_abs().to_string());
+    if upper {
+        rendered = rendered.to_ascii_uppercase();
+    }
+    rendered
+}
+
+fn secure_wide_failure(memory: &mut dyn Memory, buffer: u64) -> Result<u64, GdkError> {
+    memory
+        .write(buffer, &0_u16.to_le_bytes())
+        .map_err(|_| GdkError::GuestMemory(buffer, 2))?;
+    Ok(printf_result(-1))
+}
+
 fn printf_result(value: i32) -> u64 {
     u64::from(value as u32)
 }
@@ -1102,12 +1896,314 @@ fn read_guest_string(
     Err(GdkError::GuestMemory(pointer, limit))
 }
 
-fn read_guest_wide_string(
+const CP_ACP: u32 = 0;
+const CP_UTF8: u32 = 65001;
+const CP_ASCII: u32 = 20127;
+const CP_LATIN1: u32 = 28591;
+const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+const WC_ERR_INVALID_CHARS: u32 = 0x0000_0080;
+const WC_NO_BEST_FIT_CHARS: u32 = 0x0000_0400;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+const MAX_CONVERSION_BYTES: usize = 16 * 1024 * 1024;
+
+fn supported_code_page(code_page: u32) -> bool {
+    matches!(code_page, CP_ACP | CP_UTF8 | CP_ASCII | CP_LATIN1)
+}
+
+fn narrow_to_utf16(code_page: u32, strict: bool, bytes: &[u8]) -> Result<Vec<u16>, bool> {
+    let text = match code_page {
+        CP_ACP | CP_UTF8 => match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_owned(),
+            Err(_) if strict => return Err(true),
+            Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+        },
+        CP_ASCII => {
+            if bytes.iter().any(|byte| *byte >= 0x80) && strict {
+                return Err(true);
+            }
+            bytes.iter().map(|byte| char::from(*byte)).collect()
+        }
+        CP_LATIN1 => bytes.iter().map(|byte| char::from(*byte)).collect(),
+        _ => return Err(false),
+    };
+    Ok(text.encode_utf16().collect())
+}
+
+fn utf16_to_narrow(
+    code_page: u32,
+    strict: bool,
+    units: &[u16],
+) -> Result<(Vec<u8>, bool), bool> {
+    let mut replaced = false;
+    let text = match String::from_utf16(units) {
+        Ok(text) => text,
+        Err(_) if strict => return Err(true),
+        Err(_) => {
+            replaced = true;
+            String::from_utf16_lossy(units)
+        }
+    };
+    match code_page {
+        CP_ACP | CP_UTF8 => Ok((text.into_bytes(), replaced)),
+        CP_ASCII => {
+            let mut bytes = Vec::with_capacity(text.chars().count());
+            for character in text.chars() {
+                if character as u32 <= 0x7f {
+                    bytes.push(character as u8);
+                } else if strict {
+                    return Err(true);
+                } else {
+                    bytes.push(b'?');
+                    replaced = true;
+                }
+            }
+            Ok((bytes, replaced))
+        }
+        CP_LATIN1 => {
+            let mut bytes = Vec::with_capacity(text.chars().count());
+            for character in text.chars() {
+                if character as u32 <= 0xff {
+                    bytes.push(character as u8);
+                } else if strict {
+                    return Err(true);
+                } else {
+                    bytes.push(b'?');
+                    replaced = true;
+                }
+            }
+            Ok((bytes, replaced))
+        }
+        _ => Err(false),
+    }
+}
+
+fn read_narrow_input(
+    memory: &dyn Memory,
+    pointer: u64,
+    count: i32,
+) -> Result<Vec<u8>, GdkError> {
+    if pointer == 0 {
+        return Err(GdkError::GuestMemory(pointer, 1));
+    }
+    if count == -1 {
+        let mut bytes = Vec::new();
+        for offset in 0..MAX_CONVERSION_BYTES {
+            let address = pointer.wrapping_add(offset as u64);
+            let mut byte = [0_u8; 1];
+            memory
+                .read(address, &mut byte)
+                .map_err(|_| GdkError::GuestMemory(address, 1))?;
+            bytes.push(byte[0]);
+            if byte[0] == 0 {
+                return Ok(bytes);
+            }
+        }
+        return Err(GdkError::InvalidParameter(
+            "narrow conversion input exceeds the 16 MiB limit".to_owned(),
+        ));
+    }
+    if count <= 0 {
+        return Ok(Vec::new());
+    }
+    let length = usize::try_from(count).unwrap_or(0);
+    if length > MAX_CONVERSION_BYTES {
+        return Err(GdkError::InvalidParameter(
+            "narrow conversion input exceeds the 16 MiB limit".to_owned(),
+        ));
+    }
+    let mut bytes = vec![0_u8; length];
+    memory
+        .read(pointer, &mut bytes)
+        .map_err(|_| GdkError::GuestMemory(pointer, length))?;
+    Ok(bytes)
+}
+
+/// `MultiByteToWideChar` with the documented six-argument Win32 signature. The host supports
+/// UTF-8, the host narrow (CP_ACP) encoding, US-ASCII and ISO-8859-1; an unsupported code page is
+/// a real ERROR_INVALID_PARAMETER rather than an invented conversion.
+fn multi_byte_to_wide_char(
+    memory: &mut dyn Memory,
+    code_page: u32,
+    flags: u32,
+    source: u64,
+    source_length: u32,
+    destination: u64,
+    destination_length: u32,
+) -> Result<(u64, GdkStatus), GdkError> {
+    if !supported_code_page(code_page) || flags & !(MB_ERR_INVALID_CHARS | 1) != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok((0, GdkStatus::Success));
+    }
+    let source_length = source_length as i32;
+    let destination_length = destination_length as i32;
+    if source_length < -1 || destination_length < 0 || source == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok((0, GdkStatus::Success));
+    }
+    if destination == 0 && destination_length != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok((0, GdkStatus::Success));
+    }
+    let bytes = read_narrow_input(memory, source, source_length)?;
+    let units = match narrow_to_utf16(code_page, flags & MB_ERR_INVALID_CHARS != 0, &bytes) {
+        Ok(units) => units,
+        Err(true) => {
+            set_last_error(ERROR_NO_UNICODE_TRANSLATION);
+            return Ok((0, GdkStatus::Success));
+        }
+        Err(false) => {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return Ok((0, GdkStatus::Success));
+        }
+    };
+    if destination_length == 0 {
+        set_last_error(0);
+        return Ok((units.len() as u64, GdkStatus::Success));
+    }
+    if units.len() > destination_length as usize {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return Ok((0, GdkStatus::Success));
+    }
+    let mut encoded = Vec::with_capacity(units.len() * 2);
+    for unit in &units {
+        encoded.extend_from_slice(&unit.to_le_bytes());
+    }
+    memory
+        .write(destination, &encoded)
+        .map_err(|_| GdkError::GuestMemory(destination, encoded.len()))?;
+    set_last_error(0);
+    Ok((units.len() as u64, GdkStatus::Success))
+}
+
+/// `WideCharToMultiByte` with the documented eight-argument Win32 signature. It returns the
+/// exact UTF-8 length, honors `WC_ERR_INVALID_CHARS`, and reports best-fit replacement through
+/// `lpUsedDefaultChar` instead of pretending a lossy conversion was exact.
+// The eight-argument Win32 signature is part of the ABI; splitting it would obscure the
+// parameter order that the dispatcher must preserve.
+#[allow(clippy::too_many_arguments)]
+fn wide_char_to_multi_byte(
+    memory: &mut dyn Memory,
+    code_page: u32,
+    flags: u32,
+    source: u64,
+    source_length: u32,
+    destination: u64,
+    destination_length: u32,
+    _default_character: u64,
+    used_default_character: u64,
+) -> Result<(u64, GdkStatus), GdkError> {
+    if !supported_code_page(code_page)
+        || flags & !(WC_ERR_INVALID_CHARS | WC_NO_BEST_FIT_CHARS) != 0
+    {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok((0, GdkStatus::Success));
+    }
+    let source_length = source_length as i32;
+    let destination_length = destination_length as i32;
+    if source_length < -1 || destination_length < 0 || source == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok((0, GdkStatus::Success));
+    }
+    if destination == 0 && destination_length != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return Ok((0, GdkStatus::Success));
+    }
+    let units = if source_length == -1 {
+        let mut units = read_guest_wide_units(memory, source, MAX_CONVERSION_BYTES / 2)?;
+        units.push(0);
+        units
+    } else {
+        let count = usize::try_from(source_length).unwrap_or(0);
+        if count > MAX_CONVERSION_BYTES / 2 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return Ok((0, GdkStatus::Success));
+        }
+        let mut units = vec![0_u16; count];
+        let mut bytes = vec![0_u8; count * 2];
+        memory
+            .read(source, &mut bytes)
+            .map_err(|_| GdkError::GuestMemory(source, bytes.len()))?;
+        for (index, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+            units[index] = u16::from_le_bytes(*chunk);
+        }
+        units
+    };
+    let (bytes, replaced) =
+        match utf16_to_narrow(code_page, flags & WC_ERR_INVALID_CHARS != 0, &units) {
+            Ok(result) => result,
+            Err(true) => {
+                set_last_error(ERROR_NO_UNICODE_TRANSLATION);
+                return Ok((0, GdkStatus::Success));
+            }
+            Err(false) => {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return Ok((0, GdkStatus::Success));
+            }
+        };
+    if used_default_character != 0 {
+        let value = u32::from(replaced).to_le_bytes();
+        memory
+            .write(used_default_character, &value)
+            .map_err(|_| GdkError::GuestMemory(used_default_character, 4))?;
+    }
+    if destination_length == 0 {
+        set_last_error(0);
+        return Ok((bytes.len() as u64, GdkStatus::Success));
+    }
+    if bytes.len() > destination_length as usize {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return Ok((0, GdkStatus::Success));
+    }
+    memory
+        .write(destination, &bytes)
+        .map_err(|_| GdkError::GuestMemory(destination, bytes.len()))?;
+    set_last_error(0);
+    Ok((bytes.len() as u64, GdkStatus::Success))
+}
+
+fn wide_strlen(memory: &dyn Memory, pointer: u64) -> Result<(u64, GdkStatus), GdkError> {
+    if pointer == 0 {
+        return Ok((0, GdkStatus::InvalidParameter));
+    }
+    let mut units = 0_u64;
+    loop {
+        let address = pointer.wrapping_add(units * 2);
+        let mut bytes = [0_u8; 2];
+        memory
+            .read(address, &mut bytes)
+            .map_err(|_| GdkError::GuestMemory(address, 2))?;
+        if u16::from_le_bytes(bytes) == 0 {
+            return Ok((units, GdkStatus::Success));
+        }
+        units += 1;
+        if units > (1 << 24) {
+            return Err(GdkError::InvalidParameter(
+                "wcslen exceeds the 16 MiB wide-string safety limit".to_owned(),
+            ));
+        }
+    }
+}
+
+pub(crate) fn read_guest_wide_string(
     memory: &dyn Memory,
     pointer: u64,
     limit: usize,
 ) -> Result<String, GdkError> {
-    let mut output = String::new();
+    Ok(String::from_utf16_lossy(&read_guest_wide_units(
+        memory, pointer, limit,
+    )?))
+}
+
+/// Reads wide characters as UTF-16 code units, preserving surrogate pairs. The wide formatter and
+/// `%n` count these units, so decoding them individually would corrupt non-BMP text.
+fn read_guest_wide_units(
+    memory: &dyn Memory,
+    pointer: u64,
+    limit: usize,
+) -> Result<Vec<u16>, GdkError> {
+    let mut output = Vec::new();
     for index in 0..limit {
         let address = pointer.wrapping_add((index as u64) * 2);
         let mut bytes = [0_u8; 2];
@@ -1118,7 +2214,7 @@ fn read_guest_wide_string(
         if value == 0 {
             return Ok(output);
         }
-        output.push(char::from_u32(u32::from(value)).unwrap_or('\u{fffd}'));
+        output.push(value);
     }
     Err(GdkError::GuestMemory(pointer, limit))
 }
@@ -1329,6 +2425,141 @@ fn strlen(memory: &dyn Memory, pointer: u64) -> Result<(u64, GdkStatus), GdkErro
     ))
 }
 
+fn strcspn(
+    memory: &dyn Memory,
+    text: u64,
+    reject: u64,
+) -> Result<(u64, GdkStatus), GdkError> {
+    if text == 0 || reject == 0 {
+        return Ok((0, GdkStatus::InvalidParameter));
+    }
+    let mut rejects = Vec::new();
+    let mut terminated = false;
+    for offset in 0..1_048_576_u64 {
+        let mut byte = [0_u8; 1];
+        memory
+            .read(reject + offset, &mut byte)
+            .map_err(|_| GdkError::GuestMemory(reject + offset, 1))?;
+        if byte[0] == 0 {
+            terminated = true;
+            break;
+        }
+        rejects.push(byte[0]);
+    }
+    if !terminated {
+        return Ok((
+            0,
+            GdkStatus::NotSupported("strcspn reject set is not NUL-terminated within 1 MiB"),
+        ));
+    }
+    for offset in 0..1_048_576_u64 {
+        let mut byte = [0_u8; 1];
+        memory
+            .read(text + offset, &mut byte)
+            .map_err(|_| GdkError::GuestMemory(text + offset, 1))?;
+        if byte[0] == 0 || rejects.contains(&byte[0]) {
+            return Ok((offset, GdkStatus::Success));
+        }
+    }
+    Ok((
+        0,
+        GdkStatus::NotSupported("strcspn input is not NUL-terminated within 1 MiB"),
+    ))
+}
+
+/// `strtok_s` on guest ANSI memory. The first call supplies the string, later calls pass null and
+/// use the saved context. Delimiters are NUL-terminated; the function writes the terminating NUL
+/// into the token and saves the address after it. It is bounded to 1 MiB like the other CRT string
+/// helpers and reports malformed pointers instead of scanning arbitrary memory.
+fn strtok_s(
+    memory: &mut dyn Memory,
+    token: u64,
+    delimiters: u64,
+    context: u64,
+) -> Result<(u64, GdkStatus), GdkError> {
+    if context == 0 || delimiters == 0 {
+        return Ok((0, GdkStatus::InvalidParameter));
+    }
+    let mut saved = [0_u8; 8];
+    memory
+        .read(context, &mut saved)
+        .map_err(|_| GdkError::GuestMemory(context, 8))?;
+    let start = if token != 0 {
+        token
+    } else {
+        u64::from_le_bytes(saved)
+    };
+    if start == 0 {
+        return Ok((0, GdkStatus::Success));
+    }
+    let (delimiter_len, delimiter_status) = strlen(memory, delimiters)?;
+    if delimiter_status != GdkStatus::Success {
+        return Ok((0, delimiter_status));
+    }
+    let delimiter_len = usize::try_from(delimiter_len).unwrap_or(0);
+    let mut delimiter_bytes = vec![0_u8; delimiter_len];
+    if delimiter_len != 0 {
+        memory
+            .read(delimiters, &mut delimiter_bytes)
+            .map_err(|_| GdkError::GuestMemory(delimiters, delimiter_len))?;
+    }
+    let is_delimiter = |byte: u8| delimiter_bytes.contains(&byte);
+    let mut offset = 0_u64;
+    loop {
+        if offset >= 1_048_576 {
+            return Ok((
+                0,
+                GdkStatus::NotSupported("strtok_s token is not NUL-terminated within 1 MiB"),
+            ));
+        }
+        let mut byte = [0_u8; 1];
+        memory
+            .read(start + offset, &mut byte)
+            .map_err(|_| GdkError::GuestMemory(start + offset, 1))?;
+        if byte[0] == 0 {
+            memory
+                .write(context, &0_u64.to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(context, 8))?;
+            return Ok((0, GdkStatus::Success));
+        }
+        if !is_delimiter(byte[0]) {
+            break;
+        }
+        offset += 1;
+    }
+    let token_start = start + offset;
+    loop {
+        let address = start + offset;
+        if offset >= 1_048_576 {
+            return Ok((
+                0,
+                GdkStatus::NotSupported("strtok_s token is not NUL-terminated within 1 MiB"),
+            ));
+        }
+        let mut byte = [0_u8; 1];
+        memory
+            .read(address, &mut byte)
+            .map_err(|_| GdkError::GuestMemory(address, 1))?;
+        if byte[0] == 0 {
+            memory
+                .write(context, &0_u64.to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(context, 8))?;
+            return Ok((token_start, GdkStatus::Success));
+        }
+        if is_delimiter(byte[0]) {
+            memory
+                .write(address, &[0])
+                .map_err(|_| GdkError::GuestMemory(address, 1))?;
+            let next = address + 1;
+            memory
+                .write(context, &next.to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(context, 8))?;
+            return Ok((token_start, GdkStatus::Success));
+        }
+        offset += 1;
+    }
+}
+
 /// ANSI string comparison with the CRT's return convention: the signed difference of the first
 /// differing bytes, or zero. `limit` is the maximum number of bytes inspected (`None` means the
 /// strings are compared through their NUL terminators).
@@ -1505,6 +2736,167 @@ mod tests {
     }
 
     #[test]
+    fn precise_file_time_has_the_same_windows_epoch() {
+        let mut memory = Buffer(vec![0; 0x20]);
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let (value, status) = call(
+            &mut memory,
+            "api-ms-win-core-sysinfo-l1-2-0.dll",
+            "GetSystemTimePreciseAsFileTime",
+            &[0x10],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(value, 0);
+        assert_eq!(status, GdkStatus::Success);
+        let written = u64::from_le_bytes(memory.0[0x10..0x18].try_into().expect("eight bytes"));
+        let seconds = written / 10_000_000;
+        assert!(seconds >= before + UNIX_TO_FILETIME_SECONDS);
+        assert!(seconds <= before + UNIX_TO_FILETIME_SECONDS + 2);
+    }
+
+    #[test]
+    fn multi_byte_to_wide_char_converts_utf8_and_checks_the_buffer() {
+        let mut memory = Buffer(vec![0; 0x100]);
+        memory.0[0x20..0x24].copy_from_slice(b"h\xc3\xa9\0");
+        let (required, status) = call(
+            &mut memory,
+            "api-ms-win-core-string-l1-1-0.dll",
+            "MultiByteToWideChar",
+            &[65001, 0, 0x20, u32::MAX as u64, 0, 0],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(required, 3, "two characters plus the terminating NUL");
+        let (written, status) = call(
+            &mut memory,
+            "api-ms-win-core-string-l1-1-0.dll",
+            "MultiByteToWideChar",
+            &[65001, 0, 0x20, u32::MAX as u64, 0x40, 3],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(written, 3);
+        assert_eq!(&memory.0[0x40..0x46], b"h\0\xe9\0\0\0");
+        let (too_small, _) = call(
+            &mut memory,
+            "api-ms-win-core-string-l1-1-0.dll",
+            "MultiByteToWideChar",
+            &[65001, 0, 0x20, u32::MAX as u64, 0x60, 2],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(too_small, 0);
+        assert_eq!(current_last_error(), ERROR_INSUFFICIENT_BUFFER);
+    }
+
+    #[test]
+    fn wide_char_to_multi_byte_converts_utf16_and_reports_defaults() {
+        let mut memory = Buffer(vec![0; 0x100]);
+        for (index, unit) in [b'h' as u16, 0x00e9, 0].into_iter().enumerate() {
+            memory.0[0x40 + index * 2..0x42 + index * 2]
+                .copy_from_slice(&unit.to_le_bytes());
+        }
+        let (required, status) = call(
+            &mut memory,
+            "api-ms-win-core-string-l1-1-0.dll",
+            "WideCharToMultiByte",
+            &[65001, 0, 0x40, u32::MAX as u64, 0, 0, 0, 0x90],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(required, 4, "h, two UTF-8 bytes for e-acute, and NUL");
+        assert_eq!(&memory.0[0x90..0x94], &0_u32.to_le_bytes());
+        let (written, _) = call(
+            &mut memory,
+            "api-ms-win-core-string-l1-1-0.dll",
+            "WideCharToMultiByte",
+            &[65001, 0, 0x40, u32::MAX as u64, 0x70, 4, 0, 0x90],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(written, 4);
+        assert_eq!(&memory.0[0x70..0x74], b"h\xc3\xa9\0");
+        assert_eq!(&memory.0[0x90..0x94], &0_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn conversion_rejects_invalid_utf8_when_strict_and_replaces_otherwise() {
+        let mut memory = Buffer(vec![0; 0x100]);
+        memory.0[0x20..0x23].copy_from_slice(b"\xffa\0");
+        let (strict, _) = call(
+            &mut memory,
+            "api-ms-win-core-string-l1-1-0.dll",
+            "MultiByteToWideChar",
+            &[65001, MB_ERR_INVALID_CHARS as u64, 0x20, u32::MAX as u64, 0, 0],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(strict, 0);
+        assert_eq!(current_last_error(), ERROR_NO_UNICODE_TRANSLATION);
+        let (lossy, _) = call(
+            &mut memory,
+            "api-ms-win-core-string-l1-1-0.dll",
+            "MultiByteToWideChar",
+            &[65001, 0, 0x20, u32::MAX as u64, 0, 0],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(lossy, 3, "replacement character, a, and NUL in UTF-16 units");
+    }
+
+    #[test]
+    fn strcspn_counts_until_a_rejected_byte() {
+        let mut memory = Buffer(vec![0; 0x40]);
+        memory.0[0x20..0x29].copy_from_slice(b"abc,def\0\0");
+        memory.0[0x30..0x32].copy_from_slice(b",\0");
+        let (length, status) = call(
+            &mut memory,
+            "api-ms-win-crt-string-l1-1-0.dll",
+            "strcspn",
+            &[0x20, 0x30],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(length, 3);
+    }
+
+    #[test]
+    fn locale_and_geo_names_are_utf16_and_terminated() {
+        let mut memory = Buffer(vec![0; 0x40]);
+        let (geo, status) = call(
+            &mut memory,
+            "api-ms-win-core-localization-l1-2-3.dll",
+            "GetUserDefaultGeoName",
+            &[0x10, 0x20],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(geo, 3);
+        assert_eq!(&memory.0[0x10..0x16], b"U\0S\0\0\0");
+        let (locale, status) = call(
+            &mut memory,
+            "api-ms-win-core-localization-l1-2-3.dll",
+            "GetUserDefaultLocaleName",
+            &[0x10, 0x20],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(locale, 6);
+        assert_eq!(&memory.0[0x10..0x1c], b"e\0n\0-\0U\0S\0\0\0");
+    }
+
+
+    #[test]
     fn file_time_has_the_windows_epoch_and_resolution() {
         let mut memory = Buffer(vec![0; 0x20]);
         let before = SystemTime::now()
@@ -1567,6 +2959,19 @@ mod tests {
     }
 
     #[test]
+    fn wcslen_counts_utf16_units_and_rejects_a_null_pointer() {
+        let mut memory = Buffer(vec![0_u8; 0x100]);
+        let text = "π😀".encode_utf16().collect::<Vec<_>>();
+        write_wide(&mut memory, 0x10, &text);
+        let (length, status) = wide_strlen(&memory, 0x10).expect("wcslen");
+        assert_eq!(length, 3, "π plus the surrogate pair's two units");
+        assert_eq!(status, GdkStatus::Success);
+        let (length, status) = wide_strlen(&memory, 0).expect("null");
+        assert_eq!(length, 0);
+        assert_eq!(status, GdkStatus::InvalidParameter);
+    }
+
+    #[test]
     fn wcsrchr_finds_the_last_occurrence_and_the_terminator() {
         let mut memory = Buffer(vec![0_u8; 0x40]);
         let text: Vec<u8> = "abcabc"
@@ -1589,6 +2994,122 @@ mod tests {
             .expect("missing")
             .expect("implemented");
         assert_eq!(found, 0, "an absent character reports NULL");
+    }
+
+    #[test]
+    fn strchr_returns_the_first_guest_byte_or_null() {
+        let mut memory = Buffer(vec![0; 0x40]);
+        memory.0[0x10..0x18].copy_from_slice(b"ab\0cd\0\0\0");
+        let (found, status) = call(
+            &mut memory,
+            "VCRUNTIME140.dll",
+            "strchr",
+            &[0x10, u64::from(b'b')],
+        )
+        .expect("found")
+        .expect("implemented");
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(found, 0x11);
+        let (missing, _) = call(
+            &mut memory,
+            "VCRUNTIME140.dll",
+            "strchr",
+            &[0x10, u64::from(b'z')],
+        )
+        .expect("missing")
+        .expect("implemented");
+        assert_eq!(missing, 0, "an absent character reports NULL");
+        let (terminator, _) = call(
+            &mut memory,
+            "VCRUNTIME140.dll",
+            "strchr",
+            &[0x10, 0],
+        )
+        .expect("terminator")
+        .expect("implemented");
+        assert_eq!(terminator, 0x12, "the NUL terminator is a valid match");
+    }
+
+    #[test]
+    fn strtok_s_handles_empty_and_delimiter_only_inputs() {
+        let mut memory = Buffer(vec![0; 0x80]);
+        memory.0[0x10..0x17].copy_from_slice(b",,,a,b\0");
+        memory.0[0x20..0x22].copy_from_slice(b",\0");
+        let (first, status) = call(
+            &mut memory,
+            "api-ms-win-crt-string-l1-1-0.dll",
+            "strtok_s",
+            &[0x10, 0x20, 0x30],
+        )
+        .expect("leading delimiters")
+        .expect("implemented");
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(first, 0x13);
+        assert_eq!(&memory.0[0x30..0x38], &0x15_u64.to_le_bytes());
+        let (second, _) = call(
+            &mut memory,
+            "api-ms-win-crt-string-l1-1-0.dll",
+            "strtok_s",
+            &[0, 0x20, 0x30],
+        )
+        .expect("second token")
+        .expect("implemented");
+        assert_eq!(second, 0x15);
+        assert_eq!(
+            &memory.0[0x30..0x38],
+            &0_u64.to_le_bytes(),
+            "the final token clears context"
+        );
+        memory.0[0x40..0x43].copy_from_slice(b",,\0");
+        let (none, _) = call(
+            &mut memory,
+            "api-ms-win-crt-string-l1-1-0.dll",
+            "strtok_s",
+            &[0x40, 0x20, 0x30],
+        )
+        .expect("delimiter only")
+        .expect("implemented");
+        assert_eq!(none, 0, "a delimiter-only string has no token");
+        let (invalid, status) = call(
+            &mut memory,
+            "api-ms-win-crt-string-l1-1-0.dll",
+            "strtok_s",
+            &[0x10, 0x20, 0],
+        )
+        .expect("null context")
+        .expect("implemented");
+        assert_eq!(invalid, 0);
+        assert_eq!(status, GdkStatus::InvalidParameter);
+    }
+
+    #[test]
+    fn strtok_s_splits_guest_strings_and_updates_context() {
+        let mut memory = Buffer(vec![0; 0x40]);
+        memory.0[0x10..0x19].copy_from_slice(b"a,b,c\0\0\0\0");
+        memory.0[0x20..0x23].copy_from_slice(b",\0\0");
+        let (first, status) = call(
+            &mut memory,
+            "api-ms-win-crt-string-l1-1-0.dll",
+            "strtok_s",
+            &[0x10, 0x20, 0x30],
+        )
+        .expect("first token")
+        .expect("implemented");
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(first, 0x10);
+        assert_eq!(&memory.0[0x10..0x14], b"a\0b,");
+        assert_eq!(&memory.0[0x30..0x38], &0x12_u64.to_le_bytes());
+        let (second, status) = call(
+            &mut memory,
+            "api-ms-win-crt-string-l1-1-0.dll",
+            "strtok_s",
+            &[0, 0x20, 0x30],
+        )
+        .expect("second token")
+        .expect("implemented");
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(second, 0x12);
+        assert_eq!(&memory.0[0x30..0x38], &0x14_u64.to_le_bytes());
     }
 
     #[test]
@@ -1688,6 +3209,474 @@ mod tests {
         String::from_utf8(memory.0[0x1000..0x1000 + end].to_vec()).expect("utf-8")
     }
 
+    fn write_wide(memory: &mut Buffer, address: u64, units: &[u16]) {
+        let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+        memory.write(address, &bytes).expect("wide text fits");
+        memory
+            .write(address + bytes.len() as u64, &0_u16.to_le_bytes())
+            .expect("wide nul");
+    }
+
+    fn read_wide(memory: &Buffer, address: u64) -> Vec<u16> {
+        let mut units = Vec::new();
+        let mut offset = 0_u64;
+        loop {
+            let at = address + offset;
+            let mut bytes = [0_u8; 2];
+            memory.read(at, &mut bytes).expect("wide read");
+            let unit = u16::from_le_bytes(bytes);
+            if unit == 0 {
+                return units;
+            }
+            units.push(unit);
+            offset += 2;
+        }
+    }
+
+    fn wide_call(
+        format: &[u16],
+        arguments: &[u64],
+        capacity: usize,
+    ) -> Result<(u64, Vec<u16>), GdkError> {
+        let mut memory = Buffer(vec![0_u8; 0x40000]);
+        write_wide(&mut memory, 0x10, format);
+        for (index, value) in arguments.iter().enumerate() {
+            memory
+                .write(0x400 + index as u64 * 8, &value.to_le_bytes())
+                .expect("argument fits");
+        }
+        let written = stdio_common_vswprintf_s(
+            &mut memory,
+            &[0, 0x10000, capacity as u64, 0x10, 0, 0x400],
+        )?;
+        Ok((written, read_wide(&memory, 0x10000)))
+    }
+
+    #[test]
+    fn wide_printf_formats_wide_strings_and_numeric_fields() {
+        let format = "hi %s %d".encode_utf16().collect::<Vec<_>>();
+        let mut memory = Buffer(vec![0_u8; 0x40000]);
+        write_wide(&mut memory, 0x10, &format);
+        write_wide(&mut memory, 0x900, &"wörld😀".encode_utf16().collect::<Vec<_>>());
+        memory.write(0x400, &0x900_u64.to_le_bytes()).expect("pointer");
+        memory.write(0x408, &42_u64.to_le_bytes()).expect("value");
+        let written = stdio_common_vswprintf_s(
+            &mut memory,
+            &[0, 0x10000, 0x8000, 0x10, 0, 0x400],
+        )
+        .expect("wide printf");
+        assert_eq!(
+            written,
+            13,
+            "actual output: {:?}",
+            String::from_utf16_lossy(&read_wide(&memory, 0x10000))
+        );
+        assert_eq!(String::from_utf16_lossy(&read_wide(&memory, 0x10000)), "hi wörld😀 42");
+    }
+
+    #[test]
+    fn wide_printf_distinguishes_wide_and_narrow_string_and_char_conversions() {
+        let format = "%hs %S %ls %c%hc%lc"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let mut memory = Buffer(vec![0_u8; 0x40000]);
+        write_wide(&mut memory, 0x10, &format);
+        memory.write(0x900, b"ab\0").expect("narrow string");
+        memory.write(0x910, b"cd\0").expect("narrow string");
+        write_wide(&mut memory, 0x920, &[0x0065, 0x0066]);
+        for (index, value) in [0x900_u64, 0x910, 0x920, 0x263A, 0x41, 0x263B]
+            .iter()
+            .enumerate()
+        {
+            memory
+                .write(0x400 + index as u64 * 8, &value.to_le_bytes())
+                .expect("argument");
+        }
+        let written = stdio_common_vswprintf_s(
+            &mut memory,
+            &[0, 0x10000, 0x8000, 0x10, 0, 0x400],
+        )
+        .expect("wide strings and chars");
+        assert_eq!(written, 12);
+        assert_eq!(String::from_utf16_lossy(&read_wide(&memory, 0x10000)), "ab cd ef ☺A☻");
+    }
+
+    #[test]
+    fn wide_printf_applies_width_precision_and_zero_padding() {
+        let format = "%5.2s|%05d|%.5d|%08.5d|%+d"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let args = [0x900_u64, 42, 42, 42, 42];
+        let mut memory = Buffer(vec![0_u8; 0x40000]);
+        write_wide(&mut memory, 0x10, &format);
+        write_wide(&mut memory, 0x900, &"abcde".encode_utf16().collect::<Vec<_>>());
+        for (index, value) in args.iter().enumerate() {
+            memory
+                .write(0x400 + index as u64 * 8, &value.to_le_bytes())
+                .expect("argument");
+        }
+        let written = stdio_common_vswprintf_s(
+            &mut memory,
+            &[0, 0x10000, 0x8000, 0x10, 0, 0x400],
+        )
+        .expect("padded fields");
+        assert_eq!(written, 30);
+        assert_eq!(
+            String::from_utf16_lossy(&read_wide(&memory, 0x10000)),
+            "   ab|00042|00042|   00042|+42"
+        );
+    }
+
+    #[test]
+    fn wide_printf_uses_ucrt_integer_precision_and_alternate_forms() {
+        let format = "%#o|%o|%.0o|%#.0o|%#x|%#.0x|%.0d|%+.0d|% .0d"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let args = [0_u64; 9];
+        let (written, units) = wide_call(&format, &args, 0x100).expect("integer forms");
+        let expected = "0|0||0|0|||+| ";
+        assert_eq!(
+            written,
+            expected.encode_utf16().count() as u64,
+            "actual: {:?}",
+            String::from_utf16_lossy(&units)
+        );
+        assert_eq!(String::from_utf16_lossy(&units), expected);
+    }
+
+    #[test]
+    fn wide_printf_formats_pointers_as_ucrt_pointer_width_hex() {
+        let format = "%p|%20p|%-20p|%.3p|%#p|%020p"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let pointer = 0x141d8e4f5_u64;
+        let args = [pointer; 6];
+        let (written, units) = wide_call(&format, &args, 0x400).expect("pointer forms");
+        let digits = "0000000141d8e4f5";
+        let expected = format!(
+            "{digits}|    {digits}|{digits}    |{digits}|{digits}|    {digits}"
+        );
+        assert_eq!(written, expected.encode_utf16().count() as u64);
+        assert_eq!(String::from_utf16_lossy(&units), expected);
+    }
+
+    #[test]
+    fn wide_printf_applies_float_flags_zero_padding_and_hex_float() {
+        let format = "%08.2f|% 8.2f|%#.0f|%#.0e|%a|%.3a|%A"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let args = [
+            std::f64::consts::PI.to_bits(),
+            std::f64::consts::PI.to_bits(),
+            1.0_f64.to_bits(),
+            1.0_f64.to_bits(),
+            1.5_f64.to_bits(),
+            1.5_f64.to_bits(),
+            1.5_f64.to_bits(),
+        ];
+        let (written, units) = wide_call(&format, &args, 0x400).expect("float forms");
+        let expected =
+            "00003.14|    3.14|1.|1.e+00|0x1.8000000000000p+0|0x1.800p+0|0X1.8000000000000P+0";
+        assert_eq!(written, expected.encode_utf16().count() as u64);
+        assert_eq!(String::from_utf16_lossy(&units), expected);
+    }
+
+    #[test]
+    fn wide_printf_handles_hex_float_zero_and_precision_zero() {
+        let format = "%a|%.0a|%#.0a|%a".encode_utf16().collect::<Vec<_>>();
+        let args = [
+            0_u64,
+            1.5_f64.to_bits(),
+            1.5_f64.to_bits(),
+            f64::from_bits(1).to_bits(),
+        ];
+        let (written, units) = wide_call(&format, &args, 0x200).expect("hex float edges");
+        let expected =
+            "0x0.0000000000000p+0|0x2p+0|0x2.p+0|0x0.0000000000001p-1022";
+        assert_eq!(written, expected.encode_utf16().count() as u64);
+        assert_eq!(String::from_utf16_lossy(&units), expected);
+    }
+
+    #[test]
+    fn wide_printf_truncates_wide_strings_by_code_units() {
+        let format = "%.1s|%.2s".encode_utf16().collect::<Vec<_>>();
+        let string = "😀".encode_utf16().collect::<Vec<_>>();
+        let mut memory = Buffer(vec![0_u8; 0x40000]);
+        write_wide(&mut memory, 0x10, &format);
+        write_wide(&mut memory, 0x900, &string);
+        memory.write(0x400, &0x900_u64.to_le_bytes()).expect("pointer");
+        memory.write(0x408, &0x900_u64.to_le_bytes()).expect("pointer");
+        let written = stdio_common_vswprintf_s(
+            &mut memory,
+            &[0, 0x10000, 0x100, 0x10, 0, 0x400],
+        )
+        .expect("wide precision");
+        assert_eq!(written, 4);
+        assert_eq!(
+            read_wide(&memory, 0x10000),
+            vec![0xD83D, u16::from(b'|'), 0xD83D, 0xDE00]
+        );
+    }
+
+    #[test]
+    fn wide_printf_maps_narrow_string_bytes_in_the_c_locale() {
+        let format = "%hs".encode_utf16().collect::<Vec<_>>();
+        let mut memory = Buffer(vec![0_u8; 0x40000]);
+        write_wide(&mut memory, 0x10, &format);
+        memory.write(0x900, &[0xE9, 0]).expect("narrow byte");
+        memory.write(0x400, &0x900_u64.to_le_bytes()).expect("pointer");
+        let written = stdio_common_vswprintf_s(
+            &mut memory,
+            &[0, 0x10000, 0x100, 0x10, 0, 0x400],
+        )
+        .expect("narrow string");
+        assert_eq!(written, 1);
+        assert_eq!(read_wide(&memory, 0x10000), vec![0x00E9]);
+    }
+
+    #[test]
+    fn wide_printf_formats_nonfinite_values_with_c99_spelling() {
+        let format = "%f|%F|%e|%g".encode_utf16().collect::<Vec<_>>();
+        let args = [
+            f64::INFINITY.to_bits(),
+            f64::INFINITY.to_bits(),
+            f64::NEG_INFINITY.to_bits(),
+            f64::NAN.to_bits(),
+        ];
+        let (written, units) = wide_call(&format, &args, 0x100).expect("nonfinite");
+        let expected = "inf|INF|-inf|nan";
+        assert_eq!(written, expected.encode_utf16().count() as u64);
+        assert_eq!(String::from_utf16_lossy(&units), expected);
+    }
+
+    #[test]
+    fn wide_printf_applies_sign_flags_to_nan() {
+        let format = "%f|%+f|% f|%e".encode_utf16().collect::<Vec<_>>();
+        let args = [
+            f64::NAN.to_bits(),
+            f64::NAN.to_bits(),
+            f64::NAN.to_bits(),
+            (-f64::NAN).to_bits(),
+        ];
+        let (_, units) = wide_call(&format, &args, 0x100).expect("signed nan");
+        assert_eq!(String::from_utf16_lossy(&units), "nan|+nan| nan|-nan");
+    }
+
+    #[test]
+    fn wide_printf_distinguishes_signaling_nan_spelling() {
+        let format = "%f|%F".encode_utf16().collect::<Vec<_>>();
+        let signaling = f64::from_bits(0x7FF0_0000_0000_0001).to_bits();
+        let args = [signaling, signaling];
+        let (_, units) = wide_call(&format, &args, 0x100).expect("signaling nan");
+        assert_eq!(String::from_utf16_lossy(&units), "nan(snan)|NAN(SNAN)");
+    }
+
+    #[test]
+    fn wide_printf_uses_c_style_exponents_and_general_format() {
+        let format = "%e|%E|%g|%G|%g"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let args = [
+            1234.5_f64.to_bits(),
+            1234.5_f64.to_bits(),
+            1_234_567.0_f64.to_bits(),
+            0.000_012_34_f64.to_bits(),
+            100_000.0_f64.to_bits(),
+        ];
+        let (written, units) = wide_call(&format, &args, 0x8000).expect("floats");
+        assert_eq!(written, 54);
+        assert_eq!(
+            String::from_utf16_lossy(&units),
+            "1.234500e+03|1.234500E+03|1.23457e+06|1.234E-05|100000"
+        );
+    }
+
+    #[test]
+    fn secure_wide_printf_refuses_percent_n_by_default() {
+        let format = "ab%n".encode_utf16().collect::<Vec<_>>();
+        let mut memory = Buffer(vec![0_u8; 0x40000]);
+        write_wide(&mut memory, 0x10, &format);
+        memory.write(0x400, &0x900_u64.to_le_bytes()).expect("pointer");
+        let written = stdio_common_vswprintf_s(
+            &mut memory,
+            &[0, 0x10000, 0x8000, 0x10, 0, 0x400],
+        )
+        .expect("percent n");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert_eq!(
+            memory.0[0x10000..0x10002],
+            [0, 0],
+            "the secure formatter clears the destination"
+        );
+        assert_eq!(
+            i32::from_le_bytes(memory.0[0x900..0x904].try_into().expect("count")),
+            0,
+            "nothing is written through %n"
+        );
+    }
+
+    #[test]
+    fn secure_wide_printf_refuses_truncation_and_invalid_destinations() {
+        let format = "abc".encode_utf16().collect::<Vec<_>>();
+        let (written, units) = wide_call(&format, &[], 3).expect("too small");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert!(units.is_empty(), "a refused buffer starts with a wide NUL");
+
+        let (written, units) = wide_call(&format, &[], 4).expect("exact fit");
+        assert_eq!(written, 3);
+        assert_eq!(String::from_utf16_lossy(&units), "abc");
+
+        let mut memory = Buffer(vec![0_u8; 0x400]);
+        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0, 1, 0x10, 0, 0x200])
+            .expect("null buffer");
+        assert_eq!(written, u64::from(u32::MAX));
+        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0x100, 1, 0, 0, 0x200])
+            .expect("null format");
+        assert_eq!(written, u64::from(u32::MAX));
+        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0x100, 0, 0x10, 0, 0x200])
+            .expect("zero capacity");
+        assert_eq!(written, u64::from(u32::MAX));
+
+        let mut memory = Buffer(vec![0_u8; 0x2000]);
+        write_wide(&mut memory, 0x10, &"%q".encode_utf16().collect::<Vec<_>>());
+        let written = stdio_common_vswprintf_s(
+            &mut memory,
+            &[0, 0x1000, 0x100, 0x10, 0, 0x200],
+        )
+        .expect("invalid conversion");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert_eq!(memory.0[0x1000..0x1002], [0, 0]);
+
+        let mut memory = Buffer(vec![0_u8; 0x2000]);
+        write_wide(&mut memory, 0x10, &"abc%".encode_utf16().collect::<Vec<_>>());
+        let written = stdio_common_vswprintf_s(
+            &mut memory,
+            &[0, 0x1000, 0x100, 0x10, 0, 0x200],
+        )
+        .expect("trailing percent");
+        assert_eq!(written, u64::from(u32::MAX));
+        assert_eq!(memory.0[0x1000..0x1002], [0, 0]);
+    }
+
+    #[test]
+    fn wide_printf_honors_standard_rounding_option_for_hex_float_ties() {
+        let format = "%.1a".encode_utf16().collect::<Vec<_>>();
+        let value = f64::from_bits(0x3FF8_8000_0000_0000).to_bits();
+        let mut memory = Buffer(vec![0_u8; 0x40000]);
+        write_wide(&mut memory, 0x10, &format);
+        memory.write(0x400, &value.to_le_bytes()).expect("argument");
+        stdio_common_vswprintf_s(
+            &mut memory,
+            &[0, 0x10000, 0x100, 0x10, 0, 0x400],
+        )
+        .expect("legacy rounding");
+        assert_eq!(String::from_utf16_lossy(&read_wide(&memory, 0x10000)), "0x1.9p+0");
+        stdio_common_vswprintf_s(
+            &mut memory,
+            &[1 << 5, 0x10000, 0x100, 0x10, 0, 0x400],
+        )
+        .expect("standard rounding");
+        assert_eq!(String::from_utf16_lossy(&read_wide(&memory, 0x10000)), "0x1.8p+0");
+    }
+
+    #[test]
+    fn wide_printf_preserves_non_ascii_format_units_and_null_strings() {
+        let format = "π=%s".encode_utf16().collect::<Vec<_>>();
+        let (written, units) = wide_call(&format, &[0], 0x100).expect("null string");
+        assert_eq!(written, 8);
+        assert_eq!(String::from_utf16_lossy(&units), "π=(null)");
+        assert_eq!(units[0], 0x03C0, "a non-ASCII format unit is copied unchanged");
+    }
+
+    #[test]
+    fn secure_wide_printf_is_a_resolved_six_argument_import() {
+        assert!(resolve_export(
+            "api-ms-win-crt-stdio-l1-1-0.dll",
+            "__stdio_common_vswprintf_s"
+        ));
+        assert_eq!(
+            argument_count("__stdio_common_vswprintf_s"),
+            Some(6)
+        );
+        let mut memory = Buffer(vec![0_u8; 0x2000]);
+        write_wide(&mut memory, 0x10, &"ok".encode_utf16().collect::<Vec<_>>());
+        let (written, status) = call(
+            &mut memory,
+            "api-ms-win-crt-stdio-l1-1-0.dll",
+            "__stdio_common_vswprintf_s",
+            &[0, 0x1000, 8, 0x10, 0, 0x200],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(written, 2);
+        assert_eq!(status, GdkStatus::Success);
+        assert_eq!(String::from_utf16_lossy(&read_wide(&memory, 0x1000)), "ok");
+    }
+
+    #[test]
+    fn invalid_parameter_handler_registration_returns_the_previous_handler() {
+        assert_eq!(PURECALL_HANDLER.swap(0, Ordering::Relaxed), 0);
+        let mut memory = Buffer(vec![0_u8; 0x100]);
+        let (previous, status) = call(
+            &mut memory,
+            "vcruntime140.dll",
+            "_set_purecall_handler",
+            &[0x1234],
+        )
+        .expect("purecall")
+        .expect("implemented");
+        assert_eq!(previous, 0);
+        assert_eq!(status, GdkStatus::Success);
+        let (previous, _) = call(
+            &mut memory,
+            "vcruntime140.dll",
+            "_set_purecall_handler",
+            &[0x5678],
+        )
+        .expect("purecall replacement")
+        .expect("implemented");
+        assert_eq!(previous, 0x1234);
+        PURECALL_HANDLER.store(0, Ordering::Relaxed);
+        assert_eq!(INVALID_PARAMETER_HANDLER.swap(0, Ordering::Relaxed), 0);
+        let mut memory = Buffer(vec![0_u8; 0x100]);
+        let (previous, status) = call(
+            &mut memory,
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            "_set_invalid_parameter_handler",
+            &[0x1234],
+        )
+        .expect("call")
+        .expect("implemented");
+        assert_eq!(previous, 0);
+        assert_eq!(status, GdkStatus::Success);
+        let (previous, _) = call(
+            &mut memory,
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            "_set_invalid_parameter_handler",
+            &[0x5678],
+        )
+        .expect("second call")
+        .expect("implemented");
+        assert_eq!(previous, 0x1234, "the old handler is returned");
+        assert_eq!(INVALID_PARAMETER_HANDLER.load(Ordering::Relaxed), 0x5678);
+        INVALID_PARAMETER_HANDLER.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn narrow_printf_reads_options_from_the_first_argument() {
+        let mut memory = Buffer(vec![0_u8; 0x2000]);
+        let format = b"%d";
+        memory.write(0x10, format).expect("format");
+        memory.write(0x12, &[0]).expect("nul");
+        memory.write(0x200, &42_u64.to_le_bytes()).expect("value");
+        // Standard snprintf behavior (0x2) belongs in argument 0. Putting the locale pointer in
+        // argument 4 used to mask it, so a real call always took the options-0 path.
+        let written = stdio_common_vsprintf(&mut memory, &[2, 0x1000, 1, 0x10, 0, 0x200])
+            .expect("standard options");
+        assert_eq!(written, 2);
+        assert_eq!(memory.0[0x1000], 0);
+    }
+
     #[test]
     fn printf_rejects_oversized_width_and_precision_before_allocating() {
         let mut memory = Buffer(vec![0_u8; 0x4000]);
@@ -1770,13 +3759,13 @@ mod tests {
         assert_eq!(memory.0[0x1000], 0xAA, "capacity zero must not write");
 
         // Standard snprintf (flag 0x2) still reports the required length.
-        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 0, 0x10, 2, 0x200])
+        let written = stdio_common_vsprintf(&mut memory, &[2, 0x1000, 0, 0x10, 0, 0x200])
             .expect("standard zero capacity");
         assert_eq!(written, 2);
         assert_eq!(memory.0[0x1000], 0xAA, "capacity zero must not write");
 
         // Legacy _snprintf (flag 0x1) returns -1 for a non-empty format.
-        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 0, 0x10, 1, 0x200])
+        let written = stdio_common_vsprintf(&mut memory, &[1, 0x1000, 0, 0x10, 0, 0x200])
             .expect("legacy zero capacity");
         assert_eq!(written, u64::from(u32::MAX));
         assert_eq!(memory.0[0x1000], 0xAA, "capacity zero must not write");
@@ -1791,13 +3780,13 @@ mod tests {
         memory.write(0x200, &42_u64.to_le_bytes()).expect("argument");
 
         // Standard: return the required length and always terminate.
-        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 1, 0x10, 2, 0x200])
+        let written = stdio_common_vsprintf(&mut memory, &[2, 0x1000, 1, 0x10, 0, 0x200])
             .expect("standard truncation");
         assert_eq!(written, 2);
         assert_eq!(memory.0[0x1000], 0);
 
         // Legacy: fill the buffer without a terminator and return -1.
-        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 1, 0x10, 1, 0x200])
+        let written = stdio_common_vsprintf(&mut memory, &[1, 0x1000, 1, 0x10, 0, 0x200])
             .expect("legacy truncation");
         assert_eq!(written, u64::from(u32::MAX));
         assert_eq!(memory.0[0x1000], b'4');
@@ -1812,7 +3801,7 @@ mod tests {
         let format = b"abcd%n";
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
-        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x2000])
+        let written = stdio_common_vsprintf(&mut memory, &[1, 0x1000, 4, 0x10, 0, 0x2000])
             .expect("exact fit stops before %n");
         assert_eq!(written, 4, "an exact fit is not a truncation");
         assert_eq!(&memory.0[0x1000..0x1004], b"abcd");
@@ -1826,7 +3815,7 @@ mod tests {
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
         memory.write(0x200, &123_456_u64.to_le_bytes()).expect("value");
         memory.write(0x208, &0x1800_u64.to_le_bytes()).expect("count pointer");
-        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x200])
+        let written = stdio_common_vsprintf(&mut memory, &[1, 0x1000, 4, 0x10, 0, 0x200])
             .expect("overflowing conversion stops before %n");
         assert_eq!(written, u64::from(u32::MAX));
         assert_eq!(&memory.0[0x1000..0x1004], b"1234");
@@ -1841,7 +3830,7 @@ mod tests {
         memory
             .write(0x1FF8, &123_456_u64.to_le_bytes())
             .expect("first value");
-        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x1FF8])
+        let written = stdio_common_vsprintf(&mut memory, &[1, 0x1000, 4, 0x10, 0, 0x1FF8])
             .expect("second argument is not read after truncation");
         assert_eq!(written, u64::from(u32::MAX));
         assert_eq!(&memory.0[0x1000..0x1004], b"1234");
@@ -1855,7 +3844,7 @@ mod tests {
         memory
             .write(0x1FF8, &123_456_u64.to_le_bytes())
             .expect("first value");
-        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x1FF8])
+        let written = stdio_common_vsprintf(&mut memory, &[1, 0x1000, 4, 0x10, 0, 0x1FF8])
             .expect("width argument is not read after truncation");
         assert_eq!(written, u64::from(u32::MAX));
         assert_eq!(&memory.0[0x1000..0x1004], b"1234");
@@ -1866,7 +3855,7 @@ mod tests {
         let format = b"abcd%9999d";
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
-        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x2000])
+        let written = stdio_common_vsprintf(&mut memory, &[1, 0x1000, 4, 0x10, 0, 0x2000])
             .expect("stopped engine does not reject a later field");
         assert_eq!(written, u64::from(u32::MAX));
         assert_eq!(&memory.0[0x1000..0x1004], b"abcd");
@@ -1877,7 +3866,7 @@ mod tests {
         let format = b"abcd%s";
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
-        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 1, 0x2000])
+        let written = stdio_common_vsprintf(&mut memory, &[1, 0x1000, 4, 0x10, 0, 0x2000])
             .expect("string argument is not read after truncation");
         assert_eq!(written, u64::from(u32::MAX));
         assert_eq!(&memory.0[0x1000..0x1004], b"abcd");
@@ -1943,7 +3932,7 @@ mod tests {
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
         memory.write(0x200, &0x1800_u64.to_le_bytes()).expect("count pointer");
-        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 2, 0x200])
+        let written = stdio_common_vsprintf(&mut memory, &[2, 0x1000, 4, 0x10, 0, 0x200])
             .expect("standard truncation");
         assert_eq!(written, 6, "standard snprintf reports the untruncated length");
         assert_eq!(&memory.0[0x1000..0x1004], b"abc\0");
@@ -1956,7 +3945,7 @@ mod tests {
         let format = b"abcdef%d";
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
-        let error = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 4, 0x10, 2, 0x2000])
+        let error = stdio_common_vsprintf(&mut memory, &[2, 0x1000, 4, 0x10, 0, 0x2000])
             .expect_err("standard mode still reads later arguments");
         assert!(matches!(error, GdkError::GuestMemory(_, 8)), "{error:?}");
     }
@@ -1974,6 +3963,9 @@ mod tests {
         assert_eq!(sprintf("%ld", &[0x1_0000_0000]), "0");
         assert_eq!(sprintf("%.5d", &[42]), "00042");
         assert_eq!(sprintf("%.5x", &[42]), "0002a");
+        assert_eq!(sprintf("%e", &[1234.5_f64.to_bits()]), "1.234500e+03");
+        assert_eq!(sprintf("%g", &[1_234_567.0_f64.to_bits()]), "1.23457e+06");
+        assert_eq!(sprintf("%g", &[100_000.0_f64.to_bits()]), "100000");
         // The 0 flag is ignored for an integer conversion that has a precision.
         assert_eq!(sprintf("%08.5d", &[42]), "   00042");
     }

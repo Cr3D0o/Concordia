@@ -1,9 +1,58 @@
-# GTA VI Xbox runtime status — 2026-12-02
+# GTA VI Xbox runtime status — 2026-12-03
 
-This is an evidence report for the installed, read-only package at
+This is an evidence report for the read-only package at
 `/Volumes/T7 Shield/PS5/GTA6`. It records what the runtime actually did and where it stopped. It
 does not claim that GTA VI is playable, that Xbox services are emulated, or that a graphics device
 exists.
+
+> **Current verified real-title run (2026-12-03, after the GameInput v0 and filesystem work).**
+> The read-only title run now reports **139 bound / 448 unresolved imports across 68 modules**.
+> It invokes the real legacy v0 `GameInputCreate`, receives `S_OK`, calls `AddRef`/`Release`, and
+> registers an eight-argument `RegisterDeviceCallback` (`S_OK`, token `1`) against a genuinely
+> empty device set. It then obtains the DirectStorage factory for
+> `62959d11-d45f-4884-a0a3-f7862ea243ae`, configures a real **32 MiB** host staging buffer
+> (`SetStagingBufferSize`), opens `G:\\appdata0.rpf` through both `OpenFile` and a real
+> read-only Win32 `CreateFileW` handle, reads its first two 4 KiB blocks at offsets 0 and 0x1000,
+> obtains its real size and timestamps, and continues through `strcspn` and the RPF header path.
+> The current stop is a **null COM-style object dereference** at `0x142237320` after **48,706,413**
+> retired guest instructions in the latest run (an earlier run measured 48,698,437; startup timing
+> and helper-thread interleaving make the exact retired count vary by a few thousand). This run does not reach a graphics call, device, frame, or gameplay;
+> the next blocker is guest-side object/interface initialization after the RPF read, not an
+> unresolved import. The count is exact because `Interpreter::last_instructions()` records retired
+> instructions even when execution fails.
+>
+> The older paragraphs below are **historical pre-correction evidence** and their 129/458 count,
+> XMM3 wording and DirectStorage stop are superseded by this current run.
+
+> **Historical pre-correction real-title run (2026-12-03).** The
+> mounted title mapped, relocated, installed TLS, ran both callbacks, and entered guest code. It
+> reported **129 bound / 458 unresolved imports across 68 modules**. The startup path exercised
+> `OpenThread`, `GetThreadId`, thread/process priority and boost calls, thread-group affinity,
+> `GetSystemTimePreciseAsFileTime`, the user-default locale/geo exports, `strtok_s` and `strchr`,
+> then invoked `GameInputCreate`, `AddRef`, `Release`, and a callback registration before reaching
+> `XCRDAPI.dll!DStorageGetFactory` (guest return `0x141d8e4f5`).
+>
+> **GameInput ABI correction.** The trace's callback was labelled `RegisterSystemButtonCallback`
+> because the old provider exposed the v2 17-slot vtable. Its arguments were
+> `[this, 0, 0x40000, 1, 2, 0x149ab3020]`: device null, input kind Gamepad (`0x40000`), status
+> Connected (`1`) and enumeration Blocking (`2`). That is the legacy **v0** `RegisterDeviceCallback`
+> slot, not the v2 system-button method; the provider was reading only six of its eight arguments.
+> The provider now exposes the 22-slot v0 interface returned by the raw `GameInputCreate` export,
+> with the v0 IID `11be2a7e-4254-445a-9c09-ffc40f006918`, real empty-device callback tokens, legacy
+> `UnregisterCallback(token, timeout)`, and `StopCallback` that stops delivery without freeing the
+> token. The IID/layout is inferred from the raw export and the callback shape; the trace did not
+> call `QueryInterface`, so the IID itself was not directly observed. Focused unit and synthetic-guest tests pass; the guest test reserves the fourth float
+> argument slot and verifies the following context/callback/token stack positions, but it does not
+> execute a floating-point instruction into XMM3.
+>
+> **Historical verification gap (before the current run).** The external `T7 Shield` volume
+> disappeared after the first trace, so the corrected v0 provider had temporarily not been rerun
+> against the real title. That gap is closed by the current run above. The pre-correction trace
+> remains useful history: at that time the next stop was `DStorageGetFactory`. The current run
+> now passes that factory, the staging-buffer slot, `OpenFile`, and real Win32 file reads. There
+> is still no rendering or gameplay, and no graphics device has been created. The sections below
+> retain historical counts where they describe older runs; where they conflict with the current
+> block, the current block wins.
 
 ## Reproduce
 
@@ -19,7 +68,7 @@ cargo run -q -p arcane -- xbox-stages "/Volumes/T7 Shield/PS5/GTA6"
 # host time and tens of millions of guest instructions.
 cargo run -q -p arcane -- xbox-load \
   "/Volumes/T7 Shield/PS5/GTA6/game_scarlett_master.exe" \
-  --probe-unresolved --execute 30000000
+  --probe-unresolved --execute 100000000
 
 # Focused suites
 cargo test -p arcane-cpu --lib
@@ -37,25 +86,30 @@ runaway guard, not an execution budget: the current run reaches a real failure b
 A PARSE: READY — PE32+ accepted, 11 section(s)
 B MAP: READY — base 0x140000000, image 0xb06d000, 120179340 mapped section byte(s)
 C RELOC: READY — 598282 applied (0 HIGHLOW, 598282 DIR64), delta +0, 0 unsupported
-D IAT: PARTIAL — 112 bound, 475 unresolved across 68 module(s)
+D IAT: PARTIAL — 139 bound, 448 unresolved across 68 module(s)
 E TLS: PARTIAL — index 0 at 0x146e08b2c, 5248 byte template, 2 callback(s), TEB slot block 0x14b073000
 F ENTRY: BLOCKED — entry 0x1456a1ec8, executable=true, imports_resolved=false; this command does not execute
-G GDK: BLOCKED — 112 host handler(s), 475 import(s) without a provider
+G GDK: BLOCKED — 139 host handler(s), 448 import(s) without a provider
 H GFX: BLOCKED — 3 d3d12_xs import(s), 1 policy-only handler(s), 2 unresolved; no device exists and Metal device creation is not wired
 I ASSET: NOT RUN — 22 RPF package(s), 17 PE file(s) discovered read-only; streaming is a separate pipeline
 J RENDER: BLOCKED — depends on H (graphics device) and a sustained guest run
 ```
 
-`F ENTRY` is deliberately BLOCKED even though the entry is executable: 475 imports are unresolved,
-so this runtime cannot claim a startable title. The real execution trace uses diagnostic probes to
-get further and is not evidence that those imports work.
+The sample above is the current staged result. `F ENTRY` is deliberately BLOCKED even though the
+entry is executable: 448 imports are unresolved, so this command cannot claim a startable title.
+The real execution trace uses diagnostic probes to get further and is not evidence that those
+imports work. The static harness prints a `G-INPUT` line: `PARTIAL` means the legacy v0
+empty-device provider is bound but this command executes no guest code; it never claims the object
+was created. The unresolved-import probe logs the first arguments, and the real run now passes
+DirectStorage and the first RPF read; its stop is the null COM-style object at `0x142237320`, not an
+unresolved import.
 
 ## What was independently exercised
 
 | Check | Evidence |
 | --- | --- |
 | Map and relocate the real title | `xbox-stages`: 120,179,340 section bytes, 598,282 DIR64 relocations, zero unsupported |
-| Import inventory and binding | 112 imports bound, 475 unresolved, 68 modules; every unresolved symbol is listed by `xbox-load`; ws2_32 ordinal 115 resolves through the provider's stable ordinal table to `WSAStartup` |
+| Import inventory and binding | 139 imports bound, 448 unresolved, 68 modules; every unresolved symbol is listed by `xbox-load`; ws2_32 ordinal 115 resolves through the provider's stable ordinal table to `WSAStartup` |
 | TLS directory, zero-based index, TEB slot | 5,248-byte template, 2 callbacks, index 0, TEB TLS block installed |
 | TLS callbacks | Both callbacks ran (`0x1455dd4f4`, `0x1455e2ebc`) before entry; the entry then registers a per-thread exit callback through the CRT |
 | Guest entry and CRT startup | Entry `0x1456a1ec8` begins; `_initterm_e` completes; `_initterm` executes the static constructors, including `0x14271a3f0`, which previously trapped in the heap allocator and now completes. CRT startup continues through `GetStartupInfoW`, SRW locks, `GetModuleFileNameW`, `LoadLibraryExW`, `wcsrchr`, one app-state and one app-constrained-change notification registration, `__p___argv`/`__p___argc`, Winsock startup, `CreateSemaphoreW`, and `LoadLibraryW`. The heap reports 12 requests, 0 failures, 327,680 bytes used |
@@ -63,11 +117,11 @@ get further and is not evidence that those imports work.
 | XThreading object | `QueryApiImpl` returned a real guest object for `XThreadingImpl` (`073b7dcb-1fcf-4030-94be-e3c9eb623428`); its vtable stores host-call tokens, so IUnknown and the modelled methods execute without synthesized guest code. The title called `XThreadAssertNotTimeSensitive`, `Release`, queried the interface again, and created a task queue with modes (1, 1), exactly as documented |
 | Honest GDK refusals | A later `QueryApiImpl` for `XNetworkingImpl` (`37e56907-2f10-41e8-b72f-36edb185331a`, interface `bf2346b2`) returned the documented `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)` (`0x80070032`) and a null object; the title handled the failure and continued. Task-queue callback submission and unmodelled `XThreadingImpl` methods stop with an explicit unsupported message rather than a silent success |
 | Resolved int3 root cause | The trap at `0x1422106e0` was the allocator's out-of-memory path. The allocator (`0x140069d80`) loaded the two qwords at `+0x1238`/`+0x1240` with `vmovdqu`, moved the low lane with `vmovq %xmm0, %rcx`, and extracted the high lane with `vpextrq`. The interpreter implemented `VEX.128.66.0F.W1 7E /r` (`VMOVQ r/m64, xmm`) as a load into xmm instead of a store to the r/m operand, so `vmovq` overwrote xmm0 with the object's first qword and left `rcx` stale. The allocator then compared the rounded request against a corrupted counter and took its OOM path, which calls the `+0x30` trap slot. Fixing the instruction direction makes the counters advance correctly; the runtime no longer reaches `0x1422106e0` |
-| Current blocker | CRT wide formatted output calls `__stdio_common_vswprintf_s` from the wrapper at `0x145b8a5c0`; the runtime implements the narrow `__stdio_common_vsprintf` but not the wide form. The guest return address is `0x145b8a604`. This is an unimplemented wide CRT formatter, not an interpreter or loader defect |
+| Previous stop → current stop | The old formatter stop (`0x145b8a604`) is passed. The current 2026-12-03 rerun continues through `GameInputCreate` and v0 `RegisterDeviceCallback`, obtains the DirectStorage factory, configures the real 32 MiB staging buffer, opens `G:\\appdata0.rpf` through `OpenFile` and `CreateFileW`, reads 4 KiB at offsets 0 and 0x1000, and stops at a null COM-style object dereference at `0x142237320` after **48,706,413** instructions. No unresolved import was reached before that stop |
 | Windows providers | Time/profile/process/thread identity, last error, QPC/QPF, ticks, CRT initializer execution, TLS-backed globals, per-thread TEB/TLS for `CreateThread`, critical-section state, events, module-handle HLE, bounded memory primitives, synthetic registry with a guest-accepted OEM `ConsoleMode`, recursive mutexes, `IsProcessorFeaturePresent`, `RtlCaptureContext`, `RtlLookupFunctionEntry`, `_time64`, `std::_Random_device`, `__stdio_common_vsprintf` |
 | Interpreter additions | 16-bit `XCHG`/`TEST`/`DEC`/`MUL`/`DIV`, `BEXTR`, `BZHI`, `VPINSRW`/`VPEXTRW`, `VCVTSD2SS`/`VCVTSS2SD`, `VRSQRTSS`, `VINSERTF128`, `VMASKMOVPS`, 128-bit `VPSUBD`/`VPSUBW`/`VPSUBB`, scalar-SS and packed 128/256-bit FMA in all three operand orders, `VPTEST`, `ROL`/`ROR` for 8/16/32/64-bit operands with x86 flag rules, correct 8/16-bit `SAR`, FS and GS segment bases, locked `ADD` with a byte/word/dword/qword immediate, `RDFSBASE`/`RDGSBASE`/`WRFSBASE`/`WRGSBASE`, 16-bit `CMOVcc` including the memory-source form, and the corrected `VMOVQ r/m64, xmm` store direction |
 | HLE additions | `_register_thread_local_exe_atexit_callback` (recorded separately from the process-exit list), `GetStartupInfoW` (zeroed console-less `STARTUPINFOW`, `cb = 104`), `_get_narrow_winmain_command_line` (program name removed), SRW lock exclusive/shared acquire/release/try with real ownership state, `GetModuleFileNameA/W`, `LoadLibraryExW` for provider modules, and `wcsrchr` |
-| Regression suites | `arcane-cpu`: 74 passed; `arcane-xbox`: 123 passed; `arcane-mem`: 16 passed; workspace: 377 passed; `cargo clippy --workspace --all-targets -- -D warnings` clean |
+| Regression suites | `arcane-cpu`: 77 passed; `arcane-xbox`: 175 passed (including 8 focused GameInput tests and 4 file/DirectStorage tests); `arcane-mem`: 16 passed; workspace library suites: pass; `cargo clippy --workspace --all-targets -- -D warnings` clean; release build of `arcane` succeeded |
 
 The test suites use synthetic PE/memory fixtures; the real-title checks use the installed package
 read-only. No test writes to the game directory.
@@ -143,18 +197,60 @@ materialises `__p___argv`/`__p___argc`, calls `WSAStartup(2, &WSADATA)`, creates
 unbindable: `ws2_32!#115` resolves through the provider's stable ordinal table to `WSAStartup`,
 and the loader reports any ordinal without a provider mapping as unresolved instead of guessing.
 
-### What comes next
+### Wide formatter and the following startup path are now exercised
 
-CRT wide formatted output now calls `__stdio_common_vswprintf_s` from the wrapper at
-`0x145b8a5c0` (guest return `0x145b8a604`). The runtime has a real narrow formatter but no wide one. A correct wide
-formatter, or the precise sub-formats this call site uses, is the next implementation step; the
-current stop is a missing CRT export, not a fabricated failure.
+`__stdio_common_vswprintf_s` is a secure UTF-16 formatter. It reads the UCRT six-argument ABI
+correctly, writes UTF-16 code units, terminates with a wide NUL, distinguishes wide `%s`/`%c` from
+narrow `%hs`/`%S`/`%hc`, honors precision as a count of UTF-16 code units (matching UCRT's
+`wcsnlen` path, so a boundary can split a surrogate pair), and returns -1 with an empty destination
+on truncation or invalid arguments. The narrow formatter's options/locale arguments were also
+corrected: options are argument 0, not the locale slot. The formatter now also implements integer
+precision zero and alternate octal/hex rules (`%.0d`, `%#o`, `%#x`), floating-point zero/space/`#`
+flags, `%a`/`%A` with the UCRT default precision of 13, C99 `inf`/`-inf`/`nan` spelling, C-locale
+`%hs` byte mapping, pointer-width `%p` hex without a `0x` prefix, subnormal `%a` values, signed
+NaNs, standard/legacy rounding selection, and precision truncation by UTF-16 code units.
+Eighteen focused wide/secure formatter tests cover these cases.
+
+The mounted 2026-12-03 rerun previously exercised the formatter (and the following thread/affinity,
+priority-boost, precise-time and locale/geo calls) before reaching the real input blocker. The final
+rerun binds `__stdio_common_vswprintf_s` but does not enter it before stopping at DirectStorage;
+the expanded branches are covered by the focused tests, not by that final trace. Options are
+accepted, but only `%a`'s standard/legacy rounding bit is modeled; non-default locale objects and
+legacy wide-specifier selection are not. Reproduce with:
+
+```sh
+cargo run -q -p arcane -- xbox-load \
+  "/Volumes/T7 Shield/PS5/GTA6/game_scarlett_master.exe" \
+  --probe-unresolved --execute 100000000
+```
+
+The next responsible claim is the first import or instruction after that startup path that the title
+actually reaches. The current measured stop is the null COM-style object at `0x142237320`, after
+`strcspn` and the RPF reads; do not treat the formatter, GameInput tests or file opening alone as a
+completed title stage.
 
 ## Honest limits
 
-- The title has not completed CRT startup and has not reached graphics initialization, asset
-  loading, rendering, or gameplay. It now reaches a wide-format CRT call, well past the former
-  GDK resolver failure.
+- The title has not reached graphics initialization, a rendered frame, or gameplay. The current
+  real-title run is read-only and does reach the DirectStorage factory, `OpenFile`, real RPF reads
+  and `strcspn`; it stops on a null COM-style guest object, not on an unresolved import. RPF
+  contents are not yet indexed or decoded into game resources.
+- `IGameInput` exposes the legacy v0 interface with a genuinely empty device list.
+  `GetCurrentReading`, `GetNextReading` and `GetPreviousReading` return
+  `GAMEINPUT_E_READING_NOT_FOUND`; `GetTemporalReading` returns `E_NOTIMPL` because v0 never
+  implemented it; the device lookups return `GAMEINPUT_E_DEVICE_NOT_FOUND`.
+  `RegisterReadingCallback`, `RegisterDeviceCallback`, `RegisterGuideButtonCallback` and
+  `RegisterKeyboardLayoutCallback` return unique real tokens, but no callback can fire because
+  there are no devices or readings. The provider enforces the documented maximum of 64 live
+  callbacks and fails the 65th without a token. `StopCallback` marks a token stopped while
+  preserving it for `UnregisterCallback`; unregister is the operation that removes it.
+  `GetTemporalReading` returns `E_NOTIMPL` as it did in the real v0 runtime and does not touch a
+  disputed out-pointer signature. Dispatcher and aggregate device creation return `E_NOTIMPL` and
+  require a non-null out pointer. A final `Release` invalidates the interface and clears its
+  callback registrations until a later `GameInputCreate` obtains a fresh reference. The service object is
+  process-lifetime like the XThreading object: `Release` records live references but does not
+  reclaim its guest heap block. The raw export is v0; a v2 caller's `QueryInterface` for the v2
+  IID returns `E_NOINTERFACE` rather than an incompatible vtable.
 - The GDK resolver provides only `XThreadingImpl`. `XNetworkingImpl`, the user, save, display,
   system, and store classes are refused with the documented error; the title has not yet shown
   which of them it needs next.
@@ -183,7 +279,7 @@ current stop is a missing CRT export, not a fabricated failure.
 PE32+ parse
   -> section map
   -> DIR64/HIGHLOW relocations
-  -> IAT bind (112 providers / 475 unresolved; ws2_32 ordinals mapped)
+  -> IAT bind (measured 2026-12-03 current run: 139 providers / 448 unresolved)
   -> TLS template, index 0, TEB slot array
   -> TLS callbacks (2/2 ran)
   -> guest entry
@@ -191,7 +287,12 @@ PE32+ parse
   -> static initializers, including 0x14271a3f0, complete
   -> xgameruntime API-impl resolver (six exports, XThreading object, task queue lifecycle)
   -> app-state notifications, CRT argv, WSAStartup, CreateSemaphoreW, LoadLibraryW
-  -> [BLOCKED] __stdio_common_vswprintf_s (wide CRT formatting)
+  -> [IMPLEMENTED] __stdio_common_vswprintf_s (secure UTF-16 formatting)
+  -> [IMPLEMENTED] strtok_s / strchr
+  -> [IMPLEMENTED] IGameInput empty-device object (GameInputCreate)
+  -> [IMPLEMENTED] XCRDAPI DirectStorage factory, 32 MiB staging, OpenFile and real G: file reads
+  -> [REACHED] RPF header read + strcspn
+  -> [BLOCKED] null COM-style guest object at 0x142237320
        -> remaining CRT startup
        -> GDK service initialization
        -> D3D12.X device (currently structured refusal)
@@ -206,13 +307,13 @@ PE32+ parse
 | Area | Status | Notes |
 | --- | --- | --- |
 | PE32+ map/relocations | READY | Tests plus real title |
-| IAT binding | PARTIAL | 112 bound, 475 unresolved; ws2_32 ordinal table; no dummy bindings |
+| IAT binding | PARTIAL | Current real-title run: 139 bound, 448 unresolved. ws2_32 and GameInput ordinal tables; no dummy bindings |
 | TLS/TEB | PARTIAL | Template, index 0, main TEB slot, per-thread worker TEB/TLS; attach/detach callbacks incomplete |
 | x86-64 interpreter | PARTIAL | Large documented subset; explicit unsupported-instruction errors |
-| Windows CRT/API-set providers | PARTIAL | Only the exports in `docs/xbox-import-dispatch.md` and this report; startup now includes `GetStartupInfoW`, `GetModuleFileNameA/W`, `LoadLibraryExW/W/A`, SRW locks, `wcsrchr`, `RegisterAppStateChangeNotification`, `RegisterAppConstrainedChangeNotification`, `__p___argv`/`__p___argc`, `WSAStartup`/`WSACleanup`/last-error, and `CreateSemaphoreW` |
+| Windows CRT/API-set providers | PARTIAL | Only the exports in `docs/xbox-import-dispatch.md` and this report; startup now includes `GetStartupInfoW`, `GetModuleFileNameA/W`, `LoadLibraryExW/W/A`, SRW locks, `wcsrchr`, `RegisterAppStateChangeNotification`, `RegisterAppConstrainedChangeNotification`, `__p___argv`/`__p___argc`, `WSAStartup`/`WSACleanup`/last-error, `CreateSemaphoreW`, and the secure wide formatter `__stdio_common_vswprintf_s` |
 | Xbox GDK modules | PARTIAL | `xgameruntime` now includes the six API-impl exports, an `XThreadingImpl` object and task-queue lifecycle; `xmem` and the `d3d12_xs` virtual-memory policy remain; most title imports missing |
 | D3D12.X | BLOCKED | Device creation refused, not faked |
 | Metal | BLOCKED | No device integration yet |
 | RDNA2 translation | BLOCKED | No instruction decoder |
-| Input/audio devices | PARTIAL | File/WAV backends only; no GameController/CoreAudio devices |
+| Input/audio devices | PARTIAL | Legacy v0 GameInput object with an empty device list; no GameController/CoreAudio device backend; callback tokens are real but cannot fire |
 | Asset reading | PARTIAL | RPF9/read-only; no BCn/BCPack/TTPF/ADAT/AWC decode |

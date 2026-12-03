@@ -286,7 +286,7 @@ impl Scheduler {
                     };
                     Ok((stack, tls_block))
                 })??;
-        let stack_top = stack.start + stack.len - 16;
+        let stack_top = stack.start + stack.len - 0x28;
         let entry = spec.entry;
 
         let memory = Arc::clone(&self.space);

@@ -148,9 +148,9 @@ impl fmt::Debug for LoadedXbox {
 impl LoadedXbox {
     /// Allocates a guest stack in the unified space and returns the value for `rsp`.
     ///
-    /// The top is 16-byte aligned with one spare slot, as the System V/x64 call convention
-    /// expects at a function entry. There is no guard page yet; the region is exactly the pages
-    /// asked for.
+    /// The initial `RSP` is `top - 0x28`: one return slot plus the 32-byte shadow space that a
+    /// Microsoft x64 callee may use, and `RSP % 16 == 8` as at a real function entry. There is
+    /// no guard page yet; the region is exactly the pages asked for.
     pub fn allocate_stack(&mut self, pages: u64) -> Result<u64, LoadError> {
         let len = pages
             .max(1)
@@ -170,7 +170,7 @@ impl LoadedXbox {
             space.write_u64(self.teb + 0x08, stack_base)?;
             space.write_u64(self.teb + 0x10, region.start)
         })?;
-        Ok(stack_base - 16)
+        Ok(stack_base - 0x28)
     }
 
     /// Runs `body` with the shared space locked, mapping a poisoned lock and a space error.

@@ -38,6 +38,10 @@ pub struct GuestState {
     pub active_segment: Option<u8>,
     /// The instruction carried a `lock` prefix. Reset at the start of every step.
     pub lock_prefix: bool,
+    /// MXCSR control/status register. The interpreter does not apply rounding or flush-to-zero
+    /// modes to host floating point, but save/restore instructions round-trip the architectural
+    /// value so guest startup code that adjusts MXCSR can continue.
+    pub mxcsr: u32,
 }
 
 /// Named bits of [`GuestState::rflags`]. Only the flags the interpreter maintains are listed.
@@ -85,6 +89,7 @@ impl GuestState {
             fs_base: 0,
             active_segment: None,
             lock_prefix: false,
+            mxcsr: 0x1f80,
         }
     }
 
@@ -207,6 +212,9 @@ pub struct Interpreter {
     /// instruction. Disabled by default, so the hot path only pays an `Option` check.
     trace_range: Option<(u64, u64)>,
     trace_budget: u32,
+    /// Instructions retired in the most recent execution, including one that stopped on a fault
+    /// or host error. This is diagnostic state only; it never changes guest execution.
+    last_instructions: u64,
 }
 
 /// A monotonic virtual timestamp counter shared by every interpreter in the process, so guest
@@ -270,6 +278,7 @@ impl Interpreter {
             fs_base: 0,
             trace_range: default_trace.map(|(start, end, _)| (start, end)),
             trace_budget: default_trace.map_or(0, |(_, _, budget)| budget),
+            last_instructions: 0,
         }
     }
 
@@ -343,9 +352,11 @@ impl Interpreter {
         mut state: GuestState,
     ) -> Result<RunResult, CpuError> {
         let mut executed = 0_u64;
+        self.last_instructions = 0;
         state.gs_base = self.gs_base;
         state.fs_base = self.fs_base;
         loop {
+            self.last_instructions = executed;
             if let Some(limit) = self.max_instructions {
                 if executed >= limit {
                     return Err(CpuError::InstructionLimit(limit));
@@ -428,6 +439,12 @@ impl Interpreter {
         }
     }
 
+    /// Instructions retired in the most recent execution, including the failing step or final
+    /// host call. This is how the driver reports an exact fault count instead of only a RIP.
+    pub fn last_instructions(&self) -> u64 {
+        self.last_instructions
+    }
+
     fn step(&mut self, memory: &mut dyn Memory, state: &mut GuestState) -> Result<Step, CpuError> {
         let start = state.rip;
         state.active_segment = None;
@@ -491,7 +508,13 @@ impl Interpreter {
         {
             return Err(CpuError::Unsupported { rip: start, opcode });
         }
-        if repeat.is_some() && !string_opcode && opcode != 0x0f {
+        let pause = matches!(repeat, Some(0xf3))
+            && opcode == 0x90
+            && !operand_override
+            && !address_override
+            && !segment_override
+            && !lock_prefix;
+        if repeat.is_some() && !string_opcode && opcode != 0x0f && !pause {
             return Err(CpuError::Unsupported { rip: start, opcode });
         }
         // Only the instructions with a verified atomic form accept `lock`. Everything else is a
@@ -1099,7 +1122,7 @@ impl Interpreter {
             }
             0x0f => {
                 let second = cursor.u8(memory)?;
-                if lock_prefix && !matches!(second, 0xb1 | 0xc0 | 0xc1) {
+                if lock_prefix && !matches!(second, 0xb0 | 0xb1 | 0xc0 | 0xc1) {
                     return Err(CpuError::Unsupported {
                         rip: start,
                         opcode: 0xf0,
@@ -1121,11 +1144,16 @@ impl Interpreter {
                 // models. SETcc, SHLD/SHRD and the rest still reject it.
                 let word_conditional_move =
                     operand_override && repeat.is_none() && (0x40..=0x4f).contains(&second);
+                // 66 names the real word forms of the locked exchange/add atomics.
+                let word_atomic = operand_override
+                    && repeat.is_none()
+                    && matches!(second, 0xb1 | 0xc1);
                 if (repeat.is_some() || (operand_override && second != 0x1f))
                     && !sse
                     && !has_bit_count_prefix
                     && !fsgsbase
                     && !word_conditional_move
+                    && !word_atomic
                 {
                     return Err(CpuError::Unsupported {
                         rip: start,
@@ -1227,14 +1255,16 @@ impl Interpreter {
                         }
                         state.rip = cursor.address;
                     }
-                    // CMPXCHG r/m32/64, r32/64. The lock form is the common spinlock primitive;
-                    // the guard makes the read/compare/write one atomic step for guest threads.
-                    0xb1 => {
+                    // CMPXCHG r/m8, r8 and CMPXCHG r/m32/64, r32/64. The lock form is the
+                    // common spinlock/refcount primitive; the guard makes the read/compare/write
+                    // one atomic step for guest threads.
+                    0xb0 | 0xb1 => {
                         let _atomic = state.lock_prefix.then(|| {
                             ATOMIC_GUEST_LOCK
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                         });
+                        let width = if second == 0xb0 { 1 } else { size };
                         let decoded = decode_modrm(memory, &mut cursor, rex, state)?;
                         if state.lock_prefix && matches!(decoded.operand, Operand::Register(_)) {
                             return Err(CpuError::Unsupported {
@@ -1243,29 +1273,29 @@ impl Interpreter {
                             });
                         }
                         let value =
-                            read_operand(memory, decoded.operand, size, state, rex_present)?;
-                        let accumulator = read_register(state, 0, size, rex_present);
+                            read_operand(memory, decoded.operand, width, state, rex_present)?;
+                        let accumulator = read_register(state, 0, width, rex_present);
                         // Compare flags, then write only on equality. Do not write RAX when the
                         // comparison succeeds: the source operand is independent of the accumulator.
-                        let _ = alu(5, accumulator, value, size, state);
+                        let _ = alu(5, accumulator, value, width, state);
                         if accumulator == value {
                             let source = read_operand(
                                 memory,
                                 Operand::Register(decoded.reg),
-                                size,
+                                width,
                                 state,
                                 rex_present,
                             )?;
                             write_operand(
                                 memory,
                                 decoded.operand,
-                                size,
+                                width,
                                 source,
                                 state,
                                 rex_present,
                             )?;
                         } else {
-                            write_register(state, 0, size, value, rex_present);
+                            write_register(state, 0, width, value, rex_present);
                         }
                         state.rip = cursor.address;
                     }
@@ -2334,6 +2364,7 @@ fn execute_vex(
     let move_duplicate_float = map == 1 && matches!(second, 0x12 | 0x16) && pp == 2;
     let masked_move = map == 2 && matches!(second, 0x2c | 0x2e | 0x8c | 0x8e) && pp == 1;
     let convert_half = map == 3 && second == 0x1d && pp == 1;
+    let mxcsr = map == 1 && second == 0xae && pp == 0 && l == 0;
     let scalar_float = l == 0
         && (pp == 2 || pp == 3)
         && matches!(second, 0x10 | 0x11 | 0x2a | 0x2c | 0x2d | 0x58 | 0x59 | 0x5c | 0x5e);
@@ -2376,7 +2407,8 @@ fn execute_vex(
         && !move_duplicate_double
         && !move_duplicate_float
         && !masked_move
-        && !convert_half)
+        && !convert_half
+        && !mxcsr)
         || (w
             && !wide_move
             && !vector_extract
@@ -2406,6 +2438,30 @@ fn execute_vex(
         }
         return Ok(());
     }
+    let rex = (if r { 0x04 } else { 0 }) | (if x { 0x02 } else { 0 }) | (if b { 0x01 } else { 0 });
+    if mxcsr {
+        let decoded = decode_modrm_with_immediate(memory, cursor, rex, state, 0)?;
+        let Operand::Memory(address) = decoded.operand else {
+            return Err(CpuError::Unsupported {
+                rip: start,
+                opcode: second,
+            });
+        };
+        match decoded.reg & 7 {
+            2 => {
+                state.mxcsr = (read_value(memory, address, 4)? as u32) & 0xffff;
+            }
+            3 => write_value(memory, address, 4, u64::from(state.mxcsr))?,
+            _ => {
+                return Err(CpuError::Unsupported {
+                    rip: start,
+                    opcode: second,
+                });
+            }
+        }
+        state.rip = cursor.address;
+        return Ok(());
+    }
     if vector_extract {
         let decoded = decode_modrm_with_immediate(memory, cursor, 0, state, 1)?;
         let immediate = cursor.u8(memory)?;
@@ -2428,7 +2484,6 @@ fn execute_vex(
         state.rip = cursor.address;
         return Ok(());
     }
-    let rex = (if r { 0x04 } else { 0 }) | (if x { 0x02 } else { 0 }) | (if b { 0x01 } else { 0 });
     // Every VEX form below that consumes an imm8 must include it when resolving a RIP-relative
     // effective address. The decoder otherwise uses the address after the ModR/M displacement,
     // which is one byte early. Forms without an immediate keep the old base.
@@ -5742,6 +5797,43 @@ mod tests {
         let result = run(&code, &[(0x1100, 1)]);
         assert_eq!(result.state.rax(), 1);
         assert!(!result.state.flag(flags::ZF));
+    }
+
+    #[test]
+    fn a_word_cmpxchg_reads_the_word_accumulator_and_writes_on_equality() {
+        // mov rax, 1; mov rcx, 2; mov rdx, 0x1100; lock cmpxchg [rdx], cx;
+        // mov ax, [rdx]; hlt
+        let mut code = vec![
+            0xb8, 1, 0, 0, 0, 0xb9, 2, 0, 0, 0, 0xba, 0, 0x11, 0, 0, 0x66, 0xf0, 0x0f, 0xb1,
+            0x0a, 0x8b, 0x02, 0xf4,
+        ];
+        let result = run(&code, &[(0x1100, 1)]);
+        assert_eq!(result.state.rax(), 2);
+        assert!(result.state.flag(flags::ZF));
+
+        code[2] = 3;
+        let result = run(&code, &[(0x1100, 1)]);
+        assert_eq!(result.state.rax(), 1);
+        assert!(!result.state.flag(flags::ZF));
+    }
+
+    #[test]
+    fn pause_is_a_no_op_and_does_not_snapshot_the_prefix_as_an_instruction() {
+        // pause; mov eax, 1; hlt
+        let result = run(&[0xf3, 0x90, 0xb8, 1, 0, 0, 0, 0xf4], &[]);
+        assert_eq!(result.state.rax(), 1);
+        assert_eq!(result.instructions, 3);
+    }
+
+    #[test]
+    fn vex_mxcsr_load_and_store_round_trip_the_guest_state() {
+        // mov rdi, 0x1100; vldmxcsr [rdi]; vstmxcsr [rdi]; hlt
+        let code = [
+            0x48, 0xbf, 0, 0x11, 0, 0, 0, 0, 0, 0, 0xc5, 0xf8, 0xae, 0x17, 0xc5, 0xf8, 0xae, 0x1f,
+            0xf4,
+        ];
+        let result = run(&code, &[(0x1100, 0x7f80)]);
+        assert_eq!(result.state.mxcsr, 0x7f80);
     }
 
     #[test]

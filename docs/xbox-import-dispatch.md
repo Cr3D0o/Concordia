@@ -5,14 +5,30 @@ The short version: IAT binding alone was not execution. The dispatch layer now r
 handler per bound stub token, gives it the guest memory the instruction is running against, and
 applies the Microsoft x64 calling convention.
 
-> **Current startup coverage (2026-12-02).** The retail title binds **93** imports and leaves
-> **494 unresolved** across 68 modules. The bound set is no longer only GDK: it includes the
-> Windows system-info, profile, library-loader, interlocked, synchronization and CRT runtime/stdio
-> exports listed below. `xbox-load --probe-unresolved` completes `_initterm_e`; later static
-> constructors pass the synthetic OEM `ConsoleMode` guard and the stack-cookie check, then reach
-> initializer `0x14271a3f0`, which stops on an intentional `int3` virtual thunk at
-> `0x1422106e0`. `GetProcAddress` still returns `NULL` with `ERROR_PROC_NOT_FOUND` for names it
-> cannot resolve; refusal-only graphics exports are unresolved, not bound.
+> **Superseded startup coverage (2026-12-03 later rerun).** `docs/gta6-runtime-status.md` is
+> canonical. The current run binds **139** and leaves **448** unresolved; it passes the
+> DirectStorage factory, 32 MiB staging, `OpenFile`, real `CreateFileW`/`ReadFile` calls and
+> `strcspn`, and stops on a null COM-style object at `0x142237320` after **48,706,413**
+> instructions in the latest run. The 129/458 block below is retained as historical evidence.
+>
+> **Historical startup coverage (2026-12-03 pre-correction rerun).** The mounted retail title
+> bound **129** imports and left **458 unresolved** across 68 modules (the latest real execution
+> trace reported 129/458). The
+> bound set includes the Windows thread/affinity/priority-boost, profile/time, locale/geo, CRT, GDK
+> and synchronization exports listed below. `xbox-load --probe-unresolved` runs both TLS callbacks,
+> completes `_initterm_e`, passes the synthetic OEM `ConsoleMode` guard and the stack-cookie check,
+> completes initializer `0x14271a3f0`, resolves the GDK API-impl table, creates an `XThreadingImpl`
+> task queue, starts Winsock, and executes the new thread/affinity startup path. It stops at
+> `XCRDAPI.dll!DStorageGetFactory` (guest return `0x141d8e4f5`); no DirectStorage factory or queue
+> exists, so the import remains unresolved rather than bound to a dummy. Before that, it invokes
+> `GameInputCreate`, `AddRef`, `Release` and a callback registration on the real empty-device
+> `IGameInput` object. The pre-correction trace labelled that callback
+> `RegisterSystemButtonCallback`; its arguments fit the legacy v0 `RegisterDeviceCallback` slot.
+> The provider now exposes the 22-slot v0 interface and real callback tokens; the corrected build
+> has focused tests but could not be rerun after the game volume disappeared. The secure wide
+> formatter and the earlier heap `VMOVQ` fix are implemented and unit-tested.
+> `GetProcAddress` returns `NULL` with `ERROR_PROC_NOT_FOUND` for names
+> it cannot resolve; refusal-only graphics exports are unresolved, not bound.
 
 ## Pipeline
 
@@ -42,10 +58,13 @@ applies the Microsoft x64 calling convention.
 | `xgameruntime` | `XGameIsCurrentGameActive` | 0 | `GdkImport` | implemented | no | through `Gdk` tests |
 | `xgameruntime` | `XGameActivate` | 0 | `GdkImport` | implemented | no | through `Gdk` tests |
 | `xgameruntime` | `XGameDeactivate` | 0 | `GdkImport` | implemented | no | through `Gdk` tests |
+| `xgameruntime` | `InitializeApiImpl`, `InitializeApiImplEx`, `InitializeApiImplEx2`, `QueryApiImpl`, `UninitializeApiImpl`, `XErrorReport` | varies | `GdkImport` | API-impl resolver; only `XThreadingImpl` is modelled, unmodelled classes return `0x80070032` | yes | unit + real-title trace |
 | `xmem` | `XMemVirtualAlloc` | 5 | `GdkImport` | implemented in the loaded guest space, 64 KiB granularity | yes | unit + guest store to returned pointer |
 | `xmem` | `XMemVirtualFree` | 3 | `GdkImport` | implemented | yes | unit |
 | `xmem` | `XMemGetStats` | 1 | `GdkImport` | implemented; writes guest memory | no | unit |
-| `kernel32` | `CreateThread` | 6 | `ThreadRuntime` | real host thread, guest stack and `hlt` return sentinel; parameter in `RCX` | yes for multithreaded titles | dispatch + thread body writes guest memory |
+| `kernel32` | `CreateThread` | 6 | `ThreadRuntime` | real host thread, guest stack, `CREATE_SUSPENDED` + `ResumeThread`, reserved return slot and 32-byte shadow space; parameter in `RCX` | yes for multithreaded titles | dispatch + thread body writes guest memory |
+| `kernel32` | `OpenThread`, `GetThreadId` | 3, 1 | `ThreadRuntime` | opens a unique alias handle by thread id; alias priority/affinity/resume resolve to the owning thread | yes | real-title trace |
+| `kernel32` | `Set/GetThreadPriority`, `Set/GetThreadGroupAffinity`, `Set/GetProcess/ThreadPriorityBoost` | 2/1/2/2 | `ThreadRuntime` | priority/affinity/boost metadata accepted and queryable; no host scheduler effect | yes | real-title trace |
 | `kernel32` | `WaitForSingleObject` | 2 | `ThreadRuntime` | joins the host thread; `INFINITE` and finite timeouts; `WAIT_OBJECT_0` / `WAIT_TIMEOUT` | yes | dispatch test |
 | `kernel32` | `CloseHandle` | 1 | `ThreadRuntime` | releases the handle; a running thread is detached and frees its own memory | yes | dispatch test |
 | `kernel32` | `GetCurrentThreadId` | 0 | `ThreadRuntime` | per-host-thread guest id, main thread 1 | sometimes | through `ThreadRuntime` |
@@ -55,11 +74,15 @@ applies the Microsoft x64 calling convention.
 | `api-ms-win-core-synch-*` | `InitializeCriticalSection`, `...AndSpinCount`, `Enter`, `Leave`, `Delete` | 1, 2, 1, 1, 1 | `GdkImport` | guest 40-byte object + ownership/recursion; contended wait is explicitly refused | yes | unit |
 | `api-ms-win-core-libraryloader-*` | `GetModuleHandleW/A` | 1 | `GdkImport` | stable opaque HLE module handles; NULL returns the real image base | yes | unit |
 | `api-ms-win-core-libraryloader-*` | `GetProcAddress` | 2 | `GdkImport` | validates handle/name, records request, returns NULL + error 127; no fake pointer | yes | unit |
-| `api-ms-win-core-sysinfo/profile` | `GetSystemTimeAsFileTime`, `GetSystemTime`, `QueryPerformanceCounter/Frequency` | 1 | `windows` | real host clock/counter, guest out-parameters | yes | unit |
-| `api-ms-win-core-processthreads` | `GetCurrentProcess(Id)`, `GetCurrentThread(Id)`, `GetLastError`, `SetLastError` | 0/1 | `windows` | host process/thread identity and per-host-thread last error | yes | unit |
+| `api-ms-win-core-sysinfo/profile` | `GetSystemTimeAsFileTime`, `GetSystemTimePreciseAsFileTime`, `GetSystemTime`, `QueryPerformanceCounter/Frequency` | 1 | `windows` | real host clock/counter, guest out-parameters | yes | unit + real-title trace |
+| `api-ms-win-core-processthreads` | `GetCurrentProcess(Id)`, `GetCurrentThread(Id)`, `GetLastError`, `SetLastError`, `GetUserDefaultGeoName`/`LocaleName`, `GetUserDefaultUILanguage`/`LCID`, `GetThreadLocale` | 0/1/2 | `windows` | host process/thread identity, last error, stable `US`/`en-US` locale metadata | yes | unit + real-title trace |
 | `api-ms-win-core-interlocked` | `InitializeSListHead` | 1 | `windows` | writes the 16-byte zeroed x64 SLIST header | yes | unit |
 | `api-ms-win-crt-runtime/stdio/locale` | `_initterm`, `_initterm_e`, `_set_app_type`, `_configure_narrow_argv`, `_initialize_narrow_environment`, `_set_fmode`, `_get_fmode`, `__p__commode`, `__p__fmode`, `_register_onexit_function`, `_configthreadlocale` | varies | dispatch + `Gdk` | re-entrant initializer execution, guest-backed globals, onexit registry, locale state | yes | guest trace + unit |
-| `vcruntime140` / CRT string | `memset`, `memcpy`, `memmove`, `memcmp`, `strlen` | 3/1 | `windows` | bounded/chunked guest-memory semantics; 256 MiB per-call safety limit and explicit refusal above it | yes | unit |
+| `api-ms-win-crt-stdio-*` | `__stdio_common_vsprintf` | 6 | `windows` | narrow UCRT formatter with options-0, legacy and standard return/termination semantics | yes | unit |
+| `api-ms-win-crt-stdio-*` | `__stdio_common_vswprintf_s` | 6 | `windows` | secure UTF-16 formatter: wide/narrow strings and chars, integer precision/alternate forms, float flags and zero padding, `%a`/`%A`, pointer-width `%p`, C99 non-finite spelling, UTF-16 code-unit precision, `%a` option rounding; C locale only, non-default locale objects and legacy wide-specifier options not modeled; refusal of invalid specs and default-disabled `%n`, truncation refusal | yes | 18 focused tests + direct dispatch + earlier real-title run |
+| `GameInput.dll` | `#1` (`GameInputCreate`) | 1 | `Gdk` | real per-process legacy v0 `IGameInput` (22-slot vtable, v0 IID): IUnknown, monotonic timestamp, empty device list, reading/device-not-found failures; callback registrations return unique tokens but cannot fire; dispatcher/aggregate creation are `E_NOTIMPL`; no fabricated device | yes | unit + synthetic guest + real-title GameInputCreate/AddRef/Release/callback invocation (pre-v0 correction) |
+| `XCRDAPI.dll` | `DStorageGetFactory` | 2 | unresolved | no DirectStorage factory/queue; explicit unresolved stop, no dummy factory. Documented export is `DStorageGetFactory(REFIID, void**)`; its console factory vtable order is not established from the trace | yes for DStorage | real-title trace |
+| `vcruntime140` / CRT string | `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strchr`, `strtok_s` | 3/1/2/3 | `windows` | bounded/chunked guest-memory semantics; `strchr` reports the first matching byte; `strtok_s` updates the guest context and writes token terminators; explicit refusal beyond the 1 MiB scan limit | yes | unit + real-title trace |
 | `advapi32` | `RegOpenKeyW`, `RegQueryValueExW`, `RegCloseKey` | 3, 6, 1 | `GdkImport` | synthetic monotonic handles for predefined hives; HKLM OEM `ConsoleMode` is a synthetic `0x60` DWORD (the lowest value whose returned status the caller accepts; zero trips its assertion), every other value is `ERROR_FILE_NOT_FOUND`, a closed handle is invalid | yes | unit |
 | `d3d12_xs` | `D3D12ConfigureVirtualMemoryX` | 1 | `GdkImport` | policy validation only; no device | no | unit |
 | `d3d12_xs` | `D3D12XboxCreateDevice` | 3 | `GdkImport` | **unresolved**, direct call is an explicit `NotSupported`; no fake object | yes for graphics | refusal test |
@@ -68,14 +91,21 @@ applies the Microsoft x64 calling convention.
 `D3D12SerializeVersionedRootSignature` is not in the `D3D12X*` prefix group in
 `argument_count`, so it currently reads 0 arguments; that is harmless only because the import is
 unresolved and cannot be called. Implementing it requires an explicit 3-argument ABI row first.
+`D3D12XboxCreateDevice` is also listed with the current generic 3-argument count, but its public
+sample signature has four arguments (adapter, creation parameters, RIID, output). That mismatch
+must be corrected before any device binding; no such binding exists today.
 
-Everything else in `xgameruntime` or `xmem` is `Unresolved` at load time rather than bound to a
-guess. Modules outside the GDK surface are `MissingModule`; a Windows module imported by mistake is
-never silently zero-filled with a different function.
+Other `xgameruntime` or `xmem` exports remain `Unresolved` at load time rather than bound to a
+guess. The resolver's `XThreadingImpl` object and task-queue lifecycle are implemented; of the
+title's twelve `xmem` imports, only `XMemVirtualAlloc` is bound. Modules outside the GDK surface are
+`MissingModule`; a Windows module imported by mistake is never silently zero-filled with a
+different function.
 
-The 494 remaining unresolved imports are listed individually by `xbox-load`; the first one reached
-is whichever the guest calls next, not a whitelist. Dynamic `GetProcAddress` exports, named events,
-contended critical sections and alertable/APC waits are explicit limitations, not success paths.
+The 458 imports unresolved in the last real-title trace are listed individually by `xbox-load`;
+`__stdio_common_vswprintf_s`, `strtok_s` and `strchr` were reached and are now implemented, while
+`XCRDAPI!DStorageGetFactory` is the measured current unresolved stop. An unresolved slot is never
+treated as a whitelist. Dynamic `GetProcAddress` exports, named events, contended critical sections
+and alertable/APC waits are explicit limitations, not success paths.
 
 ## Invariants enforced
 
@@ -116,6 +146,13 @@ stack must not decommit a neighbour that shares its 16 KiB host page.
 
 ## Remaining work
 
+- The measured next title stop is `XCRDAPI.dll!DStorageGetFactory` / no DirectStorage backend.
+  Implement a real factory only when its queue and IO semantics can be provided; do not bind a
+  dummy factory. The unresolved probe now reads the documented `(REFIID, void**)` arguments and
+  prints the decoded RIID, so the next run can establish the interface from evidence. The real
+  empty-device legacy-v0 `IGameInput` object is implemented and covered by unit and synthetic-guest
+  tests. The real title reached it before DirectStorage, but the corrected v0 build has not been
+  rerun because the external game volume became unavailable.
 - D3D12.X device objects behind the currently explicit refusal.
 - More kernel32 exports (`ExitThread`, `GetExitCodeThread`, mutexes as guest handles) and per-thread
   TEB/TLS attach callbacks for guest threads.
