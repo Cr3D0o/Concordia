@@ -1,0 +1,16 @@
+[package]
+name = "arcas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ARCAS: inspect and baseline an installed Elvora toolkit"
+
+[[bin]]
+name = "arcas"
+path = "src/main.rs"
+
+[dependencies]
+arcas-core = { path = "../arcas-core" }
+serde_json.workspace = true
