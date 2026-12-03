@@ -5,12 +5,16 @@ The short version: IAT binding alone was not execution. The dispatch layer now r
 handler per bound stub token, gives it the guest memory the instruction is running against, and
 applies the Microsoft x64 calling convention.
 
-> **Superseded startup coverage (2026-12-03 later rerun).** `docs/gta6-runtime-status.md` is
-> canonical. The current run binds **139** and leaves **448** unresolved; it passes the
-> DirectStorage factory, 32 MiB staging, `OpenFile`, real `CreateFileW`/`ReadFile` calls and
-> `strcspn`, and stops on a null virtual-method result at `0x142237320` (method `0x1440647c0` on the
-> object created at `0x140fc21c3`) after about **48.70 million** instructions (observed
-> 48,696,478–48,720,017). The 129/458 block below is retained as historical evidence.
+> **Superseded startup coverage (2026-12-03 explicit-offset rerun).**
+> `docs/gta6-runtime-status.md` is canonical. The current run binds **139** and leaves **448**
+> unresolved; it passes the DirectStorage factory, 32 MiB staging, `OpenFile`, real
+> `CreateFileW`/`ReadFile` calls and `strcspn`. The Win32 read path now honours a readable
+> `OVERLAPPED.Offset` (and preserves the file position for that read), so the guest's second 4 KiB
+> request reads offset 0 while its host position is 0x1000; the assembled RPF9 header is now
+> byte-correct (`9FPR`, header length 0x360). It still stops on a null file
+> object at `0x142237320` (method `0x140fc2490` on the object created at `0x140fc21c0`) after
+> **48.69–58.09 million** instructions; the RPF table of contents remains undecoded. The 129/458
+> block below is retained as historical evidence.
 >
 > **Historical startup coverage (2026-12-03 pre-correction rerun).** The mounted retail title
 > bound **129** imports and left **458 unresolved** across 68 modules (the latest real execution
@@ -103,11 +107,12 @@ title's twelve `xmem` imports, only `XMemVirtualAlloc` is bound. Modules outside
 different function.
 
 The 448 imports unresolved in the current real-title trace are listed individually by `xbox-load`.
-`__stdio_common_vswprintf_s`, `strtok_s`, `strchr`, the DirectStorage factory and the console file
-path are implemented; the measured current stop is the null result of guest virtual method
-`0x1440647c0` at `0x142237320`, not an unresolved import. An unresolved slot is never treated as a
-whitelist. Dynamic `GetProcAddress` exports, named events, contended critical sections and
-alertable/APC waits are explicit limitations, not success paths.
+`__stdio_common_vswprintf_s`, `strtok_s`, `strchr`, the DirectStorage factory, the console file
+path and explicit `OVERLAPPED` offsets on no-buffering reads are implemented; the measured current
+stop is the null file object produced by guest method `0x140fc2490` at `0x142237320`, not an
+unresolved import. An unresolved slot is never treated as a whitelist. Dynamic `GetProcAddress`
+exports, named events, contended critical sections and alertable/APC waits are explicit
+limitations, not success paths.
 
 ## Invariants enforced
 
@@ -148,11 +153,12 @@ stack must not decommit a neighbour that shares its 16 KiB host page.
 
 ## Remaining work
 
-- The measured next title stop is the null result of guest virtual method `0x1440647c0`, dereferenced
-  at `0x142237320`, after the DirectStorage factory, 32 MiB staging buffer, `OpenFile`, real file
-  reads and `strcspn`. The next work is the guest-side object/interface initialization after those
-  reads, not another import binding. The real empty-device legacy-v0 `IGameInput` object is
-  implemented and covered by unit and synthetic-guest tests, and the current run exercises it.
+- The measured next title stop is the null file object produced by guest method `0x140fc2490`,
+  dereferenced at `0x142237320`, after the DirectStorage factory, 32 MiB staging buffer, `OpenFile`,
+  byte-correct RPF header reads and `strcspn`. The next work is the RPF9
+  table-of-contents decryption/mount path, not another import binding. The real empty-device
+  legacy-v0 `IGameInput` object is implemented and covered by unit and synthetic-guest tests, and
+  the current run exercises it.
 - D3D12.X device objects behind the currently explicit refusal.
 - More kernel32 exports (`ExitThread`, `GetExitCodeThread`, mutexes as guest handles) and per-thread
   TEB/TLS attach callbacks for guest threads.

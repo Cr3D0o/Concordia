@@ -9,11 +9,12 @@ is not a playability claim.
 > canonical report. The current real run reports **139 bound / 448 unresolved** imports, invokes the
 > legacy v0 `GameInputCreate`/`RegisterDeviceCallback` path, obtains the DirectStorage factory,
 > allocates a real 32 MiB staging buffer, opens `G:\\appdata0.rpf` through `OpenFile` and a real
-> read-only `CreateFileW`, reads two 4 KiB blocks, and stops on a null virtual-method result at
-> `0x142237320` (method `0x1440647c0` on the object created at `0x140fc21c3`) after about **48.70
-> million** guest instructions (observed 48,696,478–48,720,017). No graphics device, frame, asset stream or
-> gameplay exists. The 129/458 and DirectStorage-stop text below is historical pre-correction
-> evidence.
+> read-only `CreateFileW`, and reads the RPF header block at explicit offset 0 after the host
+> position reached 0x1000; the assembled header is now byte-correct. It still stops on a null file
+> object at `0x142237320` (method `0x140fc2490` on the object created at `0x140fc21c0`) after
+> **48.69–58.09 million** guest instructions; the RPF table of contents remains undecoded. No
+> graphics device, frame, asset stream or gameplay exists. The 129/458 and DirectStorage-stop text
+> below is historical pre-correction evidence.
 
 ## Verdict
 
@@ -218,7 +219,7 @@ A second read-only review found four regressions that were fixed and covered by 
 cd elvora-launcher/rust
 
 cargo test -p arcane-cpu --lib          # 80 passed
-cargo test -p arcane-xbox --lib         # 176 passed
+cargo test -p arcane-xbox --lib         # 177 passed
 cargo test -p arcane-mem --lib          # 18 passed
 cargo test -p xbox-detect --lib         # 60 passed
 cargo clippy --workspace --all-targets -- -D warnings

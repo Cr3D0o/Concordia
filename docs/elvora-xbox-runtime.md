@@ -4,10 +4,11 @@
 > canonical evidence report. The current real run reports **139 bound / 448 unresolved** imports,
 > invokes the v0 `GameInputCreate` path and `RegisterDeviceCallback`, obtains the DirectStorage
 > factory, allocates a real 32 MiB staging buffer, opens `G:\\appdata0.rpf` through `OpenFile` and
-> `CreateFileW`, reads its first two 4 KiB blocks, and stops on a null virtual-method result at
-> `0x142237320` (slot-1 method `0x1440647c0` on the object created at `0x140fc21c3`) after about
-> **48.70 million** guest instructions (observed runs: 48,696,478–48,720,017). No graphics device or frame exists. The
-> 129/458 and “not rerun” text below is retained as historical pre-correction evidence.
+> `CreateFileW`, and reads the RPF header block at explicit offset 0 even though the host position
+> reached 0x1000; the header is now byte-correct. It still stops on a null file object at
+> `0x142237320` (method `0x140fc2490` on the object created at `0x140fc21c0`) after **48.69–58.09
+> million** instructions; the RPF table of contents remains undecoded. No graphics device or frame
+> exists. The 129/458 and “not rerun” text below is retained as historical pre-correction evidence.
 
 > **Historical status (2026-12-03 pre-correction rerun).** The mounted retail `game_scarlett_master.exe` maps at
 > `0x140000000`: 120,179,340 section bytes, 598,282 DIR64 relocations, **129 bound imports and
@@ -365,15 +366,15 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
 * The retail title was exercised read-only on 2026-12-03. It passes the earlier wide formatter,
   thread and precise-time startup path, `strtok_s`/`strchr`, `GameInputCreate` and v0
   `RegisterDeviceCallback`, the DirectStorage factory, the 32 MiB staging buffer, `OpenFile`, real
-  file reads and `strcspn`. It stops on a null guest virtual-method result at `0x142237320` after
-  about 48.7 million instructions. No frame was reached.
+  file reads and `strcspn`. It stops on a null file object at `0x142237320` after 48.69–58.09
+  million instructions. No frame was reached, and the RPF table of contents is still undecoded.
 
 ## What still blocks a GTA VI boot
 
-1. The next title-level blocker is the null result of guest virtual method `0x1440647c0`,
-   dereferenced at `0x142237320`, after the DirectStorage factory, staging buffer, `OpenFile`, real
-   RPF reads and `strcspn`. It is guest-side object/interface initialization, not an unresolved
-   import.
+1. The next title-level blocker is the null file object produced by guest method `0x140fc2490`,
+   dereferenced at `0x142237320`, after the DirectStorage factory, staging buffer, `OpenFile`,
+   byte-correct RPF header reads and `strcspn`. It is the RPF table-of-contents
+   decryption/mount path, not an unresolved import.
 2. 448 imports are unresolved in the current real-title run; every one is listed by
    `xbox-load`/`xbox-stages`, and no unresolved import is bound to a dummy. The full inventory is
    [`gta6-import-inventory-2026-12-03.md`](gta6-import-inventory-2026-12-03.md).

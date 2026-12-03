@@ -14,7 +14,7 @@ use arcane_cpu::{CpuError, GuestState, Interpreter, Memory};
 use arcane_mem::{GuestSpace, Protection, Region, RegionKind, SharedPage, SharedSpace, SpaceError};
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use xbox_detect::memory::{MemoryPlan, Protection as PlanProtection};
 use xbox_detect::pe;
 
@@ -28,6 +28,37 @@ pub const DEFAULT_GDK_HEAP: u64 = 8 * 1024 * 1024;
 /// startup contract requests (2 x 24 GiB). It is reserved, never committed in bulk; pages become
 /// readable and writable when the guest actually allocates a GPU resource in the range.
 const GPU_VIRTUAL_RESERVE: u64 = 48 * 1024 * 1024 * 1024;
+
+/// Optional `ARCANE_WATCH=0xADDRESS:LENGTH` write probe. It is parsed once and stays disabled
+/// unless explicitly requested, so normal execution pays only a cached `Option` check per write.
+static WATCH_RANGE: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+/// Optional `ARCANE_WATCH_MIN=0xLENGTH` probe for large guest writes. It is useful when an
+/// allocation address is not known before a run but the size of the copy that must be inspected
+/// is (for example, an archive-table read). Disabled unless explicitly requested.
+static WATCH_MIN: OnceLock<Option<usize>> = OnceLock::new();
+
+fn watch_range() -> Option<(u64, u64)> {
+    *WATCH_RANGE.get_or_init(|| {
+        let spec = std::env::var("ARCANE_WATCH").ok()?;
+        let (address, length) = spec.split_once(':')?;
+        let address = u64::from_str_radix(address.trim_start_matches("0x"), 16).ok()?;
+        let length = usize::from_str_radix(length.trim_start_matches("0x"), 16)
+            .ok()
+            .filter(|length| *length > 0)?;
+        address.checked_add(length as u64).map(|end| (address, end))
+    })
+}
+
+fn watch_min() -> Option<usize> {
+    *WATCH_MIN.get_or_init(|| {
+        let spec = std::env::var("ARCANE_WATCH_MIN").ok()?;
+        let length = match spec.strip_prefix("0x") {
+            Some(hex) => usize::from_str_radix(hex, 16).ok()?,
+            None => spec.parse().ok()?,
+        };
+        (length > 0).then_some(length)
+    })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoadOptions {
@@ -620,6 +651,21 @@ impl Memory for LoadedXbox {
 
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), CpuError> {
         let length = bytes.len();
+        if let Some((start, end)) = watch_range() {
+            let write_end = address.saturating_add(length as u64);
+            if address < end && write_end > start {
+                eprintln!(
+                    "[WATCH] write 0x{address:x} len={length} bytes={:02x?}",
+                    &bytes[..bytes.len().min(32)]
+                );
+            }
+        }
+        if watch_min().is_some_and(|minimum| length >= minimum) {
+            eprintln!(
+                "[WATCH-LARGE] write 0x{address:x} len={length} bytes={:02x?}",
+                &bytes[..bytes.len().min(64)]
+            );
+        }
         let written = self.space.with(|space| space.write(address, bytes));
         match written {
             Ok(Ok(())) => Ok(()),

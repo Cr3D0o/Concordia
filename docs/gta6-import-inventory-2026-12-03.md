@@ -12,8 +12,10 @@ the mapped title for which no host handler was registered.
   not mean the import is unused; the run simply did not get far enough to call it.
 - No unresolved import has a verified call site, invocation count, or dependency chain in this run,
   so those fields are reported as not established rather than guessed.
-- The current run stops on a null virtual-method result (`0x1440647c0`) at `0x142237320`, not on an
-  unresolved import, after about 48.7 million completed guest instructions (the exact count varies).
+- The current run stops on a null file object produced by guest method (`0x140fc2490`) at
+  `0x142237320`, not on an unresolved import, after 48.69–58.09 million completed guest instructions
+  (the exact count varies). The RPF header read is byte-correct; the table of contents at header
+  `+0x1f0` is still undecoded.
 - Categories are classification aids, not proof of startup order.
 
 ## Counts by category

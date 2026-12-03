@@ -399,9 +399,17 @@ pub(crate) struct DStorageFile {
 
 /// A real read-only Win32 file handle. Guest-visible handle values are opaque tokens into this
 /// table; no host file descriptor is ever exposed to the guest.
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
 pub(crate) struct HostFile {
     file: std::fs::File,
     offset: u64,
+    /// The title opens asset files with no-buffering and passes a local `OVERLAPPED` carrying the
+    /// archive block offset. Win32 only uses that offset for overlapped handles, but the observed
+    /// Xbox guest path relies on it for both forms. Ordinary synchronous handles keep Win32's
+    /// file-position semantics.
+    explicit_offsets: bool,
 }
 
 /// The result of one guest import call.
@@ -1439,7 +1447,14 @@ impl Gdk {
             crate::windows::set_last_error(5);
             return Ok((INVALID_HANDLE_VALUE, GdkStatus::Success));
         }
-        if disposition != 3 || flags & 0x4000_0000 != 0 {
+        if disposition != 3 {
+            crate::windows::set_last_error(87);
+            return Ok((INVALID_HANDLE_VALUE, GdkStatus::Success));
+        }
+        // This provider has no asynchronous completion machinery. Opening an overlapped handle
+        // would require real async ReadFile semantics, so refuse it rather than completing requests
+        // synchronously and pretending they were asynchronous.
+        if flags & FILE_FLAG_OVERLAPPED != 0 {
             crate::windows::set_last_error(87);
             return Ok((INVALID_HANDLE_VALUE, GdkStatus::Success));
         }
@@ -1474,7 +1489,14 @@ impl Gdk {
             crate::windows::set_last_error(8);
             return Ok((INVALID_HANDLE_VALUE, GdkStatus::Success));
         }
-        self.host_files.insert(handle, HostFile { file, offset: 0 });
+        self.host_files.insert(
+            handle,
+            HostFile {
+                file,
+                offset: 0,
+                explicit_offsets: flags & FILE_FLAG_NO_BUFFERING != 0,
+            },
+        );
         crate::windows::set_last_error(0);
         Ok((handle, GdkStatus::Success))
     }
@@ -1497,17 +1519,29 @@ impl Gdk {
             crate::windows::set_last_error(87);
             return Ok((0, GdkStatus::Success));
         }
-        // Only FILE_FLAG_OVERLAPPED handles use the OVERLAPPED offset. This provider refuses
-        // overlapped creation, so a non-null lpOverlapped on a normal handle must be ignored; the
-        // real title passes a stack pointer here and Windows never dereferences it.
         let Some(host) = self.host_files.get_mut(&handle) else {
             crate::windows::set_last_error(6);
             return Ok((0, GdkStatus::Success));
         };
-        let read_offset = host.offset;
+        // Win32 uses `OVERLAPPED.Offset` only on an explicit-offset handle, and leaves the file
+        // position unchanged for that read. The title's pack cache supplies a real local
+        // `OVERLAPPED` on the handles it opens with no-buffering; those handles carry the archive
+        // block offset there while the host position has already advanced. Ordinary synchronous
+        // handles keep the file-position path. Garbage or unreadable pointers are ignored instead
+        // of faulting or fabricating an offset.
+        let explicit_offset = if host.explicit_offsets && overlapped != 0 {
+            let mut raw = [0_u8; 8];
+            memory
+                .read(overlapped + 0x10, &mut raw)
+                .ok()
+                .map(|()| u64::from_le_bytes(raw))
+        } else {
+            None
+        };
+        let read_offset = explicit_offset.unwrap_or(host.offset);
         if trace_enabled() {
             eprintln!(
-                "[WINFILE] ReadFile offset=0x{read_offset:x} length=0x{length:x} overlapped={overlapped:x} (ignored)"
+                "[WINFILE] ReadFile offset=0x{read_offset:x} length=0x{length:x} overlapped={overlapped:x}"
             );
         }
         if host.file.seek(SeekFrom::Start(read_offset)).is_err() {
@@ -1522,7 +1556,9 @@ impl Gdk {
                 return Ok((0, GdkStatus::Success));
             }
         };
-        host.offset = host.offset.saturating_add(read as u64);
+        if explicit_offset.is_none() {
+            host.offset = host.offset.saturating_add(read as u64);
+        }
         if read != 0 {
             memory
                 .write(buffer, &bytes[..read])
@@ -2044,7 +2080,14 @@ impl Gdk {
             crate::windows::set_last_error(8);
             return (INVALID_HANDLE_VALUE, GdkStatus::Success);
         }
-        self.host_files.insert(handle, HostFile { file, offset: 0 });
+        self.host_files.insert(
+            handle,
+            HostFile {
+                file,
+                offset: 0,
+                explicit_offsets: true,
+            },
+        );
         crate::windows::set_last_error(0);
         (handle, GdkStatus::Success)
     }
@@ -5572,6 +5615,21 @@ mod tests {
             1
         );
         assert_eq!(read_u64(&image, 0x180), 3);
+        image.0[0x1c0..0x1d0].fill(0);
+        image.0[0x180..0x183].fill(0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[handle, 0x180, 3, 0x1a0, 0x1c0]
+            )
+            .expect("get-handle read")
+            .value,
+            1
+        );
+        assert_eq!(&image.0[0x180..0x183], b"RPF");
+        assert_eq!(read_u64(&image, 0x1a0) as u32, 3);
         assert!(gdk.close_host_file(handle));
         assert_eq!(
             gdk.call(&mut image, "XCRDAPI.dll", "Close", &[file])
@@ -5622,7 +5680,7 @@ mod tests {
                 &mut image,
                 "api-ms-win-core-file-l1-1-0.dll",
                 "CreateFileW",
-                &[0x100, 0x8000_0000, 1, 0, 3, 0x80, 0],
+                &[0x100, 0x8000_0000, 1, 0, 3, FILE_FLAG_NO_BUFFERING as u64, 0],
             )
             .expect("create file")
             .value;
@@ -5691,7 +5749,8 @@ mod tests {
             .value,
             1
         );
-        // A non-overlapped handle ignores lpOverlapped even when it is a non-null garbage value.
+        // An unreadable non-null lpOverlapped is ignored instead of faulting or fabricating an
+        // offset, even on the title's explicit-offset handle.
         image.0[0x180..0x183].fill(0);
         assert_eq!(
             gdk.call(
@@ -5705,6 +5764,36 @@ mod tests {
             1
         );
         assert_eq!(&image.0[0x180..0x183], b"RPF");
+        // A readable OVERLAPPED carries an explicit offset even on the title's no-buffering
+        // handles; the file position must stay where the caller left it.
+        image.0[0x1d0..0x1e0].fill(0);
+        image.0[0x180..0x183].fill(0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[handle, 0x180, 4, 0x124, 0x1c0]
+            )
+            .expect("explicit offset")
+            .value,
+            1
+        );
+        assert_eq!(&image.0[0x180..0x183], b"RPF");
+        image.0[0x180..0x183].fill(0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[handle, 0x180, 4, 0x124, 0]
+            )
+            .expect("position preserved")
+            .value,
+            1
+        );
+        assert_eq!(read_u64(&image, 0x124) as u32, 0, "explicit read moved the pointer");
+        assert_eq!(&image.0[0x180..0x183], &[0, 0, 0], "explicit read moved EOF");
         assert!(gdk.close_host_file(handle));
         assert_eq!(
             gdk.call(
@@ -5728,6 +5817,174 @@ mod tests {
             .value,
             0xffff_ffff
         );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn no_buffering_handles_use_explicit_offsets_and_overlapped_create_is_refused() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "elvora-overlapped-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("temp package");
+        std::fs::write(root.join("appdata0.rpf"), b"01234567").expect("package file");
+        let mut gdk = gdk();
+        gdk.set_game_root(root.clone());
+        let mut image = Image::new(0x400, 0x4_0000);
+        for (index, unit) in "G:\\appdata0.rpf"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .enumerate()
+        {
+            image
+                .write(0x100 + index as u64 * 2, &unit.to_le_bytes())
+                .expect("path");
+        }
+        let normal = gdk
+            .call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "CreateFileW",
+                &[0x100, 0x8000_0000, 1, 0, 3, 0x80, 0],
+            )
+            .expect("normal handle")
+            .value;
+        let explicit = gdk
+            .call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "CreateFileW",
+                &[0x100, 0x8000_0000, 1, 0, 3, FILE_FLAG_NO_BUFFERING as u64, 0],
+            )
+            .expect("explicit handle")
+            .value;
+        assert_ne!(normal, 0xffff_ffff_ffff_ffff);
+        assert_ne!(explicit, 0xffff_ffff_ffff_ffff);
+        let rejected = gdk
+            .call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "CreateFileW",
+                &[0x100, 0x8000_0000, 1, 0, 3, FILE_FLAG_OVERLAPPED as u64, 0],
+            )
+            .expect("overlapped handle")
+            .value;
+        assert_eq!(rejected, 0xffff_ffff_ffff_ffff);
+        image.0[0x180..0x184].fill(0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[normal, 0x180, 4, 0x124, 0]
+            )
+            .expect("normal first read")
+            .value,
+            1
+        );
+        assert_eq!(&image.0[0x180..0x184], b"0123");
+        image.0[0x1c0..0x1d0].fill(0);
+        image.0[0x180..0x184].fill(0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[normal, 0x180, 4, 0x124, 0x1c0]
+            )
+            .expect("normal handle must ignore the offset")
+            .value,
+            1
+        );
+        assert_eq!(&image.0[0x180..0x184], b"4567");
+        assert_eq!(read_u64(&image, 0x124) as u32, 4);
+        image.0[0x180..0x184].fill(0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[explicit, 0x180, 4, 0x124, 0x1c0]
+            )
+            .expect("explicit offset zero")
+            .value,
+            1
+        );
+        assert_eq!(&image.0[0x180..0x184], b"0123");
+        assert_eq!(read_u64(&image, 0x124) as u32, 4);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[explicit, 0x180, 4, 0x124, 0]
+            )
+            .expect("position preserved")
+            .value,
+            1
+        );
+        assert_eq!(&image.0[0x180..0x184], b"0123");
+        image.write(0x1d0, &4_u64.to_le_bytes()).expect("offset four");
+        image.0[0x180..0x184].fill(0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[explicit, 0x180, 4, 0x124, 0x1c0]
+            )
+            .expect("explicit offset four")
+            .value,
+            1
+        );
+        assert_eq!(&image.0[0x180..0x184], b"4567");
+        assert_eq!(read_u64(&image, 0x124) as u32, 4);
+        image
+            .write(0x1d0, &(1_u64 << 32).to_le_bytes())
+            .expect("offset high");
+        image.0[0x180..0x184].fill(0xaa);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[explicit, 0x180, 4, 0x124, 0x1c0]
+            )
+            .expect("offset high")
+            .value,
+            1
+        );
+        assert_eq!(read_u64(&image, 0x124) as u32, 0);
+        image.write(0x1d0, &8_u64.to_le_bytes()).expect("offset eof");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[explicit, 0x180, 4, 0x124, 0x1c0]
+            )
+            .expect("offset eof")
+            .value,
+            1
+        );
+        assert_eq!(read_u64(&image, 0x124) as u32, 0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[0xdead, 0x180, 4, 0x124, 0x1c0]
+            )
+            .expect("invalid handle")
+            .value,
+            0
+        );
+        assert!(gdk.close_host_file(normal));
+        assert!(gdk.close_host_file(explicit));
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
