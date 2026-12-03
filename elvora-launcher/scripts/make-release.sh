@@ -51,7 +51,21 @@ rm -rf "$out"
 mkdir -p "$out"
 # The updater unpacks the zip and looks for Elvora.app at its root, not inside a folder.
 ditto -c -k --sequesterRsrc --keepParent "$root/dist/Elvora.app" "$out/Elvora-macOS.zip"
-(cd "$out" && shasum -a 256 Elvora-macOS.zip > SHA256SUMS)
+archive_sha256="$(shasum -a 256 "$out/Elvora-macOS.zip" | cut -d' ' -f1)"
+commit="$(git -C "$root" rev-parse HEAD)"
+cat > "$out/BUILD-INFO" <<EOF
+version=$version
+tag=v$version
+commit=$commit
+packaged_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+rustc=$(rustc --version 2>/dev/null || echo unknown)
+swift=$(swift --version 2>/dev/null | head -n 1)
+archive=Elvora-macOS.zip
+archive_sha256=$archive_sha256
+signing_key=release-2026-11
+signature=SHA256SUMS.sig
+EOF
+(cd "$out" && shasum -a 256 Elvora-macOS.zip BUILD-INFO > SHA256SUMS)
 swift "$root/scripts/release-signing.swift" sign "$out/SHA256SUMS" "$key" > "$out/SHA256SUMS.sig"
 swift "$root/scripts/release-signing.swift" verify "$out/SHA256SUMS" "$out/SHA256SUMS.sig" "$scratch/embedded.pub"
 
@@ -63,23 +77,9 @@ identifier="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$unpacked/
 [ "$built" = "$version" ] || { echo "the zip holds Elvora $built, not $version" >&2; exit 1; }
 [ "$identifier" = "org.elvora.launcher" ] || { echo "the zip holds $identifier, not org.elvora.launcher" >&2; exit 1; }
 
-commit="$(git -C "$root" rev-parse HEAD)"
-cat > "$out/BUILD-INFO" <<EOF
-version=$version
-tag=v$version
-commit=$commit
-built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-rustc=$(rustc --version 2>/dev/null || echo unknown)
-swift=$(swift --version 2>/dev/null | head -n 1)
-archive=Elvora-macOS.zip
-archive_sha256=$(cut -d' ' -f1 "$out/SHA256SUMS")
-signing_key=release-2026-11
-signature=SHA256SUMS.sig
-EOF
-
 echo
 echo "release $version in $out"
 ls -lh "$out"
 echo
 echo "Publish it with scripts/publish-release.sh $version, or a GitHub release tagged v$version with"
-echo "these three assets: Elvora-macOS.zip  SHA256SUMS  SHA256SUMS.sig"
+echo "these four assets: Elvora-macOS.zip  SHA256SUMS  SHA256SUMS.sig  BUILD-INFO"
