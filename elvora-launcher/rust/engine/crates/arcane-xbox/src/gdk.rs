@@ -84,8 +84,7 @@ pub(crate) const OBJECT_TOKEN_BASE: u64 = 0xe1fd_0000_0000_0000;
 /// GTA VI calls the raw export and then uses v0 callback slots, so the provider must expose v0
 /// rather than silently handing it a v2 vtable.
 pub(crate) const GAMEINPUT_ID: [u8; 16] = [
-    0x7e, 0x2a, 0xbe, 0x11, 0x54, 0x42, 0x5a, 0x44, 0x9c, 0x09, 0xff, 0xc4, 0x0f, 0x00, 0x69,
-    0x18,
+    0x7e, 0x2a, 0xbe, 0x11, 0x54, 0x42, 0x5a, 0x44, 0x9c, 0x09, 0xff, 0xc4, 0x0f, 0x00, 0x69, 0x18,
 ];
 /// The documented legacy v0 `IGameInput` vtable: IUnknown's three slots, then nineteen
 /// interface methods from `include/v0/GameInput.h`. This is deliberately not the v2 table: v0
@@ -182,7 +181,9 @@ pub(crate) fn gameinput_argument_count(function: &str) -> Option<usize> {
         "StopCallback" | "CreateDispatcher" | "SetFocusPolicy" => 2,
         "CreateAggregateDevice" => 3,
         "UnregisterCallback" => 3,
-        "FindDeviceFromId" | "FindDeviceFromObject" | "FindDeviceFromPlatformHandle"
+        "FindDeviceFromId"
+        | "FindDeviceFromObject"
+        | "FindDeviceFromPlatformHandle"
         | "FindDeviceFromPlatformString" => 3,
         "EnableOemDeviceSupport" => 5,
         _ => return None,
@@ -203,8 +204,7 @@ pub const GDK_MODULES: [&str; 5] = [
 /// object; only the observed `SetStagingBufferSize` slot (vtable offset `0x40`, slot 8) is
 /// implemented. Every other factory slot is an explicit unsupported result.
 pub(crate) const DSTORAGE_FACTORY_ID: [u8; 16] = [
-    0x11, 0x9d, 0x95, 0x62, 0x5f, 0xd4, 0x84, 0x48, 0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43,
-    0xae,
+    0x11, 0x9d, 0x95, 0x62, 0x5f, 0xd4, 0x84, 0x48, 0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae,
 ];
 /// The observed factory slot has 32 available entries. Slot 8 is verified by the title's
 /// `call qword ptr [rax+0x40]`; the remaining entries have no claimed identity.
@@ -225,8 +225,7 @@ pub(crate) const DSTORAGE_TOKEN_BASE: u64 = GAMEINPUT_TOKEN_BASE + 0x10_000;
 /// `IDStorageFileX` IID requested by the title when it opens `G:\\appdata0.rpf`. The observed
 /// `OpenFile` call is factory vtable slot 4; its path argument is a UTF-16 `G:` path.
 pub(crate) const DSTORAGE_FILE_ID: [u8; 16] = [
-    0x9f, 0x4f, 0x70, 0x43, 0xc6, 0x27, 0x9f, 0x4a, 0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d,
-    0xf4,
+    0x9f, 0x4f, 0x70, 0x43, 0xc6, 0x27, 0x9f, 0x4a, 0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4,
 ];
 /// The console `IDStorageFileX` interface documents exactly two methods after `IUnknown`:
 /// `Close` then `GetHandle`. It is not the desktop `IDStorageFile` interface, which has
@@ -234,13 +233,8 @@ pub(crate) const DSTORAGE_FILE_ID: [u8; 16] = [
 /// `GetHandle` call that takes no arguments. The vtable therefore ends at slot 4.
 pub(crate) const DSTORAGE_FILE_SLOT_COUNT: usize = 5;
 pub(crate) const DSTORAGE_FILE_TOKEN_BASE: u64 = DSTORAGE_TOKEN_BASE + 0x10_000;
-pub(crate) const DSTORAGE_FILE_METHODS: [&str; DSTORAGE_FILE_SLOT_COUNT] = [
-    "QueryInterface",
-    "AddRef",
-    "Release",
-    "Close",
-    "GetHandle",
-];
+pub(crate) const DSTORAGE_FILE_METHODS: [&str; DSTORAGE_FILE_SLOT_COUNT] =
+    ["QueryInterface", "AddRef", "Release", "Close", "GetHandle"];
 
 pub(crate) fn dstorage_file_token(index: usize) -> u64 {
     DSTORAGE_FILE_TOKEN_BASE + (index as u64) * 0x10
@@ -258,7 +252,6 @@ pub(crate) fn dstorage_argument_count(function: &str) -> Option<usize> {
         "QueryInterface" => 3,
         "AddRef" | "Release" => 1,
         "Close" | "GetHandle" => 1,
-        "GetFileInformation" => 2,
         "SetStagingBufferSize" => 2,
         // Unknown factory slots are observed with all Microsoft x64 argument slots so the next
         // real-title run can identify the interface instead of guessing its signature.
@@ -402,10 +395,6 @@ struct GameInputCallback {
 pub(crate) struct DStorageFile {
     file: Option<std::fs::File>,
     refs: u32,
-    size: u64,
-    modified: Option<std::time::SystemTime>,
-    volume_serial: u32,
-    file_index: u64,
 }
 
 /// A real read-only Win32 file handle. Guest-visible handle values are opaque tokens into this
@@ -647,7 +636,9 @@ impl Gdk {
             dstorage_staging: None,
             dstorage_files: HashMap::new(),
             host_files: HashMap::new(),
-            next_host_file_handle: 0x1000,
+            // File handles occupy their own high namespace. Thread runtime event/semaphore handles
+            // start at 0x1000, so sharing that base would let CloseHandle close the wrong object.
+            next_host_file_handle: 0x7100_0000_0000,
             game_root: None,
             time_sensitive_threads: HashSet::new(),
             current_task_queue: 0,
@@ -869,14 +860,13 @@ impl Gdk {
             }
         }
         let windows = crate::windows::call(memory, &module, function, arguments)?;
-        let (value, status) =
-            match windows {
-                Some(call) => call,
-                None => {
-                    if trace_enabled() {
-                        eprintln!("[GDKNONE] module={} function={}", module, function);
-                    }
-                    match (module.as_str(), function) {
+        let (value, status) = match windows {
+            Some(call) => call,
+            None => {
+                if trace_enabled() {
+                    eprintln!("[GDKNONE] module={} function={}", module, function);
+                }
+                match (module.as_str(), function) {
                 (_, "__p__commode") => self.crt_global(memory, true)?,
                 (_, "__p__fmode") => self.crt_global(memory, false)?,
                 (_, "_register_onexit_function") => self.register_onexit(arguments),
@@ -1057,8 +1047,8 @@ impl Gdk {
                     GdkStatus::NotImplemented("export is not in the Elvora GDK table"),
                 ),
             }
-                }
-            };
+            }
+        };
         self.push_call(module, function.to_owned(), status);
         Ok(GdkCall { value, status })
     }
@@ -1299,8 +1289,7 @@ impl Gdk {
         memory
             .write(storage + 8, &0_u32.to_le_bytes())
             .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
-        let page = (16 + vtable_bytes)
-            .saturating_add(ALLOCATION_GRANULARITY - 1)
+        let page = (16 + vtable_bytes).saturating_add(ALLOCATION_GRANULARITY - 1)
             & !(ALLOCATION_GRANULARITY - 1);
         self.internal_allocations.push((storage, page));
         self.threading_object = Some(storage);
@@ -1471,7 +1460,11 @@ impl Gdk {
                 return Ok((INVALID_HANDLE_VALUE, GdkStatus::Success));
             }
         };
-        if !file.metadata().map(|metadata| metadata.is_file()).unwrap_or(false) {
+        if !file
+            .metadata()
+            .map(|metadata| metadata.is_file())
+            .unwrap_or(false)
+        {
             crate::windows::set_last_error(5);
             return Ok((INVALID_HANDLE_VALUE, GdkStatus::Success));
         }
@@ -1481,10 +1474,7 @@ impl Gdk {
             crate::windows::set_last_error(8);
             return Ok((INVALID_HANDLE_VALUE, GdkStatus::Success));
         }
-        self.host_files.insert(
-            handle,
-            HostFile { file, offset: 0 },
-        );
+        self.host_files.insert(handle, HostFile { file, offset: 0 });
         crate::windows::set_last_error(0);
         Ok((handle, GdkStatus::Success))
     }
@@ -1583,13 +1573,13 @@ impl Gdk {
         let high_pointer = arguments.get(1).copied().unwrap_or(0);
         let Some(host) = self.host_files.get(&handle) else {
             crate::windows::set_last_error(6);
-            return Ok((0, GdkStatus::Success));
+            return Ok((0xffff_ffff, GdkStatus::Success));
         };
         let size = match host.file.metadata() {
             Ok(metadata) => metadata.len(),
             Err(_) => {
                 crate::windows::set_last_error(29);
-                return Ok((0, GdkStatus::Success));
+                return Ok((0xffff_ffff, GdkStatus::Success));
             }
         };
         if high_pointer != 0 {
@@ -1623,10 +1613,10 @@ impl Gdk {
             }
         };
         let filetime = |time: Option<std::time::SystemTime>| -> u64 {
-            let Ok(duration) = time
-                .unwrap_or(std::time::UNIX_EPOCH)
-                .duration_since(std::time::UNIX_EPOCH)
-            else {
+            let Some(time) = time else {
+                return 0;
+            };
+            let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH) else {
                 return 0;
             };
             duration
@@ -1789,8 +1779,7 @@ impl Gdk {
         // Publish the object pointer before committing the singleton, matching GameInput: an
         // invalid out pointer must not leave a reusable object with an untracked reference.
         write_pointer(memory, out, storage)?;
-        let page = (16 + vtable_bytes)
-            .saturating_add(ALLOCATION_GRANULARITY - 1)
+        let page = (16 + vtable_bytes).saturating_add(ALLOCATION_GRANULARITY - 1)
             & !(ALLOCATION_GRANULARITY - 1);
         self.internal_allocations.push((storage, page));
         self.dstorage_object = Some(storage);
@@ -1928,13 +1917,10 @@ impl Gdk {
                 return Ok((E_FAIL, GdkStatus::Success));
             }
         };
-        #[cfg(unix)]
-        let (volume_serial, file_index) = {
-            use std::os::unix::fs::MetadataExt;
-            (metadata.dev() as u32, metadata.ino())
-        };
-        #[cfg(not(unix))]
-        let (volume_serial, file_index) = (0_u32, 0_u64);
+        if !metadata.is_file() {
+            write_pointer(memory, out, 0)?;
+            return Ok((0x8007_0005, GdkStatus::Success));
+        }
         let vtable_bytes = (DSTORAGE_FILE_SLOT_COUNT as u64) * 8;
         let (storage, status) = self.virtual_alloc(memory, &[0, 16 + vtable_bytes])?;
         if !status.is_success() {
@@ -1955,8 +1941,7 @@ impl Gdk {
             .write(storage + 8, &0_u32.to_le_bytes())
             .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
         write_pointer(memory, out, storage)?;
-        let page = (16 + vtable_bytes)
-            .saturating_add(ALLOCATION_GRANULARITY - 1)
+        let page = (16 + vtable_bytes).saturating_add(ALLOCATION_GRANULARITY - 1)
             & !(ALLOCATION_GRANULARITY - 1);
         self.internal_allocations.push((storage, page));
         self.dstorage_files.insert(
@@ -1964,10 +1949,6 @@ impl Gdk {
             DStorageFile {
                 file: Some(file),
                 refs: 1,
-                size: metadata.len(),
-                modified: metadata.modified().ok(),
-                volume_serial,
-                file_index,
             },
         );
         Ok((0, GdkStatus::Success))
@@ -2038,52 +2019,34 @@ impl Gdk {
         }
     }
 
-    fn dstorage_file_information(
-        &mut self,
-        memory: &mut dyn Memory,
-        arguments: &[u64],
-    ) -> Result<(u64, GdkStatus), GdkError> {
-        const E_FAIL: u64 = 0x8000_4005;
+    /// `IDStorageFileX::GetHandle` returns a real Win32 handle opened with read access, as the
+    /// console header documents. The handle is a duplicate of the host descriptor registered in
+    /// the same opaque-handle table used by `CreateFileW`; `CloseHandle` therefore owns its
+    /// lifetime and Win32 reads on it work without exposing a host descriptor to the guest.
+    fn dstorage_file_get_handle(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        const INVALID_HANDLE_VALUE: u64 = 0xffff_ffff_ffff_ffff;
         let this = arguments.first().copied().unwrap_or(0);
-        let out = arguments.get(1).copied().unwrap_or(0);
-        if out == 0 {
-            return Ok((E_POINTER, GdkStatus::Success));
-        }
-        let Some(file) = self.dstorage_files.get(&this) else {
-            return Ok((E_INVALIDARG, GdkStatus::Success));
+        let file = match self
+            .dstorage_files
+            .get(&this)
+            .and_then(|file| file.file.as_ref())
+            .and_then(|file| file.try_clone().ok())
+        {
+            Some(file) => file,
+            None => {
+                crate::windows::set_last_error(6);
+                return (INVALID_HANDLE_VALUE, GdkStatus::Success);
+            }
         };
-        if file.file.is_none() {
-            return Ok((E_FAIL, GdkStatus::Success));
+        let handle = self.next_host_file_handle;
+        self.next_host_file_handle = self.next_host_file_handle.saturating_add(0x10);
+        if self.next_host_file_handle == 0 || self.next_host_file_handle == INVALID_HANDLE_VALUE {
+            crate::windows::set_last_error(8);
+            return (INVALID_HANDLE_VALUE, GdkStatus::Success);
         }
-        let filetime = |time: Option<std::time::SystemTime>| -> u64 {
-            let Ok(duration) = time
-                .unwrap_or(std::time::UNIX_EPOCH)
-                .duration_since(std::time::UNIX_EPOCH)
-            else {
-                return 0;
-            };
-            duration
-                .as_secs()
-                .saturating_add(11_644_473_600)
-                .saturating_mul(10_000_000)
-                .saturating_add(u64::from(duration.subsec_nanos() / 100))
-        };
-        let mut info = [0_u8; 52];
-        info[0..4].copy_from_slice(&0x80_u32.to_le_bytes());
-        let modified = filetime(file.modified);
-        info[4..12].copy_from_slice(&modified.to_le_bytes());
-        info[12..20].copy_from_slice(&modified.to_le_bytes());
-        info[20..28].copy_from_slice(&modified.to_le_bytes());
-        info[28..32].copy_from_slice(&file.volume_serial.to_le_bytes());
-        info[32..36].copy_from_slice(&((file.size >> 32) as u32).to_le_bytes());
-        info[36..40].copy_from_slice(&(file.size as u32).to_le_bytes());
-        info[40..44].copy_from_slice(&1_u32.to_le_bytes());
-        info[44..48].copy_from_slice(&((file.file_index >> 32) as u32).to_le_bytes());
-        info[48..52].copy_from_slice(&(file.file_index as u32).to_le_bytes());
-        memory
-            .write(out, &info)
-            .map_err(|_| GdkError::GuestMemory(out, info.len()))?;
-        Ok((0, GdkStatus::Success))
+        self.host_files.insert(handle, HostFile { file, offset: 0 });
+        crate::windows::set_last_error(0);
+        (handle, GdkStatus::Success)
     }
 
     fn gameinput_call(
@@ -2104,7 +2067,10 @@ impl Gdk {
                 if self.gameinput_pointer(arguments).is_none() {
                     (E_INVALIDARG, GdkStatus::Success)
                 } else {
-                    (self.gameinput_epoch.elapsed().as_micros() as u64, GdkStatus::Success)
+                    (
+                        self.gameinput_epoch.elapsed().as_micros() as u64,
+                        GdkStatus::Success,
+                    )
                 }
             }
             "GetCurrentReading" | "GetNextReading" | "GetPreviousReading" => {
@@ -2112,7 +2078,11 @@ impl Gdk {
                     (E_INVALIDARG, GdkStatus::Success)
                 } else {
                     let out = arguments
-                        .get(if function == "GetCurrentReading" { 3 } else { 4 })
+                        .get(if function == "GetCurrentReading" {
+                            3
+                        } else {
+                            4
+                        })
                         .copied()
                         .unwrap_or(0);
                     let reference = arguments.get(1).copied().unwrap_or(0);
@@ -2137,11 +2107,14 @@ impl Gdk {
                     (E_NOTIMPL, GdkStatus::Success)
                 }
             }
-            "FindDeviceFromId" | "FindDeviceFromObject"
-            | "FindDeviceFromPlatformHandle" | "FindDeviceFromPlatformString" => {
+            "FindDeviceFromId"
+            | "FindDeviceFromObject"
+            | "FindDeviceFromPlatformHandle"
+            | "FindDeviceFromPlatformString" => {
                 let lookup = arguments.get(1).copied().unwrap_or(0);
                 if self.gameinput_pointer(arguments).is_none() || lookup == 0 {
-                    if let Some(pointer) = arguments.get(2).copied().filter(|pointer| *pointer != 0) {
+                    if let Some(pointer) = arguments.get(2).copied().filter(|pointer| *pointer != 0)
+                    {
                         write_pointer(memory, pointer, 0)?;
                     }
                     (E_INVALIDARG, GdkStatus::Success)
@@ -2188,7 +2161,10 @@ impl Gdk {
             "EnableOemDeviceSupport" => {
                 // A void configuration call. There is no OEM device transport on the host, so
                 // this provider does not pretend the feature was enabled.
-                (0, GdkStatus::NotSupported("OEM GameInput devices are not modelled"))
+                (
+                    0,
+                    GdkStatus::NotSupported("OEM GameInput devices are not modelled"),
+                )
             }
             "SetFocusPolicy" => {
                 if self.gameinput_pointer(arguments).is_none() {
@@ -2258,8 +2234,7 @@ impl Gdk {
         write_pointer(memory, out, storage)?;
         // The object is runtime-owned, exactly like the XThreading object: the title may not pass
         // its storage to `XMemVirtualFree` and have the vtable reused underneath it.
-        let page = (16 + vtable_bytes)
-            .saturating_add(ALLOCATION_GRANULARITY - 1)
+        let page = (16 + vtable_bytes).saturating_add(ALLOCATION_GRANULARITY - 1)
             & !(ALLOCATION_GRANULARITY - 1);
         self.internal_allocations.push((storage, page));
         // The service object is process-lifetime, like the XThreading object. `Release` records
@@ -2313,9 +2288,7 @@ impl Gdk {
         }
         // GameInputEnumerationKind is 0, 1 or 2. With an empty device set, even blocking
         // enumeration has no work to wait for, so registration completes synchronously.
-        if function == "RegisterDeviceCallback"
-            && arguments.get(4).copied().unwrap_or(0) > 2
-        {
+        if function == "RegisterDeviceCallback" && arguments.get(4).copied().unwrap_or(0) > 2 {
             if out != 0 {
                 write_pointer(memory, out, 0)?;
             }
@@ -2556,9 +2529,7 @@ impl Gdk {
         if work_mode == 3 || completion_mode == 3 {
             return Ok((
                 0,
-                GdkStatus::NotSupported(
-                    "the Immediate task-queue dispatch mode is not modelled",
-                ),
+                GdkStatus::NotSupported("the Immediate task-queue dispatch mode is not modelled"),
             ));
         }
         let queue = self.next_task_queue_handle;
@@ -2687,9 +2658,7 @@ impl Gdk {
         if callback != 0 {
             return (
                 0,
-                GdkStatus::NotSupported(
-                    "a task-queue termination callback cannot be dispatched",
-                ),
+                GdkStatus::NotSupported("a task-queue termination callback cannot be dispatched"),
             );
         }
         state.terminated = true;
@@ -2915,10 +2884,8 @@ impl Gdk {
             bytes.push(0);
             bytes
         };
-        let (pointer, status) = self.virtual_alloc(
-            memory,
-            &[0, bytes.len() as u64, 0x3000, 0x04],
-        )?;
+        let (pointer, status) =
+            self.virtual_alloc(memory, &[0, bytes.len() as u64, 0x3000, 0x04])?;
         if !status.is_success() {
             return Err(GdkError::GuestMemory(0, bytes.len()));
         }
@@ -2936,7 +2903,12 @@ impl Gdk {
     /// Acquires an SRW lock in exclusive or shared mode. A conflicting holder would block on
     /// Windows; this runtime cannot suspend a guest thread, so the blocking form reports that
     /// instead of pretending the lock was granted. The try form correctly returns FALSE.
-    fn acquire_srw_lock(&mut self, arguments: &[u64], exclusive: bool, try_only: bool) -> (u64, GdkStatus) {
+    fn acquire_srw_lock(
+        &mut self,
+        arguments: &[u64],
+        exclusive: bool,
+        try_only: bool,
+    ) -> (u64, GdkStatus) {
         let pointer = arguments.first().copied().unwrap_or(0);
         if pointer == 0 {
             return (0, GdkStatus::InvalidParameter);
@@ -3102,7 +3074,11 @@ impl Gdk {
         let array = base + array_offset;
         write_pointer(memory, array, base)?;
         for index in 0..arguments.len() {
-            write_pointer(memory, array + (index as u64 + 1) * 8, base + layout[index + 1])?;
+            write_pointer(
+                memory,
+                array + (index as u64 + 1) * 8,
+                base + layout[index + 1],
+            )?;
         }
         write_pointer(memory, array + (arguments.len() as u64 + 1) * 8, 0)?;
         let cell = base + cell_offset;
@@ -3112,9 +3088,7 @@ impl Gdk {
         memory
             .write(argc, &count.to_le_bytes())
             .map_err(|_| GdkError::GuestMemory(argc, 4))?;
-        let page = total
-            .saturating_add(ALLOCATION_GRANULARITY - 1)
-            & !(ALLOCATION_GRANULARITY - 1);
+        let page = total.saturating_add(ALLOCATION_GRANULARITY - 1) & !(ALLOCATION_GRANULARITY - 1);
         self.internal_allocations.push((base, page));
         self.argv_cell = Some(cell);
         self.argc_cell = Some(argc);
@@ -3160,10 +3134,7 @@ impl Gdk {
             .read(pointer, &mut block)
             .map_err(|_| GdkError::GuestMemory(pointer, 32))?;
         let count = u32::from_le_bytes(block[4..8].try_into().expect("count field"));
-        if block[..4] != [0; 4]
-            || block[8..] != [0; 24]
-            || !matches!(count, 3 | 4)
-        {
+        if block[..4] != [0; 4] || block[8..] != [0; 24] || !matches!(count, 3 | 4) {
             return Ok((E_INVALIDARG, GdkStatus::Success));
         }
         if let Some(existing) = self.virtual_memory_config {
@@ -3352,10 +3323,7 @@ impl Gdk {
             .copied()
         {
             if trace_enabled() {
-                eprintln!(
-                    "[DYNAMIC] {}!{} -> token 0x{:x}",
-                    module_name, name, token
-                );
+                eprintln!("[DYNAMIC] {}!{} -> token 0x{:x}", module_name, name, token);
             }
             crate::windows::set_last_error(0);
             return Ok((token, GdkStatus::Success));
@@ -3628,8 +3596,7 @@ impl Gdk {
         if self.allocations.len() >= MAX_ALLOCATION_RECORDS {
             if let Some(index) = self.allocations.iter().position(|entry| entry.freed) {
                 self.allocations.remove(index);
-                self.allocation_history_dropped =
-                    self.allocation_history_dropped.saturating_add(1);
+                self.allocation_history_dropped = self.allocation_history_dropped.saturating_add(1);
             }
         }
         self.allocations.push(allocation);
@@ -3806,9 +3773,7 @@ impl Gdk {
         {
             return (
                 0,
-                GdkStatus::NotSupported(
-                    "runtime-owned guest memory cannot be freed by the title",
-                ),
+                GdkStatus::NotSupported("runtime-owned guest memory cannot be freed by the title"),
             );
         }
         let Some(offset) = address.checked_sub(self.heap_base) else {
@@ -4060,10 +4025,7 @@ fn program_name(command_line: &str) -> &str {
     if let Some(quoted) = trimmed.strip_prefix('"') {
         return quoted.split('"').next().unwrap_or("");
     }
-    trimmed
-        .split_ascii_whitespace()
-        .next()
-        .unwrap_or(trimmed)
+    trimmed.split_ascii_whitespace().next().unwrap_or(trimmed)
 }
 
 fn write_c_string(memory: &mut dyn Memory, pointer: u64, text: &str) -> Result<(), GdkError> {
@@ -4094,7 +4056,14 @@ pub(crate) fn guid_text(guid: &[u8; 16]) -> String {
         u32::from_le_bytes([guid[0], guid[1], guid[2], guid[3]]),
         u16::from_le_bytes([guid[4], guid[5]]),
         u16::from_le_bytes([guid[6], guid[7]]),
-        guid[8], guid[9], guid[10], guid[11], guid[12], guid[13], guid[14], guid[15]
+        guid[8],
+        guid[9],
+        guid[10],
+        guid[11],
+        guid[12],
+        guid[13],
+        guid[14],
+        guid[15]
     )
 }
 
@@ -4257,7 +4226,12 @@ mod tests {
         assert_eq!(&image.0[0x150..0x150 + 16], &wide("C:\\Game")[..]);
 
         let call = gdk
-            .call(&mut image, module, "GetModuleFileNameW", &[0x1234, 0x150, 32])
+            .call(
+                &mut image,
+                module,
+                "GetModuleFileNameW",
+                &[0x1234, 0x150, 32],
+            )
             .expect("unknown module");
         assert_eq!(call.value, 0, "no other module is loaded");
     }
@@ -4316,7 +4290,10 @@ mod tests {
         assert!(call.status.is_success());
         let mut buffer = [0_u8; 32];
         image.read(call.value, &mut buffer).expect("read");
-        let end = buffer.iter().position(|byte| *byte == 0).expect("terminator");
+        let end = buffer
+            .iter()
+            .position(|byte| *byte == 0)
+            .expect("terminator");
         assert_eq!(&buffer[..end], b"-windowed -novsync");
 
         gdk.set_command_line("C:\\Games\\Game.exe");
@@ -4600,10 +4577,7 @@ mod tests {
                 .expect("call");
         }
         assert_eq!(gdk.calls().len(), MAX_CALL_RECORDS);
-        assert_eq!(
-            gdk.calls_dropped(),
-            (CALLS - MAX_CALL_RECORDS) as u64
-        );
+        assert_eq!(gdk.calls_dropped(), (CALLS - MAX_CALL_RECORDS) as u64);
 
         for _ in 0..ALLOCATIONS {
             let allocated = gdk
@@ -4616,7 +4590,12 @@ mod tests {
                 .expect("alloc");
             assert!(allocated.status.is_success());
             let freed = gdk
-                .call(&mut image, "xmem", "XMemVirtualFree", &[allocated.value, 0, 0])
+                .call(
+                    &mut image,
+                    "xmem",
+                    "XMemVirtualFree",
+                    &[allocated.value, 0, 0],
+                )
                 .expect("free");
             assert!(freed.status.is_success());
         }
@@ -4930,7 +4909,10 @@ mod tests {
             )
             .expect("timestamp");
         assert_eq!(timestamp.status, GdkStatus::Success);
-        assert_ne!(timestamp.value, 0, "monotonic host microseconds are reported");
+        assert_ne!(
+            timestamp.value, 0,
+            "monotonic host microseconds are reported"
+        );
         let reading = gdk
             .call(
                 &mut image,
@@ -4940,7 +4922,11 @@ mod tests {
             )
             .expect("reading");
         assert_eq!(reading.value, 0x838a_0003, "READING_NOT_FOUND");
-        assert_eq!(read_u64(&image, 0x160), 0, "no synthetic reading is written");
+        assert_eq!(
+            read_u64(&image, 0x160),
+            0,
+            "no synthetic reading is written"
+        );
         assert_eq!(
             gdk.call(
                 &mut image,
@@ -5008,7 +4994,11 @@ mod tests {
             )
             .expect("null device id");
         assert_eq!(invalid_device.value, 0x8007_0057, "E_INVALIDARG");
-        assert_eq!(read_u64(&image, 0x180), 0, "the failed lookup clears the out pointer");
+        assert_eq!(
+            read_u64(&image, 0x180),
+            0,
+            "the failed lookup clears the out pointer"
+        );
         let device = gdk
             .call(
                 &mut image,
@@ -5061,16 +5051,18 @@ mod tests {
             "a failed dispatcher creation clears the out pointer"
         );
         let freed = gdk
-            .call(
-                &mut image,
-                "xmem",
-                "XMemVirtualFree",
-                &[object, 0, 0],
-            )
+            .call(&mut image, "xmem", "XMemVirtualFree", &[object, 0, 0])
             .expect("free attempt");
-        assert_eq!(freed.value, 0, "the title cannot free runtime-owned storage");
+        assert_eq!(
+            freed.value, 0,
+            "the title cannot free runtime-owned storage"
+        );
         assert!(matches!(freed.status, GdkStatus::NotSupported(_)));
-        assert_eq!(read_u64(&image, object), vtable, "the vtable survives the free attempt");
+        assert_eq!(
+            read_u64(&image, object),
+            vtable,
+            "the vtable survives the free attempt"
+        );
         // The legacy v0 registration slots are real registrations even though the device set is
         // empty: no callback can fire, but the token is unique and can be unregistered.
         for (function, callback_index, out_index) in [
@@ -5338,14 +5330,9 @@ mod tests {
             E_INVALIDARG
         );
         assert_eq!(
-            gdk.call(
-                &mut image,
-                "XCRDAPI.dll",
-                "DStorageUnsupported",
-                &[object]
-            )
-            .expect("unverified slot")
-            .value,
+            gdk.call(&mut image, "XCRDAPI.dll", "DStorageUnsupported", &[object])
+                .expect("unverified slot")
+                .value,
             0x8000_4001,
             "an unverified factory slot is E_NOTIMPL"
         );
@@ -5376,25 +5363,15 @@ mod tests {
             .write(0x120, &DSTORAGE_FACTORY_ID)
             .expect("factory iid");
         assert_eq!(
-            gdk.call(
-                &mut image,
-                "XCRDAPI.dll",
-                "DStorageGetFactory",
-                &[0x120, 0]
-            )
-            .expect("null out")
-            .value,
+            gdk.call(&mut image, "XCRDAPI.dll", "DStorageGetFactory", &[0x120, 0])
+                .expect("null out")
+                .value,
             E_POINTER
         );
         assert_eq!(
-            gdk.call(
-                &mut image,
-                "XCRDAPI.dll",
-                "DStorageGetFactory",
-                &[0, 0x100]
-            )
-            .expect("null iid")
-            .value,
+            gdk.call(&mut image, "XCRDAPI.dll", "DStorageGetFactory", &[0, 0x100])
+                .expect("null iid")
+                .value,
             E_INVALIDARG
         );
         assert_eq!(read_u64(&image, 0x100), 0);
@@ -5485,7 +5462,7 @@ mod tests {
     }
 
     #[test]
-    fn dstorage_open_file_returns_real_file_information() {
+    fn dstorage_open_file_returns_a_real_handle() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -5522,9 +5499,7 @@ mod tests {
                 .write(0x200 + index as u64 * 2, &unit.to_le_bytes())
                 .expect("path");
         }
-        image
-            .write(0x140, &DSTORAGE_FILE_ID)
-            .expect("file iid");
+        image.write(0x140, &DSTORAGE_FILE_ID).expect("file iid");
         let opened = gdk
             .call(
                 &mut image,
@@ -5536,20 +5511,68 @@ mod tests {
         assert_eq!(opened.value, 0, "real package file opens");
         let file = read_u64(&image, 0x108);
         assert_ne!(file, 0);
+        let file_vtable = read_u64(&image, file);
+        assert_eq!(
+            read_u64(&image, file_vtable + 3 * 8),
+            dstorage_file_token(3),
+            "Close is the documented slot 3"
+        );
+        assert_eq!(
+            read_u64(&image, file_vtable + 4 * 8),
+            dstorage_file_token(4),
+            "GetHandle is the documented slot 4"
+        );
         assert_eq!(
             gdk.call(
                 &mut image,
                 "XCRDAPI.dll",
-                "GetFileInformation",
-                &[file, 0x180]
+                "OpenFile",
+                &[0, 0x200, 0x140, 0x118]
             )
-            .expect("file information")
+            .expect("invalid factory open")
             .value,
-            0
+            E_INVALIDARG
         );
-        assert_eq!(&image.0[0x180..0x184], &0x80_u32.to_le_bytes());
-        assert_eq!(&image.0[0x1a4..0x1a8], &3_u32.to_le_bytes());
-        assert_eq!(&image.0[0x1a8..0x1ac], &1_u32.to_le_bytes());
+        std::fs::create_dir(root.join("dir.rpf")).expect("package directory");
+        for (index, unit) in "G:\\dir.rpf"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .enumerate()
+        {
+            image
+                .write(0x300 + index as u64 * 2, &unit.to_le_bytes())
+                .expect("directory path");
+        }
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "XCRDAPI.dll",
+                "OpenFile",
+                &[factory, 0x300, 0x140, 0x118]
+            )
+            .expect("directory open")
+            .value,
+            0x8007_0005
+        );
+        assert_eq!(read_u64(&image, 0x118), 0);
+        let handle = gdk
+            .call(&mut image, "XCRDAPI.dll", "GetHandle", &[file])
+            .expect("get handle")
+            .value;
+        assert_ne!(handle, 0xffff_ffff_ffff_ffff);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "GetFileSizeEx",
+                &[handle, 0x180]
+            )
+            .expect("size from get-handle")
+            .value,
+            1
+        );
+        assert_eq!(read_u64(&image, 0x180), 3);
+        assert!(gdk.close_host_file(handle));
         assert_eq!(
             gdk.call(&mut image, "XCRDAPI.dll", "Close", &[file])
                 .expect("close")
@@ -5557,15 +5580,10 @@ mod tests {
             0
         );
         assert_eq!(
-            gdk.call(
-                &mut image,
-                "XCRDAPI.dll",
-                "GetFileInformation",
-                &[file, 0x180]
-            )
-            .expect("closed information")
-            .value,
-            0x8000_4005
+            gdk.call(&mut image, "XCRDAPI.dll", "GetHandle", &[file])
+                .expect("closed handle")
+                .value,
+            0xffff_ffff_ffff_ffff
         );
         assert_eq!(
             gdk.call(&mut image, "XCRDAPI.dll", "Release", &[file])
@@ -5583,10 +5601,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "elvora-win32-file-{}-{stamp}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("elvora-win32-file-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&root).expect("temp package");
         std::fs::write(root.join("appdata0.rpf"), b"RPF").expect("package file");
         let mut gdk = gdk();
@@ -5611,6 +5627,22 @@ mod tests {
             .expect("create file")
             .value;
         assert_ne!(handle, 0xffff_ffff_ffff_ffff);
+        image
+            .write(0x1a0, &0x1122_3344_5566_7788_u64.to_le_bytes())
+            .expect("sentinel");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "GetFileSize",
+                &[handle, 0x1a0]
+            )
+            .expect("classic size")
+            .value,
+            3
+        );
+        assert_eq!(&image.0[0x1a0..0x1a4], &[0, 0, 0, 0]);
+        assert_eq!(&image.0[0x1a4..0x1a8], &[0x44, 0x33, 0x22, 0x11]);
         assert_eq!(
             gdk.call(
                 &mut image,
@@ -5623,6 +5655,18 @@ mod tests {
             1
         );
         assert_eq!(read_u64(&image, 0x120), 3);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "GetFileTime",
+                &[handle, 0x1b0, 0x1b8, 0x1c0]
+            )
+            .expect("file time")
+            .value,
+            1
+        );
+        assert_ne!(read_u64(&image, 0x1c0), 0, "modified FILETIME is present");
         assert_eq!(
             gdk.call(
                 &mut image,
@@ -5647,6 +5691,20 @@ mod tests {
             .value,
             1
         );
+        // A non-overlapped handle ignores lpOverlapped even when it is a non-null garbage value.
+        image.0[0x180..0x183].fill(0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "ReadFile",
+                &[handle, 0x180, 4, 0x124, 0xdead_beef]
+            )
+            .expect("ignored overlapped")
+            .value,
+            1
+        );
+        assert_eq!(&image.0[0x180..0x183], b"RPF");
         assert!(gdk.close_host_file(handle));
         assert_eq!(
             gdk.call(
@@ -5658,6 +5716,17 @@ mod tests {
             .expect("closed read")
             .value,
             0
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "api-ms-win-core-file-l1-1-0.dll",
+                "GetFileSize",
+                &[handle, 0]
+            )
+            .expect("closed classic size")
+            .value,
+            0xffff_ffff
         );
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
@@ -5767,13 +5836,8 @@ mod tests {
     fn query_api_impl_returns_a_real_threading_object_and_refuses_unknown_classes() {
         let mut gdk = gdk();
         let mut image = Image::new(0x400, 0x4_0000);
-        gdk.call(
-            &mut image,
-            "xgameruntime.dll",
-            "InitializeApiImpl",
-            &[1, 2],
-        )
-        .expect("initialize");
+        gdk.call(&mut image, "xgameruntime.dll", "InitializeApiImpl", &[1, 2])
+            .expect("initialize");
         image.write(0x100, &XTHREADING_ID).expect("class");
         image.write(0x120, &XTHREADING_ID).expect("interface");
         let call = gdk
@@ -6010,15 +6074,18 @@ mod tests {
     #[test]
     fn ex2_options_accept_default_configuration_and_refuse_inline_or_file() {
         let mut image = Image::new(0x400, 0x4_0000);
-        let write_options = |image: &mut Image, pointer: u64, unknown: u32, inline: u32, config: u64| {
-            image.write(pointer, &unknown.to_le_bytes()).expect("unknown");
-            image
-                .write(pointer + 4, &inline.to_le_bytes())
-                .expect("inline");
-            image
-                .write(pointer + 8, &config.to_le_bytes())
-                .expect("config");
-        };
+        let write_options =
+            |image: &mut Image, pointer: u64, unknown: u32, inline: u32, config: u64| {
+                image
+                    .write(pointer, &unknown.to_le_bytes())
+                    .expect("unknown");
+                image
+                    .write(pointer + 4, &inline.to_le_bytes())
+                    .expect("inline");
+                image
+                    .write(pointer + 8, &config.to_le_bytes())
+                    .expect("config");
+            };
         // The default record (unknown=1, non-inline, null config) is accepted.
         let mut default = gdk();
         write_options(&mut image, 0x100, 1, 0, 0);
@@ -6120,21 +6187,11 @@ mod tests {
         let second = read_u64(&image, 0x1A0);
         assert_ne!(first, second, "the retired object is not handed out again");
         let stale = gdk
-            .call(
-                &mut image,
-                "xgameruntime",
-                "AddRef",
-                &[first],
-            )
+            .call(&mut image, "xgameruntime", "AddRef", &[first])
             .expect("stale addref");
         assert_eq!(stale.value, E_INVALIDARG);
         let live = gdk
-            .call(
-                &mut image,
-                "xgameruntime",
-                "AddRef",
-                &[second],
-            )
+            .call(&mut image, "xgameruntime", "AddRef", &[second])
             .expect("live addref");
         assert_eq!(live.value, 2);
     }
@@ -6161,13 +6218,8 @@ mod tests {
         .expect("set current");
         gdk.call(&mut image, "xgameruntime", "UninitializeApiImpl", &[])
             .expect("uninitialize");
-        gdk.call(
-            &mut image,
-            "xgameruntime",
-            "InitializeApiImpl",
-            &[1, 2],
-        )
-        .expect("reinitialize");
+        gdk.call(&mut image, "xgameruntime", "InitializeApiImpl", &[1, 2])
+            .expect("reinitialize");
         image.write(0x100, &XTHREADING_ID).expect("class");
         image.write(0x120, &XTHREADING_ID).expect("interface");
         gdk.call(
@@ -6418,7 +6470,11 @@ mod tests {
             &[object, duplicate, 1, 0x1A0],
         )
         .expect("duplicate completion port");
-        assert_eq!(read_u64(&image, 0x180), work_port, "one work port per queue");
+        assert_eq!(
+            read_u64(&image, 0x180),
+            work_port,
+            "one work port per queue"
+        );
         assert_eq!(
             read_u64(&image, 0x1A0),
             completion_port,
@@ -6455,13 +6511,8 @@ mod tests {
     fn thread_and_task_queue_com_accessors_read_their_arguments_not_this() {
         let mut gdk = gdk();
         let mut image = Image::new(0x400, 0x4_0000);
-        gdk.call(
-            &mut image,
-            "xgameruntime",
-            "InitializeApiImpl",
-            &[1, 2],
-        )
-        .expect("initialize");
+        gdk.call(&mut image, "xgameruntime", "InitializeApiImpl", &[1, 2])
+            .expect("initialize");
         image.write(0x100, &XTHREADING_ID).expect("class");
         image.write(0x120, &XTHREADING_ID).expect("interface");
         gdk.call(
@@ -6644,13 +6695,8 @@ mod tests {
     fn the_title_cannot_free_the_runtime_threading_object() {
         let mut gdk = gdk();
         let mut image = Image::new(0x400, 0x4_0000);
-        gdk.call(
-            &mut image,
-            "xgameruntime.dll",
-            "InitializeApiImpl",
-            &[1, 2],
-        )
-        .expect("initialize");
+        gdk.call(&mut image, "xgameruntime.dll", "InitializeApiImpl", &[1, 2])
+            .expect("initialize");
         image.write(0x100, &XTHREADING_ID).expect("class");
         image.write(0x120, &XTHREADING_ID).expect("interface");
         gdk.call(
@@ -6719,9 +6765,7 @@ mod tests {
         image.read(argc.value, &mut count).expect("argc value");
         assert_eq!(u32::from_le_bytes(count), 1);
         let mut terminator = [0xAA_u8; 8];
-        image
-            .read(array + 8, &mut terminator)
-            .expect("terminator");
+        image.read(array + 8, &mut terminator).expect("terminator");
         assert_eq!(u64::from_le_bytes(terminator), 0);
     }
 

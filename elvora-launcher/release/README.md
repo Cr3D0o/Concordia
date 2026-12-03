@@ -1,9 +1,9 @@
 # Releases
 
-Elvora updates come from this repository's GitHub releases. A release carries three files:
-`Elvora-macOS.zip`, `SHA256SUMS` and `SHA256SUMS.sig`. The launcher checks the Ed25519
-signature against the keys in `../Sources/ElvoraCore/ReleaseKeys.swift` before it installs
-anything.
+Elvora updates come from this repository's GitHub releases. A release carries four files:
+`Elvora-macOS.zip`, `SHA256SUMS`, `SHA256SUMS.sig` and `BUILD-INFO`. The launcher checks the
+Ed25519 signature against the keys in `../Sources/ElvoraCore/ReleaseKeys.swift` before it installs
+anything; `BUILD-INFO` records the commit and archive digest and is covered by `SHA256SUMS`.
 
 ## Publishing
 
@@ -27,11 +27,11 @@ scripts/publish-release.sh 0.1.2
 `publish-release.sh` requires HEAD to be pushed to `origin/main` and refuses tracked
 uncommitted changes or untracked files under `Sources/`, `Tests/`, `scripts/` or `release/`
 (other untracked files only warn). It builds and signs the app, checks that the embedded keys
-match `release-signing.pub`, creates tag `v0.1.2` on the current commit, uploads the three
+match `release-signing.pub`, creates tag `v0.1.2` on the current commit, uploads the four
 assets and marks the release latest. Add `--notes notes.md` to replace the default release
 notes.
 
-Without `gh`, `scripts/make-release.sh 0.1.2` builds the same three files in
+Without `gh`, `scripts/make-release.sh 0.1.2` builds the same four files in
 `dist/releases/0.1.2/` for uploading by hand.
 
 ## The signing key

@@ -244,12 +244,11 @@ fn parse<S: Read + Seek>(reader: &mut BinaryReader<S>) -> Result<Option<Parsed>,
                         && import.0 - section.virtual_address < section.raw_size
                 })
                 .map(|section| {
-                    u64::from(section.raw_size)
-                        - u64::from(import.0 - section.virtual_address)
+                    u64::from(section.raw_size) - u64::from(import.0 - section.virtual_address)
                 })
                 .unwrap_or(0);
-            let limit = (u64::from(import.1).min(section_left) / 20)
-                .min(MAX_DESCRIPTORS as u64) as usize;
+            let limit =
+                (u64::from(import.1).min(section_left) / 20).min(MAX_DESCRIPTORS as u64) as usize;
             let mut terminated = false;
             for _ in 0..limit {
                 if !reader.contains(at, 20) {
@@ -434,6 +433,13 @@ pub fn functions<S: Read + Seek>(
     Ok(Some(modules))
 }
 
+/// Reads an image from bytes that are already in memory. This avoids opening and reading the
+/// same executable twice when the loader has already loaded the file for mapping.
+pub fn read_bytes(bytes: &[u8]) -> Result<Option<Image>, ReadError> {
+    let mut reader = BinaryReader::new(std::io::Cursor::new(bytes))?;
+    read(&mut reader)
+}
+
 /// Opens `path` read-only and reads its image. `Ok(None)` when it is not a PE image.
 pub fn read_path(path: &std::path::Path) -> Result<Option<Image>, ReadError> {
     let mut reader = BinaryReader::open(path)?;
@@ -519,6 +525,17 @@ pub(crate) mod tests {
     fn functions_of(bytes: &[u8]) -> Vec<ModuleFunctions> {
         let mut reader = BinaryReader::new(Cursor::new(bytes.to_vec())).unwrap();
         functions(&mut reader).unwrap().unwrap()
+    }
+
+    #[test]
+    fn public_read_bytes_parses_an_in_memory_image() {
+        let bytes = synthetic_pe(&["kernel32.dll"]);
+        let image = super::read_bytes(&bytes)
+            .expect("parse")
+            .expect("a PE image");
+        assert!(image.is_x86_64());
+        assert_eq!(image.entry_rva, 0x1000);
+        assert_eq!(image.imports, ["kernel32.dll"]);
     }
 
     #[test]

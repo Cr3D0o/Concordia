@@ -9,8 +9,9 @@ is not a playability claim.
 > canonical report. The current real run reports **139 bound / 448 unresolved** imports, invokes the
 > legacy v0 `GameInputCreate`/`RegisterDeviceCallback` path, obtains the DirectStorage factory,
 > allocates a real 32 MiB staging buffer, opens `G:\\appdata0.rpf` through `OpenFile` and a real
-> read-only `CreateFileW`, reads two 4 KiB blocks, and stops on a null COM-style object at
-> `0x142237320` after **48,706,413** guest instructions in the latest run. No graphics device, frame, asset stream or
+> read-only `CreateFileW`, reads two 4 KiB blocks, and stops on a null virtual-method result at
+> `0x142237320` (method `0x1440647c0` on the object created at `0x140fc21c3`) after about **48.70
+> million** guest instructions (observed 48,696,478–48,720,017). No graphics device, frame, asset stream or
 > gameplay exists. The 129/458 and DirectStorage-stop text below is historical pre-correction
 > evidence.
 
@@ -216,15 +217,20 @@ A second read-only review found four regressions that were fixed and covered by 
 ```sh
 cd elvora-launcher/rust
 
-cargo test -p arcane-cpu --lib          # 77 passed
-cargo test -p arcane-xbox --lib         # 160 passed
-cargo test -p arcane-mem --lib          # 16 passed
-cargo test -p xbox-detect --lib         # 59 passed
+cargo test -p arcane-cpu --lib          # 80 passed
+cargo test -p arcane-xbox --lib         # 176 passed
+cargo test -p arcane-mem --lib          # 18 passed
+cargo test -p xbox-detect --lib         # 60 passed
 cargo clippy --workspace --all-targets -- -D warnings
 
 cargo run -q -p arcane -- xbox-stages "/Volumes/T7 Shield/PS5/GTA6"
 
-cargo run -q -p arcane -- xbox-load \
+cargo build --release -p arcane
+/usr/bin/time -p target/release/arcane xbox-load \
+  "/Volumes/T7 Shield/PS5/GTA6/game_scarlett_master.exe" \
+  --probe-unresolved --execute 1000000
+
+/usr/bin/time -p target/release/arcane xbox-load \
   "/Volumes/T7 Shield/PS5/GTA6/game_scarlett_master.exe" \
   --probe-unresolved --execute 100000000
 ```

@@ -204,7 +204,11 @@ fn parse_dump_spec(spec: &str) -> Result<(u64, usize), String> {
 
 /// Prints a bounded guest range after a run. The dump is read-only and exists so a diagnostic
 /// stop can be inspected without changing the guest or adding title-specific probes.
-fn render_guest_dump(loaded: &arcane_xbox::loader::LoadedXbox, address: u64, length: usize) -> String {
+fn render_guest_dump(
+    loaded: &arcane_xbox::loader::LoadedXbox,
+    address: u64,
+    length: usize,
+) -> String {
     let mut out = format!(
         "dump: 0x{address:x} {length} byte(s) in {}\n",
         loaded.describe_guest_address(address)
@@ -279,9 +283,8 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                     eprintln!("ARCANE: --trace-range needs START:END");
                     return ExitCode::from(2);
                 };
-                let parse = |value: &str| {
-                    u64::from_str_radix(value.trim_start_matches("0x"), 16).ok()
-                };
+                let parse =
+                    |value: &str| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok();
                 let (Some(start), Some(end)) = (parse(start_text), parse(end_text)) else {
                     eprintln!("ARCANE: --trace-range bounds are hexadecimal");
                     return ExitCode::from(2);
@@ -689,7 +692,7 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
     );
     let package = scan_package(image_path.parent().unwrap_or(Path::new(".")));
     println!(
-        "I ASSET: NOT RUN — {} RPF package(s), {} PE file(s) discovered read-only{}; streaming is a separate pipeline",
+        "I ASSET: PARTIAL — {} RPF package(s), {} PE file(s) discovered read-only{}; read-only package-file opens/reads are implemented and tested, but this static command opens no archive and no RPF decoder/stream exists",
         package.rpf,
         package.pe,
         if package.truncated {
@@ -1093,8 +1096,7 @@ mod package_scan_tests {
         std::fs::write(versioned.join("data.rpf"), b"RPF").expect("rpf");
         std::fs::write(versioned.join("._data.rpf"), b"sidecar").expect("sidecar");
         std::fs::write(versioned.join("support.dll"), b"PE").expect("dll");
-        std::fs::write(versioned.join("nested").join("extra.rpf"), b"RPF")
-            .expect("nested rpf");
+        std::fs::write(versioned.join("nested").join("extra.rpf"), b"RPF").expect("nested rpf");
         std::fs::write(versioned.join("notes.txt"), b"ignored").expect("text");
 
         let scan = scan_package(&root);

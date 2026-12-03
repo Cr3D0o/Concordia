@@ -395,21 +395,16 @@ pub fn call(
             GdkStatus::Success,
         ),
         "GetTickCount64" => (epoch().elapsed().as_millis() as u64, GdkStatus::Success),
-        "GetUserDefaultGeoName" => write_wide_name(
-            memory,
-            argument(arguments, 0),
-            argument(arguments, 1),
-            "US",
-        )?,
+        "GetUserDefaultGeoName" => {
+            write_wide_name(memory, argument(arguments, 0), argument(arguments, 1), "US")?
+        }
         "GetUserDefaultLocaleName" => write_wide_name(
             memory,
             argument(arguments, 0),
             argument(arguments, 1),
             "en-US",
         )?,
-        "GetUserDefaultUILanguage" | "GetSystemDefaultUILanguage" => {
-            (0x0409, GdkStatus::Success)
-        }
+        "GetUserDefaultUILanguage" | "GetSystemDefaultUILanguage" => (0x0409, GdkStatus::Success),
         "GetUserDefaultLCID" | "GetSystemDefaultLCID" | "GetThreadLocale" => {
             (0x0409, GdkStatus::Success)
         }
@@ -565,12 +560,14 @@ pub fn call(
             Some(argument(arguments, 2)),
             true,
         )?,
-        "__stdio_common_vsprintf" => {
-            (stdio_common_vsprintf(memory, arguments)?, GdkStatus::Success)
-        }
-        "__stdio_common_vswprintf_s" => {
-            (stdio_common_vswprintf_s(memory, arguments)?, GdkStatus::Success)
-        }
+        "__stdio_common_vsprintf" => (
+            stdio_common_vsprintf(memory, arguments)?,
+            GdkStatus::Success,
+        ),
+        "__stdio_common_vswprintf_s" => (
+            stdio_common_vswprintf_s(memory, arguments)?,
+            GdkStatus::Success,
+        ),
         "_time64" => {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -589,10 +586,12 @@ pub fn call(
                 .duration_since(UNIX_EPOCH)
                 .map(|duration| duration.subsec_nanos() ^ duration.as_secs() as u32)
                 .unwrap_or(0);
-            let mixed = nanos
-                ^ std::process::id().rotate_left(13)
-                ^ (arguments.as_ptr() as usize as u32);
-            (u64::from(mixed.wrapping_mul(0x9e37_79b9)), GdkStatus::Success)
+            let mixed =
+                nanos ^ std::process::id().rotate_left(13) ^ (arguments.as_ptr() as usize as u32);
+            (
+                u64::from(mixed.wrapping_mul(0x9e37_79b9)),
+                GdkStatus::Success,
+            )
         }
         "IsProcessorFeaturePresent" => {
             // Report only the instruction-set features this interpreter implements. The x64
@@ -608,7 +607,8 @@ pub fn call(
             // Store the guest's function pointer and return the previous one. The runtime does
             // not invoke an invalid-parameter handler yet; callers that only register one (the
             // current title does) get the documented replacement semantics without a fake call.
-            let previous = INVALID_PARAMETER_HANDLER.swap(argument(arguments, 0), Ordering::Relaxed);
+            let previous =
+                INVALID_PARAMETER_HANDLER.swap(argument(arguments, 0), Ordering::Relaxed);
             (previous, GdkStatus::Success)
         }
         "_set_purecall_handler" => {
@@ -695,7 +695,10 @@ fn write_wide_name(
     memory
         .write(pointer, &bytes)
         .map_err(|_| GdkError::GuestMemory(pointer, bytes.len()))?;
-    Ok((u64::try_from(bytes.len() / 2).unwrap_or(0), GdkStatus::Success))
+    Ok((
+        u64::try_from(bytes.len() / 2).unwrap_or(0),
+        GdkStatus::Success,
+    ))
 }
 
 fn write_system_time(memory: &mut dyn Memory, pointer: u64) -> Result<(u64, GdkStatus), GdkError> {
@@ -783,10 +786,7 @@ fn write_u32(
 /// error instead of formatting host data. Legacy and internal options-0 destinations stop the
 /// format engine once the buffer is full, so conversions past the truncation point neither read
 /// their arguments nor store through `%n`.
-fn stdio_common_vsprintf(
-    memory: &mut dyn Memory,
-    arguments: &[u64],
-) -> Result<u64, GdkError> {
+fn stdio_common_vsprintf(memory: &mut dyn Memory, arguments: &[u64]) -> Result<u64, GdkError> {
     let buffer = argument(arguments, 1);
     let capacity = argument(arguments, 2) as usize;
     let format_pointer = argument(arguments, 3);
@@ -1075,12 +1075,8 @@ fn stdio_common_vsprintf(
             b'e' | b'E' => {
                 let raw = read_guest_argument(memory, &mut argument_pointer)?;
                 let value = f64::from_bits(raw);
-                text = format_exponent(
-                    value,
-                    precision.unwrap_or(6),
-                    conversion == b'E',
-                    alternate,
-                );
+                text =
+                    format_exponent(value, precision.unwrap_or(6), conversion == b'E', alternate);
                 if plus && value >= 0.0 {
                     text.insert(0, '+');
                 }
@@ -1088,12 +1084,7 @@ fn stdio_common_vsprintf(
             b'g' | b'G' => {
                 let raw = read_guest_argument(memory, &mut argument_pointer)?;
                 let value = f64::from_bits(raw);
-                text = format_general(
-                    value,
-                    precision.unwrap_or(6),
-                    conversion == b'G',
-                    alternate,
-                );
+                text = format_general(value, precision.unwrap_or(6), conversion == b'G', alternate);
                 if plus && value >= 0.0 {
                     text.insert(0, '+');
                 }
@@ -1262,10 +1253,7 @@ fn stdio_common_vsprintf(
 /// specifiers are not modeled. The secure CRT disables `%n` by default and rejects invalid format
 /// characters. Unlike `_vsnwprintf_s`, a secure destination is never truncated: the call reports -1
 /// and leaves an empty string instead.
-fn stdio_common_vswprintf_s(
-    memory: &mut dyn Memory,
-    arguments: &[u64],
-) -> Result<u64, GdkError> {
+fn stdio_common_vswprintf_s(memory: &mut dyn Memory, arguments: &[u64]) -> Result<u64, GdkError> {
     let options = argument(arguments, 0);
     // Option bit 5 selects C99 round-to-nearest-even; UCRT's legacy default rounds a
     // discarded half away from zero. Only the C locale is modeled (locale argument 4 is unused).
@@ -1421,7 +1409,11 @@ fn stdio_common_vswprintf_s(
             0x63 | 0x43 => {
                 let raw = read_guest_argument(memory, &mut argument_pointer)?;
                 let wide = conversion == u16::from(b'c') && length != 1 && length != 3;
-                text.push(if wide { raw as u16 } else { u16::from(raw as u8) });
+                text.push(if wide {
+                    raw as u16
+                } else {
+                    u16::from(raw as u8)
+                });
             }
             0x73 | 0x53 => {
                 let pointer = read_guest_argument(memory, &mut argument_pointer)?;
@@ -1560,8 +1552,12 @@ fn stdio_common_vswprintf_s(
                 if let Some(rendered) = format_nonfinite(value, conversion == 0x45, plus, space) {
                     text = rendered.encode_utf16().collect();
                 } else {
-                    let rendered =
-                        format_exponent(value, precision.unwrap_or(6), conversion == 0x45, alternate);
+                    let rendered = format_exponent(
+                        value,
+                        precision.unwrap_or(6),
+                        conversion == 0x45,
+                        alternate,
+                    );
                     text = rendered.encode_utf16().collect();
                     append_float_sign(&mut text, value, plus, space);
                 }
@@ -1572,8 +1568,12 @@ fn stdio_common_vswprintf_s(
                 if let Some(rendered) = format_nonfinite(value, conversion == 0x47, plus, space) {
                     text = rendered.encode_utf16().collect();
                 } else {
-                    let rendered =
-                        format_general(value, precision.unwrap_or(6), conversion == 0x47, alternate);
+                    let rendered = format_general(
+                        value,
+                        precision.unwrap_or(6),
+                        conversion == 0x47,
+                        alternate,
+                    );
                     text = rendered.encode_utf16().collect();
                     append_float_sign(&mut text, value, plus, space);
                 }
@@ -1584,14 +1584,13 @@ fn stdio_common_vswprintf_s(
                 if let Some(rendered) = format_nonfinite(value, conversion == 0x41, plus, space) {
                     text = rendered.encode_utf16().collect();
                 } else {
-                    let rendered =
-                        format_hex_float(
-                            value,
-                            precision.unwrap_or(13),
-                            conversion == 0x41,
-                            alternate,
-                            standard_rounding,
-                        );
+                    let rendered = format_hex_float(
+                        value,
+                        precision.unwrap_or(13),
+                        conversion == 0x41,
+                        alternate,
+                        standard_rounding,
+                    );
                     text = rendered.encode_utf16().collect();
                     append_float_sign(&mut text, value, plus, space);
                 }
@@ -1637,7 +1636,12 @@ fn stdio_common_vswprintf_s(
             } else {
                 let integer = matches!(conversion, 0x64 | 0x69 | 0x75 | 0x6f | 0x78 | 0x58);
                 let pointer = conversion == 0x70;
-                let numeric = integer || pointer || matches!(conversion, 0x66 | 0x46 | 0x65 | 0x45 | 0x67 | 0x47 | 0x61 | 0x41);
+                let numeric = integer
+                    || pointer
+                    || matches!(
+                        conversion,
+                        0x66 | 0x46 | 0x65 | 0x45 | 0x67 | 0x47 | 0x61 | 0x41
+                    );
                 // For integer conversions a specified precision disables zero padding; for
                 // floating-point conversions the zero flag still applies. UCRT forces `%p`
                 // to pointer-width precision, which disables the zero flag, and strings and
@@ -1875,11 +1879,7 @@ fn read_guest_argument(memory: &dyn Memory, pointer: &mut u64) -> Result<u64, Gd
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn read_guest_string(
-    memory: &dyn Memory,
-    pointer: u64,
-    limit: usize,
-) -> Result<Vec<u8>, GdkError> {
+fn read_guest_string(memory: &dyn Memory, pointer: u64, limit: usize) -> Result<Vec<u8>, GdkError> {
     let mut output = Vec::new();
     let mut offset = 0_u64;
     while output.len() < limit {
@@ -1931,11 +1931,7 @@ fn narrow_to_utf16(code_page: u32, strict: bool, bytes: &[u8]) -> Result<Vec<u16
     Ok(text.encode_utf16().collect())
 }
 
-fn utf16_to_narrow(
-    code_page: u32,
-    strict: bool,
-    units: &[u16],
-) -> Result<(Vec<u8>, bool), bool> {
+fn utf16_to_narrow(code_page: u32, strict: bool, units: &[u16]) -> Result<(Vec<u8>, bool), bool> {
     let mut replaced = false;
     let text = match String::from_utf16(units) {
         Ok(text) => text,
@@ -1979,11 +1975,7 @@ fn utf16_to_narrow(
     }
 }
 
-fn read_narrow_input(
-    memory: &dyn Memory,
-    pointer: u64,
-    count: i32,
-) -> Result<Vec<u8>, GdkError> {
+fn read_narrow_input(memory: &dyn Memory, pointer: u64, count: i32) -> Result<Vec<u8>, GdkError> {
     if pointer == 0 {
         return Err(GdkError::GuestMemory(pointer, 1));
     }
@@ -2425,11 +2417,7 @@ fn strlen(memory: &dyn Memory, pointer: u64) -> Result<(u64, GdkStatus), GdkErro
     ))
 }
 
-fn strcspn(
-    memory: &dyn Memory,
-    text: u64,
-    reject: u64,
-) -> Result<(u64, GdkStatus), GdkError> {
+fn strcspn(memory: &dyn Memory, text: u64, reject: u64) -> Result<(u64, GdkStatus), GdkError> {
     if text == 0 || reject == 0 {
         return Ok((0, GdkStatus::InvalidParameter));
     }
@@ -2799,8 +2787,7 @@ mod tests {
     fn wide_char_to_multi_byte_converts_utf16_and_reports_defaults() {
         let mut memory = Buffer(vec![0; 0x100]);
         for (index, unit) in [b'h' as u16, 0x00e9, 0].into_iter().enumerate() {
-            memory.0[0x40 + index * 2..0x42 + index * 2]
-                .copy_from_slice(&unit.to_le_bytes());
+            memory.0[0x40 + index * 2..0x42 + index * 2].copy_from_slice(&unit.to_le_bytes());
         }
         let (required, status) = call(
             &mut memory,
@@ -2834,7 +2821,14 @@ mod tests {
             &mut memory,
             "api-ms-win-core-string-l1-1-0.dll",
             "MultiByteToWideChar",
-            &[65001, MB_ERR_INVALID_CHARS as u64, 0x20, u32::MAX as u64, 0, 0],
+            &[
+                65001,
+                MB_ERR_INVALID_CHARS as u64,
+                0x20,
+                u32::MAX as u64,
+                0,
+                0,
+            ],
         )
         .expect("call")
         .expect("implemented");
@@ -2848,7 +2842,10 @@ mod tests {
         )
         .expect("call")
         .expect("implemented");
-        assert_eq!(lossy, 3, "replacement character, a, and NUL in UTF-16 units");
+        assert_eq!(
+            lossy, 3,
+            "replacement character, a, and NUL in UTF-16 units"
+        );
     }
 
     #[test]
@@ -2894,7 +2891,6 @@ mod tests {
         assert_eq!(locale, 6);
         assert_eq!(&memory.0[0x10..0x1c], b"e\0n\0-\0U\0S\0\0\0");
     }
-
 
     #[test]
     fn file_time_has_the_windows_epoch_and_resolution() {
@@ -3019,14 +3015,9 @@ mod tests {
         .expect("missing")
         .expect("implemented");
         assert_eq!(missing, 0, "an absent character reports NULL");
-        let (terminator, _) = call(
-            &mut memory,
-            "VCRUNTIME140.dll",
-            "strchr",
-            &[0x10, 0],
-        )
-        .expect("terminator")
-        .expect("implemented");
+        let (terminator, _) = call(&mut memory, "VCRUNTIME140.dll", "strchr", &[0x10, 0])
+            .expect("terminator")
+            .expect("implemented");
         assert_eq!(terminator, 0x12, "the NUL terminator is a valid match");
     }
 
@@ -3188,20 +3179,14 @@ mod tests {
 
     fn sprintf(format: &str, arguments: &[u64]) -> String {
         let mut memory = Buffer(vec![0_u8; 0x4000]);
-        memory
-            .write(0x10, format.as_bytes())
-            .expect("format fits");
+        memory.write(0x10, format.as_bytes()).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
         for (index, value) in arguments.iter().enumerate() {
             memory
                 .write(0x200 + index as u64 * 8, &value.to_le_bytes())
                 .expect("argument fits");
         }
-        stdio_common_vsprintf(
-            &mut memory,
-            &[0, 0x1000, 0x1000, 0x10, 0, 0x200],
-        )
-        .expect("printf");
+        stdio_common_vsprintf(&mut memory, &[0, 0x1000, 0x1000, 0x10, 0, 0x200]).expect("printf");
         let end = memory.0[0x1000..]
             .iter()
             .position(|byte| *byte == 0)
@@ -3245,10 +3230,8 @@ mod tests {
                 .write(0x400 + index as u64 * 8, &value.to_le_bytes())
                 .expect("argument fits");
         }
-        let written = stdio_common_vswprintf_s(
-            &mut memory,
-            &[0, 0x10000, capacity as u64, 0x10, 0, 0x400],
-        )?;
+        let written =
+            stdio_common_vswprintf_s(&mut memory, &[0, 0x10000, capacity as u64, 0x10, 0, 0x400])?;
         Ok((written, read_wide(&memory, 0x10000)))
     }
 
@@ -3257,28 +3240,32 @@ mod tests {
         let format = "hi %s %d".encode_utf16().collect::<Vec<_>>();
         let mut memory = Buffer(vec![0_u8; 0x40000]);
         write_wide(&mut memory, 0x10, &format);
-        write_wide(&mut memory, 0x900, &"wörld😀".encode_utf16().collect::<Vec<_>>());
-        memory.write(0x400, &0x900_u64.to_le_bytes()).expect("pointer");
-        memory.write(0x408, &42_u64.to_le_bytes()).expect("value");
-        let written = stdio_common_vswprintf_s(
+        write_wide(
             &mut memory,
-            &[0, 0x10000, 0x8000, 0x10, 0, 0x400],
-        )
-        .expect("wide printf");
+            0x900,
+            &"wörld😀".encode_utf16().collect::<Vec<_>>(),
+        );
+        memory
+            .write(0x400, &0x900_u64.to_le_bytes())
+            .expect("pointer");
+        memory.write(0x408, &42_u64.to_le_bytes()).expect("value");
+        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0x10000, 0x8000, 0x10, 0, 0x400])
+            .expect("wide printf");
         assert_eq!(
             written,
             13,
             "actual output: {:?}",
             String::from_utf16_lossy(&read_wide(&memory, 0x10000))
         );
-        assert_eq!(String::from_utf16_lossy(&read_wide(&memory, 0x10000)), "hi wörld😀 42");
+        assert_eq!(
+            String::from_utf16_lossy(&read_wide(&memory, 0x10000)),
+            "hi wörld😀 42"
+        );
     }
 
     #[test]
     fn wide_printf_distinguishes_wide_and_narrow_string_and_char_conversions() {
-        let format = "%hs %S %ls %c%hc%lc"
-            .encode_utf16()
-            .collect::<Vec<_>>();
+        let format = "%hs %S %ls %c%hc%lc".encode_utf16().collect::<Vec<_>>();
         let mut memory = Buffer(vec![0_u8; 0x40000]);
         write_wide(&mut memory, 0x10, &format);
         memory.write(0x900, b"ab\0").expect("narrow string");
@@ -3292,13 +3279,13 @@ mod tests {
                 .write(0x400 + index as u64 * 8, &value.to_le_bytes())
                 .expect("argument");
         }
-        let written = stdio_common_vswprintf_s(
-            &mut memory,
-            &[0, 0x10000, 0x8000, 0x10, 0, 0x400],
-        )
-        .expect("wide strings and chars");
+        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0x10000, 0x8000, 0x10, 0, 0x400])
+            .expect("wide strings and chars");
         assert_eq!(written, 12);
-        assert_eq!(String::from_utf16_lossy(&read_wide(&memory, 0x10000)), "ab cd ef ☺A☻");
+        assert_eq!(
+            String::from_utf16_lossy(&read_wide(&memory, 0x10000)),
+            "ab cd ef ☺A☻"
+        );
     }
 
     #[test]
@@ -3309,17 +3296,18 @@ mod tests {
         let args = [0x900_u64, 42, 42, 42, 42];
         let mut memory = Buffer(vec![0_u8; 0x40000]);
         write_wide(&mut memory, 0x10, &format);
-        write_wide(&mut memory, 0x900, &"abcde".encode_utf16().collect::<Vec<_>>());
+        write_wide(
+            &mut memory,
+            0x900,
+            &"abcde".encode_utf16().collect::<Vec<_>>(),
+        );
         for (index, value) in args.iter().enumerate() {
             memory
                 .write(0x400 + index as u64 * 8, &value.to_le_bytes())
                 .expect("argument");
         }
-        let written = stdio_common_vswprintf_s(
-            &mut memory,
-            &[0, 0x10000, 0x8000, 0x10, 0, 0x400],
-        )
-        .expect("padded fields");
+        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0x10000, 0x8000, 0x10, 0, 0x400])
+            .expect("padded fields");
         assert_eq!(written, 30);
         assert_eq!(
             String::from_utf16_lossy(&read_wide(&memory, 0x10000)),
@@ -3353,9 +3341,7 @@ mod tests {
         let args = [pointer; 6];
         let (written, units) = wide_call(&format, &args, 0x400).expect("pointer forms");
         let digits = "0000000141d8e4f5";
-        let expected = format!(
-            "{digits}|    {digits}|{digits}    |{digits}|{digits}|    {digits}"
-        );
+        let expected = format!("{digits}|    {digits}|{digits}    |{digits}|{digits}|    {digits}");
         assert_eq!(written, expected.encode_utf16().count() as u64);
         assert_eq!(String::from_utf16_lossy(&units), expected);
     }
@@ -3391,8 +3377,7 @@ mod tests {
             f64::from_bits(1).to_bits(),
         ];
         let (written, units) = wide_call(&format, &args, 0x200).expect("hex float edges");
-        let expected =
-            "0x0.0000000000000p+0|0x2p+0|0x2.p+0|0x0.0000000000001p-1022";
+        let expected = "0x0.0000000000000p+0|0x2p+0|0x2.p+0|0x0.0000000000001p-1022";
         assert_eq!(written, expected.encode_utf16().count() as u64);
         assert_eq!(String::from_utf16_lossy(&units), expected);
     }
@@ -3404,13 +3389,14 @@ mod tests {
         let mut memory = Buffer(vec![0_u8; 0x40000]);
         write_wide(&mut memory, 0x10, &format);
         write_wide(&mut memory, 0x900, &string);
-        memory.write(0x400, &0x900_u64.to_le_bytes()).expect("pointer");
-        memory.write(0x408, &0x900_u64.to_le_bytes()).expect("pointer");
-        let written = stdio_common_vswprintf_s(
-            &mut memory,
-            &[0, 0x10000, 0x100, 0x10, 0, 0x400],
-        )
-        .expect("wide precision");
+        memory
+            .write(0x400, &0x900_u64.to_le_bytes())
+            .expect("pointer");
+        memory
+            .write(0x408, &0x900_u64.to_le_bytes())
+            .expect("pointer");
+        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0x10000, 0x100, 0x10, 0, 0x400])
+            .expect("wide precision");
         assert_eq!(written, 4);
         assert_eq!(
             read_wide(&memory, 0x10000),
@@ -3424,12 +3410,11 @@ mod tests {
         let mut memory = Buffer(vec![0_u8; 0x40000]);
         write_wide(&mut memory, 0x10, &format);
         memory.write(0x900, &[0xE9, 0]).expect("narrow byte");
-        memory.write(0x400, &0x900_u64.to_le_bytes()).expect("pointer");
-        let written = stdio_common_vswprintf_s(
-            &mut memory,
-            &[0, 0x10000, 0x100, 0x10, 0, 0x400],
-        )
-        .expect("narrow string");
+        memory
+            .write(0x400, &0x900_u64.to_le_bytes())
+            .expect("pointer");
+        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0x10000, 0x100, 0x10, 0, 0x400])
+            .expect("narrow string");
         assert_eq!(written, 1);
         assert_eq!(read_wide(&memory, 0x10000), vec![0x00E9]);
     }
@@ -3473,9 +3458,7 @@ mod tests {
 
     #[test]
     fn wide_printf_uses_c_style_exponents_and_general_format() {
-        let format = "%e|%E|%g|%G|%g"
-            .encode_utf16()
-            .collect::<Vec<_>>();
+        let format = "%e|%E|%g|%G|%g".encode_utf16().collect::<Vec<_>>();
         let args = [
             1234.5_f64.to_bits(),
             1234.5_f64.to_bits(),
@@ -3496,12 +3479,11 @@ mod tests {
         let format = "ab%n".encode_utf16().collect::<Vec<_>>();
         let mut memory = Buffer(vec![0_u8; 0x40000]);
         write_wide(&mut memory, 0x10, &format);
-        memory.write(0x400, &0x900_u64.to_le_bytes()).expect("pointer");
-        let written = stdio_common_vswprintf_s(
-            &mut memory,
-            &[0, 0x10000, 0x8000, 0x10, 0, 0x400],
-        )
-        .expect("percent n");
+        memory
+            .write(0x400, &0x900_u64.to_le_bytes())
+            .expect("pointer");
+        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0x10000, 0x8000, 0x10, 0, 0x400])
+            .expect("percent n");
         assert_eq!(written, u64::from(u32::MAX));
         assert_eq!(
             memory.0[0x10000..0x10002],
@@ -3527,8 +3509,8 @@ mod tests {
         assert_eq!(String::from_utf16_lossy(&units), "abc");
 
         let mut memory = Buffer(vec![0_u8; 0x400]);
-        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0, 1, 0x10, 0, 0x200])
-            .expect("null buffer");
+        let written =
+            stdio_common_vswprintf_s(&mut memory, &[0, 0, 1, 0x10, 0, 0x200]).expect("null buffer");
         assert_eq!(written, u64::from(u32::MAX));
         let written = stdio_common_vswprintf_s(&mut memory, &[0, 0x100, 1, 0, 0, 0x200])
             .expect("null format");
@@ -3539,21 +3521,19 @@ mod tests {
 
         let mut memory = Buffer(vec![0_u8; 0x2000]);
         write_wide(&mut memory, 0x10, &"%q".encode_utf16().collect::<Vec<_>>());
-        let written = stdio_common_vswprintf_s(
-            &mut memory,
-            &[0, 0x1000, 0x100, 0x10, 0, 0x200],
-        )
-        .expect("invalid conversion");
+        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0x1000, 0x100, 0x10, 0, 0x200])
+            .expect("invalid conversion");
         assert_eq!(written, u64::from(u32::MAX));
         assert_eq!(memory.0[0x1000..0x1002], [0, 0]);
 
         let mut memory = Buffer(vec![0_u8; 0x2000]);
-        write_wide(&mut memory, 0x10, &"abc%".encode_utf16().collect::<Vec<_>>());
-        let written = stdio_common_vswprintf_s(
+        write_wide(
             &mut memory,
-            &[0, 0x1000, 0x100, 0x10, 0, 0x200],
-        )
-        .expect("trailing percent");
+            0x10,
+            &"abc%".encode_utf16().collect::<Vec<_>>(),
+        );
+        let written = stdio_common_vswprintf_s(&mut memory, &[0, 0x1000, 0x100, 0x10, 0, 0x200])
+            .expect("trailing percent");
         assert_eq!(written, u64::from(u32::MAX));
         assert_eq!(memory.0[0x1000..0x1002], [0, 0]);
     }
@@ -3565,18 +3545,18 @@ mod tests {
         let mut memory = Buffer(vec![0_u8; 0x40000]);
         write_wide(&mut memory, 0x10, &format);
         memory.write(0x400, &value.to_le_bytes()).expect("argument");
-        stdio_common_vswprintf_s(
-            &mut memory,
-            &[0, 0x10000, 0x100, 0x10, 0, 0x400],
-        )
-        .expect("legacy rounding");
-        assert_eq!(String::from_utf16_lossy(&read_wide(&memory, 0x10000)), "0x1.9p+0");
-        stdio_common_vswprintf_s(
-            &mut memory,
-            &[1 << 5, 0x10000, 0x100, 0x10, 0, 0x400],
-        )
-        .expect("standard rounding");
-        assert_eq!(String::from_utf16_lossy(&read_wide(&memory, 0x10000)), "0x1.8p+0");
+        stdio_common_vswprintf_s(&mut memory, &[0, 0x10000, 0x100, 0x10, 0, 0x400])
+            .expect("legacy rounding");
+        assert_eq!(
+            String::from_utf16_lossy(&read_wide(&memory, 0x10000)),
+            "0x1.9p+0"
+        );
+        stdio_common_vswprintf_s(&mut memory, &[1 << 5, 0x10000, 0x100, 0x10, 0, 0x400])
+            .expect("standard rounding");
+        assert_eq!(
+            String::from_utf16_lossy(&read_wide(&memory, 0x10000)),
+            "0x1.8p+0"
+        );
     }
 
     #[test]
@@ -3585,7 +3565,10 @@ mod tests {
         let (written, units) = wide_call(&format, &[0], 0x100).expect("null string");
         assert_eq!(written, 8);
         assert_eq!(String::from_utf16_lossy(&units), "π=(null)");
-        assert_eq!(units[0], 0x03C0, "a non-ASCII format unit is copied unchanged");
+        assert_eq!(
+            units[0], 0x03C0,
+            "a non-ASCII format unit is copied unchanged"
+        );
     }
 
     #[test]
@@ -3594,10 +3577,7 @@ mod tests {
             "api-ms-win-crt-stdio-l1-1-0.dll",
             "__stdio_common_vswprintf_s"
         ));
-        assert_eq!(
-            argument_count("__stdio_common_vswprintf_s"),
-            Some(6)
-        );
+        assert_eq!(argument_count("__stdio_common_vswprintf_s"), Some(6));
         let mut memory = Buffer(vec![0_u8; 0x2000]);
         write_wide(&mut memory, 0x10, &"ok".encode_utf16().collect::<Vec<_>>());
         let (written, status) = call(
@@ -3683,11 +3663,8 @@ mod tests {
         let format = b"%2147483647d";
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
-        let error = stdio_common_vsprintf(
-            &mut memory,
-            &[0, 0x1000, 1, 0x10, 0, 0x200],
-        )
-        .expect_err("oversized literal width");
+        let error = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 1, 0x10, 0, 0x200])
+            .expect_err("oversized literal width");
         assert!(matches!(error, GdkError::InvalidParameter(_)), "{error:?}");
 
         let format = b"%*d";
@@ -3696,11 +3673,8 @@ mod tests {
         memory
             .write(0x200, &(i32::MAX as u64).to_le_bytes())
             .expect("argument");
-        let error = stdio_common_vsprintf(
-            &mut memory,
-            &[0, 0x1000, 1, 0x10, 0, 0x200],
-        )
-        .expect_err("oversized star width");
+        let error = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 1, 0x10, 0, 0x200])
+            .expect_err("oversized star width");
         assert!(matches!(error, GdkError::InvalidParameter(_)), "{error:?}");
 
         let format = b"%.*f";
@@ -3709,12 +3683,11 @@ mod tests {
         memory
             .write(0x200, &(i32::MAX as u64).to_le_bytes())
             .expect("argument");
-        memory.write(0x208, &0.0_f64.to_bits().to_le_bytes()).expect("value");
-        let error = stdio_common_vsprintf(
-            &mut memory,
-            &[0, 0x1000, 1, 0x10, 0, 0x200],
-        )
-        .expect_err("oversized star precision");
+        memory
+            .write(0x208, &0.0_f64.to_bits().to_le_bytes())
+            .expect("value");
+        let error = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 1, 0x10, 0, 0x200])
+            .expect_err("oversized star precision");
         assert!(matches!(error, GdkError::InvalidParameter(_)), "{error:?}");
     }
 
@@ -3724,22 +3697,18 @@ mod tests {
         let format = b"%2147483647d";
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
-        let error = stdio_common_vsprintf(
-            &mut memory,
-            &[0, 0x1000, 1, 0x10, 0, 0x200],
-        )
-        .expect_err("oversized field is rejected even with a one-byte buffer");
+        let error = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 1, 0x10, 0, 0x200])
+            .expect_err("oversized field is rejected even with a one-byte buffer");
         assert!(matches!(error, GdkError::InvalidParameter(_)), "{error:?}");
 
         let format = b"%d";
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
-        memory.write(0x200, &42_u64.to_le_bytes()).expect("argument");
-        let written = stdio_common_vsprintf(
-            &mut memory,
-            &[0, 0x1000, 1, 0x10, 0, 0x200],
-        )
-        .expect("small format");
+        memory
+            .write(0x200, &42_u64.to_le_bytes())
+            .expect("argument");
+        let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 1, 0x10, 0, 0x200])
+            .expect("small format");
         assert_eq!(written, u64::from(u32::MAX - 1), "options-0 overflow is -2");
         assert_eq!(memory.0[0x1000], 0);
     }
@@ -3750,7 +3719,9 @@ mod tests {
         let format = b"%d";
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
-        memory.write(0x200, &42_u64.to_le_bytes()).expect("argument");
+        memory
+            .write(0x200, &42_u64.to_le_bytes())
+            .expect("argument");
 
         // Internal options 0: no destination and a non-empty format is an error.
         let written = stdio_common_vsprintf(&mut memory, &[0, 0x1000, 0, 0x10, 0, 0x200])
@@ -3777,7 +3748,9 @@ mod tests {
         let format = b"%d";
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
-        memory.write(0x200, &42_u64.to_le_bytes()).expect("argument");
+        memory
+            .write(0x200, &42_u64.to_le_bytes())
+            .expect("argument");
 
         // Standard: return the required length and always terminate.
         let written = stdio_common_vsprintf(&mut memory, &[2, 0x1000, 1, 0x10, 0, 0x200])
@@ -3813,8 +3786,12 @@ mod tests {
         let format = b"%d%n";
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
-        memory.write(0x200, &123_456_u64.to_le_bytes()).expect("value");
-        memory.write(0x208, &0x1800_u64.to_le_bytes()).expect("count pointer");
+        memory
+            .write(0x200, &123_456_u64.to_le_bytes())
+            .expect("value");
+        memory
+            .write(0x208, &0x1800_u64.to_le_bytes())
+            .expect("count pointer");
         let written = stdio_common_vsprintf(&mut memory, &[1, 0x1000, 4, 0x10, 0, 0x200])
             .expect("overflowing conversion stops before %n");
         assert_eq!(written, u64::from(u32::MAX));
@@ -3931,13 +3908,21 @@ mod tests {
         let format = b"abcdef%n";
         memory.write(0x10, format).expect("format fits");
         memory.write(0x10 + format.len() as u64, &[0]).expect("nul");
-        memory.write(0x200, &0x1800_u64.to_le_bytes()).expect("count pointer");
+        memory
+            .write(0x200, &0x1800_u64.to_le_bytes())
+            .expect("count pointer");
         let written = stdio_common_vsprintf(&mut memory, &[2, 0x1000, 4, 0x10, 0, 0x200])
             .expect("standard truncation");
-        assert_eq!(written, 6, "standard snprintf reports the untruncated length");
+        assert_eq!(
+            written, 6,
+            "standard snprintf reports the untruncated length"
+        );
         assert_eq!(&memory.0[0x1000..0x1004], b"abc\0");
         let count = u32::from_le_bytes(memory.0[0x1800..0x1804].try_into().expect("count"));
-        assert_eq!(count, 6, "%n records the length that would have been written");
+        assert_eq!(
+            count, 6,
+            "%n records the length that would have been written"
+        );
 
         // The standard form must still read later arguments to measure them, so a missing one is
         // a guest-memory error rather than a silent short result.

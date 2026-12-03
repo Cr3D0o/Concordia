@@ -4,8 +4,9 @@
 > canonical evidence report. The current real run reports **139 bound / 448 unresolved** imports,
 > invokes the v0 `GameInputCreate` path and `RegisterDeviceCallback`, obtains the DirectStorage
 > factory, allocates a real 32 MiB staging buffer, opens `G:\\appdata0.rpf` through `OpenFile` and
-> `CreateFileW`, reads its first two 4 KiB blocks, and stops on a null COM-style object at
-> `0x142237320` after **48,706,413** guest instructions in the latest run (48,698,437 earlier; the count varies slightly with startup timing). No graphics device or frame exists. The
+> `CreateFileW`, reads its first two 4 KiB blocks, and stops on a null virtual-method result at
+> `0x142237320` (slot-1 method `0x1440647c0` on the object created at `0x140fc21c3`) after about
+> **48.70 million** guest instructions (observed runs: 48,696,478–48,720,017). No graphics device or frame exists. The
 > 129/458 and “not rerun” text below is retained as historical pre-correction evidence.
 
 > **Historical status (2026-12-03 pre-correction rerun).** The mounted retail `game_scarlett_master.exe` maps at

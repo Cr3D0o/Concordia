@@ -333,8 +333,8 @@ impl LoadedXbox {
             registers.rflags
         );
         let names = [
-            "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10",
-            "r11", "r12", "r13", "r14", "r15",
+            "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11",
+            "r12", "r13", "r14", "r15",
         ];
         for (index, name) in names.iter().enumerate() {
             let _ = write!(out, "  {name}=0x{:x}", registers.registers[index]);
@@ -360,10 +360,7 @@ impl LoadedXbox {
             let _ = writeln!(
                 out,
                 "  stack[rsp+0x{offset:x}] = {}",
-                value.map_or_else(
-                    || "unreadable".to_owned(),
-                    |value| format!("0x{value:x}")
-                )
+                value.map_or_else(|| "unreadable".to_owned(), |value| format!("0x{value:x}"))
             );
         }
         match return_address {
@@ -595,14 +592,13 @@ impl LoadedXbox {
 impl Memory for LoadedXbox {
     fn read(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
         let length = out.len();
-        let bytes = self
-            .space
-            .with(|space| space.read(address, length).map(<[u8]>::to_vec));
-        match bytes {
-            Ok(Ok(bytes)) => {
-                out.copy_from_slice(&bytes);
-                Ok(())
-            }
+        let copied = self.space.with(|space| {
+            let bytes = space.read(address, length)?;
+            out.copy_from_slice(bytes);
+            Ok::<(), SpaceError>(())
+        });
+        match copied {
+            Ok(Ok(())) => Ok(()),
             other => {
                 if std::env::var_os("ARCANE_TRACE").is_some() {
                     let region = self.space.with(|space| {
@@ -636,14 +632,13 @@ impl Memory for LoadedXbox {
 
     fn fetch(&self, address: u64, out: &mut [u8]) -> Result<(), CpuError> {
         let length = out.len();
-        let bytes = self
-            .space
-            .with(|space| space.fetch(address, length).map(<[u8]>::to_vec));
-        match bytes {
-            Ok(Ok(bytes)) => {
-                out.copy_from_slice(&bytes);
-                Ok(())
-            }
+        let copied = self.space.with(|space| {
+            let bytes = space.fetch(address, length)?;
+            out.copy_from_slice(bytes);
+            Ok::<(), SpaceError>(())
+        });
+        match copied {
+            Ok(Ok(())) => Ok(()),
             _ => Err(CpuError::Memory {
                 rip: address,
                 length,
@@ -660,7 +655,7 @@ impl Memory for LoadedXbox {
 pub fn load_path(path: &Path, options: LoadOptions) -> Result<LoadedXbox, LoadError> {
     let bytes = std::fs::read(path)
         .map_err(|error| LoadError::Io(format!("cannot read {}: {error}", path.display())))?;
-    let image = xbox_detect::pe::read_path(path)
+    let image = xbox_detect::pe::read_bytes(&bytes)
         .map_err(|error| LoadError::Io(error.to_string()))?
         .ok_or_else(|| LoadError::Plan(format!("{} is not a PE image", path.display())))?;
     let plan =
@@ -704,10 +699,16 @@ pub fn load(
             _ => None,
         };
         let offset = region.start.checked_sub(plan.image_base).ok_or_else(|| {
-            LoadError::Plan(format!("region {} starts below the image base", region.name))
+            LoadError::Plan(format!(
+                "region {} starts below the image base",
+                region.name
+            ))
         })?;
         let guest = actual_base.checked_add(offset).ok_or_else(|| {
-            LoadError::Plan(format!("region {} overflows the guest address", region.name))
+            LoadError::Plan(format!(
+                "region {} overflows the guest address",
+                region.name
+            ))
         })?;
         let mapped = space.map(
             guest,
@@ -1082,6 +1083,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn read_and_fetch_copy_into_the_callers_slice() {
+        let _guard = space_guard();
+        let (path, _bytes) = write_fixture();
+        let loaded = load_path(&path, LoadOptions::default()).expect("load");
+
+        let mut code = [0_u8; 6];
+        loaded.fetch(BASE + 0x1000, &mut code).expect("fetch text");
+        assert_eq!(code, [0xb8, 9, 0, 0, 0, 0xf4]);
+
+        let mut data = [0_u8; 4];
+        loaded.read(BASE + 0x2000, &mut data).expect("read data");
+        assert_ne!(data, [0, 0, 0, 0], "the bound IAT token is visible");
+        assert!(
+            loaded.fetch(BASE + 0x2000, &mut data).is_err(),
+            "data is readable but not executable"
+        );
+
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
     fn the_loaded_entry_runs_in_the_unified_space() {
         let _guard = space_guard();
         let (path, bytes) = write_fixture();
@@ -1119,10 +1141,15 @@ pub(crate) mod tests {
         assert_eq!(loaded.image_base, alternate);
         assert_eq!(loaded.entry, alternate + 0x1000);
         assert_eq!(
-            loaded.read_guest_u64(alternate + 0x2108).expect("relocated"),
+            loaded
+                .read_guest_u64(alternate + 0x2108)
+                .expect("relocated"),
             alternate + 0x1000
         );
-        assert_eq!(loaded.tls.as_ref().expect("tls").index_slot, alternate + 0x2100);
+        assert_eq!(
+            loaded.tls.as_ref().expect("tls").index_slot,
+            alternate + 0x2100
+        );
         assert_ne!(loaded.read_guest_u64(alternate + 0x2000).expect("iat"), 0);
         assert!(loaded.startable(), "{}", loaded.render());
         std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
@@ -1216,7 +1243,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&folder).expect("folder");
         let path = folder.join("game_scarlett_master.exe");
         std::fs::write(&path, &bytes).expect("write");
-        let error = load_path(&path, LoadOptions::default()).expect_err("TLS index must be rejected");
+        let error =
+            load_path(&path, LoadOptions::default()).expect_err("TLS index must be rejected");
         assert!(matches!(error, LoadError::Tls(_)), "{error}");
         std::fs::remove_dir_all(&folder).expect("cleanup");
     }

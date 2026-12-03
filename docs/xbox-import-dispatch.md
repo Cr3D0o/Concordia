@@ -8,8 +8,9 @@ applies the Microsoft x64 calling convention.
 > **Superseded startup coverage (2026-12-03 later rerun).** `docs/gta6-runtime-status.md` is
 > canonical. The current run binds **139** and leaves **448** unresolved; it passes the
 > DirectStorage factory, 32 MiB staging, `OpenFile`, real `CreateFileW`/`ReadFile` calls and
-> `strcspn`, and stops on a null COM-style object at `0x142237320` after **48,706,413**
-> instructions in the latest run. The 129/458 block below is retained as historical evidence.
+> `strcspn`, and stops on a null virtual-method result at `0x142237320` (method `0x1440647c0` on the
+> object created at `0x140fc21c3`) after about **48.70 million** instructions (observed
+> 48,696,478–48,720,017). The 129/458 block below is retained as historical evidence.
 >
 > **Historical startup coverage (2026-12-03 pre-correction rerun).** The mounted retail title
 > bound **129** imports and left **458 unresolved** across 68 modules (the latest real execution
@@ -24,9 +25,9 @@ applies the Microsoft x64 calling convention.
 > `GameInputCreate`, `AddRef`, `Release` and a callback registration on the real empty-device
 > `IGameInput` object. The pre-correction trace labelled that callback
 > `RegisterSystemButtonCallback`; its arguments fit the legacy v0 `RegisterDeviceCallback` slot.
-> The provider now exposes the 22-slot v0 interface and real callback tokens; the corrected build
-> has focused tests but could not be rerun after the game volume disappeared. The secure wide
-> formatter and the earlier heap `VMOVQ` fix are implemented and unit-tested.
+> The provider now exposes the 22-slot v0 interface and real callback tokens; the later run above
+> reaches it and continues through DirectStorage and the first RPF reads. The secure wide formatter
+> and the earlier heap `VMOVQ` fix are implemented and unit-tested.
 > `GetProcAddress` returns `NULL` with `ERROR_PROC_NOT_FOUND` for names
 > it cannot resolve; refusal-only graphics exports are unresolved, not bound.
 
@@ -81,7 +82,7 @@ applies the Microsoft x64 calling convention.
 | `api-ms-win-crt-stdio-*` | `__stdio_common_vsprintf` | 6 | `windows` | narrow UCRT formatter with options-0, legacy and standard return/termination semantics | yes | unit |
 | `api-ms-win-crt-stdio-*` | `__stdio_common_vswprintf_s` | 6 | `windows` | secure UTF-16 formatter: wide/narrow strings and chars, integer precision/alternate forms, float flags and zero padding, `%a`/`%A`, pointer-width `%p`, C99 non-finite spelling, UTF-16 code-unit precision, `%a` option rounding; C locale only, non-default locale objects and legacy wide-specifier options not modeled; refusal of invalid specs and default-disabled `%n`, truncation refusal | yes | 18 focused tests + direct dispatch + earlier real-title run |
 | `GameInput.dll` | `#1` (`GameInputCreate`) | 1 | `Gdk` | real per-process legacy v0 `IGameInput` (22-slot vtable, v0 IID): IUnknown, monotonic timestamp, empty device list, reading/device-not-found failures; callback registrations return unique tokens but cannot fire; dispatcher/aggregate creation are `E_NOTIMPL`; no fabricated device | yes | unit + synthetic guest + real-title GameInputCreate/AddRef/Release/callback invocation (pre-v0 correction) |
-| `XCRDAPI.dll` | `DStorageGetFactory` | 2 | unresolved | no DirectStorage factory/queue; explicit unresolved stop, no dummy factory. Documented export is `DStorageGetFactory(REFIID, void**)`; its console factory vtable order is not established from the trace | yes for DStorage | real-title trace |
+| `XCRDAPI.dll` | `DStorageGetFactory` | 2 | `Gdk` | real factory for the observed `IDStorageFactoryX2` IID; configures a real 32 MiB host staging buffer; `OpenFile` and `IDStorageFileX` use real read-only Win32 handles; unsupported queue/completion slots refuse explicitly rather than returning a fake object | yes | real-title trace + focused tests |
 | `vcruntime140` / CRT string | `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strchr`, `strtok_s` | 3/1/2/3 | `windows` | bounded/chunked guest-memory semantics; `strchr` reports the first matching byte; `strtok_s` updates the guest context and writes token terminators; explicit refusal beyond the 1 MiB scan limit | yes | unit + real-title trace |
 | `advapi32` | `RegOpenKeyW`, `RegQueryValueExW`, `RegCloseKey` | 3, 6, 1 | `GdkImport` | synthetic monotonic handles for predefined hives; HKLM OEM `ConsoleMode` is a synthetic `0x60` DWORD (the lowest value whose returned status the caller accepts; zero trips its assertion), every other value is `ERROR_FILE_NOT_FOUND`, a closed handle is invalid | yes | unit |
 | `d3d12_xs` | `D3D12ConfigureVirtualMemoryX` | 1 | `GdkImport` | policy validation only; no device | no | unit |
@@ -101,11 +102,12 @@ title's twelve `xmem` imports, only `XMemVirtualAlloc` is bound. Modules outside
 `MissingModule`; a Windows module imported by mistake is never silently zero-filled with a
 different function.
 
-The 458 imports unresolved in the last real-title trace are listed individually by `xbox-load`;
-`__stdio_common_vswprintf_s`, `strtok_s` and `strchr` were reached and are now implemented, while
-`XCRDAPI!DStorageGetFactory` is the measured current unresolved stop. An unresolved slot is never
-treated as a whitelist. Dynamic `GetProcAddress` exports, named events, contended critical sections
-and alertable/APC waits are explicit limitations, not success paths.
+The 448 imports unresolved in the current real-title trace are listed individually by `xbox-load`.
+`__stdio_common_vswprintf_s`, `strtok_s`, `strchr`, the DirectStorage factory and the console file
+path are implemented; the measured current stop is the null result of guest virtual method
+`0x1440647c0` at `0x142237320`, not an unresolved import. An unresolved slot is never treated as a
+whitelist. Dynamic `GetProcAddress` exports, named events, contended critical sections and
+alertable/APC waits are explicit limitations, not success paths.
 
 ## Invariants enforced
 
@@ -146,13 +148,11 @@ stack must not decommit a neighbour that shares its 16 KiB host page.
 
 ## Remaining work
 
-- The measured next title stop is `XCRDAPI.dll!DStorageGetFactory` / no DirectStorage backend.
-  Implement a real factory only when its queue and IO semantics can be provided; do not bind a
-  dummy factory. The unresolved probe now reads the documented `(REFIID, void**)` arguments and
-  prints the decoded RIID, so the next run can establish the interface from evidence. The real
-  empty-device legacy-v0 `IGameInput` object is implemented and covered by unit and synthetic-guest
-  tests. The real title reached it before DirectStorage, but the corrected v0 build has not been
-  rerun because the external game volume became unavailable.
+- The measured next title stop is the null result of guest virtual method `0x1440647c0`, dereferenced
+  at `0x142237320`, after the DirectStorage factory, 32 MiB staging buffer, `OpenFile`, real file
+  reads and `strcspn`. The next work is the guest-side object/interface initialization after those
+  reads, not another import binding. The real empty-device legacy-v0 `IGameInput` object is
+  implemented and covered by unit and synthetic-guest tests, and the current run exercises it.
 - D3D12.X device objects behind the currently explicit refusal.
 - More kernel32 exports (`ExitThread`, `GetExitCodeThread`, mutexes as guest handles) and per-thread
   TEB/TLS attach callbacks for guest threads.

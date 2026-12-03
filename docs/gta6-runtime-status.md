@@ -13,13 +13,26 @@ exists.
 > `62959d11-d45f-4884-a0a3-f7862ea243ae`, configures a real **32 MiB** host staging buffer
 > (`SetStagingBufferSize`), opens `G:\\appdata0.rpf` through both `OpenFile` and a real
 > read-only Win32 `CreateFileW` handle, reads its first two 4 KiB blocks at offsets 0 and 0x1000,
-> obtains its real size and timestamps, and continues through `strcspn` and the RPF header path.
-> The current stop is a **null COM-style object dereference** at `0x142237320` after **48,706,413**
-> retired guest instructions in the latest run (an earlier run measured 48,698,437; startup timing
-> and helper-thread interleaving make the exact retired count vary by a few thousand). This run does not reach a graphics call, device, frame, or gameplay;
+> obtains its real size and timestamps, and continues through `strcspn`. It does not prove a
+> successful RPF archive parse; the evidence is the real file reads and the subsequent guest path.
+> The console `IDStorageFileX` interface is implemented as documented: `Close` at slot 3 and
+> `GetHandle` at slot 4, with no `GetFileInformation` slot; `GetHandle` returns a real read-only
+> duplicate handle that reaches the Win32 file provider. The current stop is a **null virtual-method
+> result** at `0x142237320`: the constructor at `0x140fc21c3` creates a real 0x60-byte guest object
+> (vtable `0x14659e6c0` in the traced run), but its slot-1 method `0x1440647c0` returns null and the
+> caller immediately dereferences that result. It is not an unresolved import. The stop follows
+> about **48.70 million** retired guest instructions
+> (observed runs: 48,696,478–48,720,017; startup timing and helper-thread interleaving vary the exact
+> count by a few thousand). This run does not reach a graphics call, device, frame, or gameplay;
 > the next blocker is guest-side object/interface initialization after the RPF read, not an
-> unresolved import. The count is exact because `Interpreter::last_instructions()` records retired
-> instructions even when execution fails.
+> unresolved import. The count is measured, not estimated: `Interpreter::last_instructions()`
+> records completed instructions even when execution fails, though the startup path varies slightly
+> between runs, so the range above is the honest figure.
+>
+> The full 448-entry, category-classified unresolved inventory is in
+> [`gta6-import-inventory-2026-12-03.md`](gta6-import-inventory-2026-12-03.md). No unresolved import
+> was reached before the current stop, so the inventory records call sites and invocation counts as
+> not established rather than inventing them.
 >
 > The older paragraphs below are **historical pre-correction evidence** and their 129/458 count,
 > XMM3 wording and DirectStorage stop are superseded by this current run.
@@ -91,7 +104,7 @@ E TLS: PARTIAL — index 0 at 0x146e08b2c, 5248 byte template, 2 callback(s), TE
 F ENTRY: BLOCKED — entry 0x1456a1ec8, executable=true, imports_resolved=false; this command does not execute
 G GDK: BLOCKED — 139 host handler(s), 448 import(s) without a provider
 H GFX: BLOCKED — 3 d3d12_xs import(s), 1 policy-only handler(s), 2 unresolved; no device exists and Metal device creation is not wired
-I ASSET: NOT RUN — 22 RPF package(s), 17 PE file(s) discovered read-only; streaming is a separate pipeline
+I ASSET: PARTIAL — 22 RPF package(s), 17 PE file(s) discovered read-only; read-only package-file opens/reads are implemented and tested, but this static command opens no archive and no RPF decoder/stream exists
 J RENDER: BLOCKED — depends on H (graphics device) and a sustained guest run
 ```
 
@@ -101,8 +114,45 @@ The real execution trace uses diagnostic probes to get further and is not eviden
 imports work. The static harness prints a `G-INPUT` line: `PARTIAL` means the legacy v0
 empty-device provider is bound but this command executes no guest code; it never claims the object
 was created. The unresolved-import probe logs the first arguments, and the real run now passes
-DirectStorage and the first RPF read; its stop is the null COM-style object at `0x142237320`, not an
-unresolved import.
+DirectStorage and the first RPF read; its stop is the null result of virtual method `0x1440647c0` at
+`0x142237320`, not an unresolved import.
+
+## Performance pass (2026-12-03)
+
+The measured startup bottleneck was guest execution, not PE loading. On the same read-only title, an
+`xbox-load --execute 1000000` run was **20.89–21.53 s before** this pass. After the changes, eight
+runs ranged from **8.03 s to 9.22 s** (median about 8.60 s); three consecutive runs after the final
+dispatch gate measured 8.03, 8.04 and 8.49 s. A full startup run
+reached the same guest fault in **9.99–10.07 s** across two independent measurements; that
+end-to-end figure was not repeated enough times for a median. PE load itself was
+only about 0.04–0.17 s, so no loader/image cache was added: it would add invalidation and memory
+risk without a meaningful boot win.
+
+Implemented generic improvements:
+
+1. `LoadedXbox::read`/`fetch` copy directly into the caller's buffer inside the guest-space lock,
+   removing a `Vec` allocation and second copy for every guest access and instruction fetch.
+2. `Cursor` fetches a 16-byte instruction window once per instruction instead of separately
+   fetching opcode, prefixes, ModR/M, SIB and immediates, with an exact-width fallback at executable
+   boundaries so permission checks remain strict.
+3. `GuestSpace::region_at`/`check` use binary search over the sorted region table instead of a
+   linear scan for every access.
+4. The interpreter skips the host-token hash lookup when the guest RIP is outside the inclusive
+   range of registered tokens; normal guest code is outside that sparse range.
+5. `xbox-detect::pe::read_bytes` parses the bytes the loader already read, avoiding a second open
+   and read of the executable.
+
+Guest-heap evidence: the 1,000,000-instruction run reports 327,680 bytes of GDK heap in use and no
+allocation failures; the full startup run reports 524,288 bytes. This is guest heap only, not host
+RSS or total allocator traffic. The change removes one host `Vec` allocation per guest access, but
+the process-level memory saving was not separately profiled. No game file was written.
+
+**Shader cache: not implemented, deliberately.** The runtime has no RDNA instruction decoder, no
+scalar-to-Metal shader path that accepts real shaders, and no Metal pipeline/device to compile. A
+cache written today would be empty or fabricated. The existing converted-game launch path already
+uses `CONCORDIA_SHADER_CACHE_DIR` for its external toolkit; ARCANE must not claim that cache until
+it has a real shader compiler and pipeline. Only then should a versioned pipeline cache be added
+with a content/descriptor/device key, atomic writes, LRU eviction and explicit hit statistics.
 
 ## What was independently exercised
 
@@ -117,11 +167,11 @@ unresolved import.
 | XThreading object | `QueryApiImpl` returned a real guest object for `XThreadingImpl` (`073b7dcb-1fcf-4030-94be-e3c9eb623428`); its vtable stores host-call tokens, so IUnknown and the modelled methods execute without synthesized guest code. The title called `XThreadAssertNotTimeSensitive`, `Release`, queried the interface again, and created a task queue with modes (1, 1), exactly as documented |
 | Honest GDK refusals | A later `QueryApiImpl` for `XNetworkingImpl` (`37e56907-2f10-41e8-b72f-36edb185331a`, interface `bf2346b2`) returned the documented `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)` (`0x80070032`) and a null object; the title handled the failure and continued. Task-queue callback submission and unmodelled `XThreadingImpl` methods stop with an explicit unsupported message rather than a silent success |
 | Resolved int3 root cause | The trap at `0x1422106e0` was the allocator's out-of-memory path. The allocator (`0x140069d80`) loaded the two qwords at `+0x1238`/`+0x1240` with `vmovdqu`, moved the low lane with `vmovq %xmm0, %rcx`, and extracted the high lane with `vpextrq`. The interpreter implemented `VEX.128.66.0F.W1 7E /r` (`VMOVQ r/m64, xmm`) as a load into xmm instead of a store to the r/m operand, so `vmovq` overwrote xmm0 with the object's first qword and left `rcx` stale. The allocator then compared the rounded request against a corrupted counter and took its OOM path, which calls the `+0x30` trap slot. Fixing the instruction direction makes the counters advance correctly; the runtime no longer reaches `0x1422106e0` |
-| Previous stop → current stop | The old formatter stop (`0x145b8a604`) is passed. The current 2026-12-03 rerun continues through `GameInputCreate` and v0 `RegisterDeviceCallback`, obtains the DirectStorage factory, configures the real 32 MiB staging buffer, opens `G:\\appdata0.rpf` through `OpenFile` and `CreateFileW`, reads 4 KiB at offsets 0 and 0x1000, and stops at a null COM-style object dereference at `0x142237320` after **48,706,413** instructions. No unresolved import was reached before that stop |
+| Previous stop → current stop | The old formatter stop (`0x145b8a604`) is passed. The current 2026-12-03 rerun continues through `GameInputCreate` and v0 `RegisterDeviceCallback`, obtains the DirectStorage factory, configures the real 32 MiB staging buffer, opens `G:\\appdata0.rpf` through `OpenFile` and `CreateFileW`, reads 4 KiB at offsets 0 and 0x1000, and stops at the null result of the object's virtual method `0x1440647c0`, dereferenced at `0x142237320`, after about **48.70 million** instructions (observed 48,696,478–48,720,017). No unresolved import was reached before that stop |
 | Windows providers | Time/profile/process/thread identity, last error, QPC/QPF, ticks, CRT initializer execution, TLS-backed globals, per-thread TEB/TLS for `CreateThread`, critical-section state, events, module-handle HLE, bounded memory primitives, synthetic registry with a guest-accepted OEM `ConsoleMode`, recursive mutexes, `IsProcessorFeaturePresent`, `RtlCaptureContext`, `RtlLookupFunctionEntry`, `_time64`, `std::_Random_device`, `__stdio_common_vsprintf` |
 | Interpreter additions | 16-bit `XCHG`/`TEST`/`DEC`/`MUL`/`DIV`, `BEXTR`, `BZHI`, `VPINSRW`/`VPEXTRW`, `VCVTSD2SS`/`VCVTSS2SD`, `VRSQRTSS`, `VINSERTF128`, `VMASKMOVPS`, 128-bit `VPSUBD`/`VPSUBW`/`VPSUBB`, scalar-SS and packed 128/256-bit FMA in all three operand orders, `VPTEST`, `ROL`/`ROR` for 8/16/32/64-bit operands with x86 flag rules, correct 8/16-bit `SAR`, FS and GS segment bases, locked `ADD` with a byte/word/dword/qword immediate, `RDFSBASE`/`RDGSBASE`/`WRFSBASE`/`WRGSBASE`, 16-bit `CMOVcc` including the memory-source form, and the corrected `VMOVQ r/m64, xmm` store direction |
 | HLE additions | `_register_thread_local_exe_atexit_callback` (recorded separately from the process-exit list), `GetStartupInfoW` (zeroed console-less `STARTUPINFOW`, `cb = 104`), `_get_narrow_winmain_command_line` (program name removed), SRW lock exclusive/shared acquire/release/try with real ownership state, `GetModuleFileNameA/W`, `LoadLibraryExW` for provider modules, and `wcsrchr` |
-| Regression suites | `arcane-cpu`: 77 passed; `arcane-xbox`: 175 passed (including 8 focused GameInput tests and 4 file/DirectStorage tests); `arcane-mem`: 16 passed; workspace library suites: pass; `cargo clippy --workspace --all-targets -- -D warnings` clean; release build of `arcane` succeeded |
+| Regression suites | `arcane-cpu`: 80 passed; `arcane-xbox`: 176 passed (including 8 focused GameInput tests and 4 file/DirectStorage tests); `arcane-mem`: 18 passed; `xbox-detect`: 60 passed; workspace library suites: 60 passed; `cargo clippy --workspace --all-targets -- -D warnings` clean; release build of `arcane` succeeded |
 
 The test suites use synthetic PE/memory fixtures; the real-title checks use the installed package
 read-only. No test writes to the game directory.
@@ -211,10 +261,10 @@ flags, `%a`/`%A` with the UCRT default precision of 13, C99 `inf`/`-inf`/`nan` s
 NaNs, standard/legacy rounding selection, and precision truncation by UTF-16 code units.
 Eighteen focused wide/secure formatter tests cover these cases.
 
-The mounted 2026-12-03 rerun previously exercised the formatter (and the following thread/affinity,
-priority-boost, precise-time and locale/geo calls) before reaching the real input blocker. The final
-rerun binds `__stdio_common_vswprintf_s` but does not enter it before stopping at DirectStorage;
-the expanded branches are covered by the focused tests, not by that final trace. Options are
+An earlier 2026-12-03 rerun exercised the formatter and the following thread/affinity,
+priority-boost, precise-time and locale/geo calls. The current run binds
+`__stdio_common_vswprintf_s` but stops later on the null guest virtual-method result after the RPF
+reads; the expanded formatter branches are covered by the focused tests, not by that final trace. Options are
 accepted, but only `%a`'s standard/legacy rounding bit is modeled; non-default locale objects and
 legacy wide-specifier selection are not. Reproduce with:
 
@@ -225,16 +275,21 @@ cargo run -q -p arcane -- xbox-load \
 ```
 
 The next responsible claim is the first import or instruction after that startup path that the title
-actually reaches. The current measured stop is the null COM-style object at `0x142237320`, after
-`strcspn` and the RPF reads; do not treat the formatter, GameInput tests or file opening alone as a
-completed title stage.
+actually reaches. The current measured stop is the null result of virtual method `0x1440647c0`,
+dereferenced at `0x142237320`, after `strcspn` and the RPF reads; do not treat the formatter,
+GameInput tests or file opening alone as a completed title stage.
 
 ## Honest limits
 
 - The title has not reached graphics initialization, a rendered frame, or gameplay. The current
   real-title run is read-only and does reach the DirectStorage factory, `OpenFile`, real RPF reads
-  and `strcspn`; it stops on a null COM-style guest object, not on an unresolved import. RPF
+  and `strcspn`; it stops on a null virtual-method result, not on an unresolved import. RPF
   contents are not yet indexed or decoded into game resources.
+- Real-title reproducibility is not perfect: one run exceeded a 295-second observation window while
+  a worker reported contended `EnterCriticalSection` and the main path waited in
+  `WaitForSingleObject`; a later run completed and reported **48,696,866** retired instructions.
+  The completed run is the evidence for the count above; the occasional stall is a known runtime
+  risk, not a successful stage.
 - `IGameInput` exposes the legacy v0 interface with a genuinely empty device list.
   `GetCurrentReading`, `GetNextReading` and `GetPreviousReading` return
   `GAMEINPUT_E_READING_NOT_FOUND`; `GetTemporalReading` returns `E_NOTIMPL` because v0 never
@@ -292,7 +347,7 @@ PE32+ parse
   -> [IMPLEMENTED] IGameInput empty-device object (GameInputCreate)
   -> [IMPLEMENTED] XCRDAPI DirectStorage factory, 32 MiB staging, OpenFile and real G: file reads
   -> [REACHED] RPF header read + strcspn
-  -> [BLOCKED] null COM-style guest object at 0x142237320
+  -> [BLOCKED] null result from guest virtual method 0x1440647c0, dereferenced at 0x142237320
        -> remaining CRT startup
        -> GDK service initialization
        -> D3D12.X device (currently structured refusal)

@@ -270,8 +270,7 @@ impl HostCall for GdkImport {
         if matches!(self.function.as_str(), "_initterm" | "_initterm_e") {
             return self.initterm(state, memory, &arguments[..count]);
         }
-        if CONDITION_EXPORTS.contains(&self.function.as_str())
-        {
+        if CONDITION_EXPORTS.contains(&self.function.as_str()) {
             return self.condition_call(state, memory, &arguments[..count]);
         }
         if let Some(result) = crt_math(&self.function, state) {
@@ -515,13 +514,7 @@ impl GdkImport {
                         state.rip, address, critical_section, timeout, guard_pointer, guard_value
                     );
                 }
-                runtime.sleep_condition_cs(
-                    address,
-                    critical_section,
-                    timeout,
-                    memory,
-                    &self.gdk,
-                )?
+                runtime.sleep_condition_cs(address, critical_section, timeout, memory, &self.gdk)?
             }
             other => {
                 return Err(CpuError::Host(format!(
@@ -682,10 +675,7 @@ impl XboxDispatch {
         ];
         for (index, function) in XGAMERUNTIME_EXPORTS.iter().enumerate() {
             let token = DYNAMIC_TOKEN_BASE + 0x100 + (index as u64) * 0x10;
-            dynamic_exports.insert(
-                ("xgameruntime".to_owned(), (*function).to_owned()),
-                token,
-            );
+            dynamic_exports.insert(("xgameruntime".to_owned(), (*function).to_owned()), token);
             routes.push(Route {
                 module: "xgameruntime.dll".to_owned(),
                 function: (*function).to_owned(),
@@ -793,7 +783,10 @@ impl XboxDispatch {
                 }
             }
         }
-        for route in routes.iter().filter(|route| route.token >= DYNAMIC_TOKEN_BASE) {
+        for route in routes
+            .iter()
+            .filter(|route| route.token >= DYNAMIC_TOKEN_BASE)
+        {
             interpreter.register_host(
                 route.token,
                 Box::new(GdkImport {
@@ -1307,9 +1300,7 @@ impl ThreadRuntime {
             .threads
             .lock()
             .map_err(|_| CpuError::Host("the guest thread table is poisoned".to_owned()))?;
-        Ok(canonical_thread(&threads, handle).map_or(0, |index| {
-            u64::from(threads[index].id)
-        }))
+        Ok(canonical_thread(&threads, handle).map_or(0, |index| u64::from(threads[index].id)))
     }
 
     fn resume(&self, arguments: &[u64]) -> Result<u64, CpuError> {
@@ -1560,17 +1551,15 @@ impl ThreadRuntime {
                 .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?;
             let Some(index) = events.iter().position(|event| event.handle == handle) else {
                 drop(events);
-                let mut semaphores = self
-                    .semaphores
-                    .lock()
-                    .map_err(|_| CpuError::Host("the guest semaphore table is poisoned".to_owned()))?;
+                let mut semaphores = self.semaphores.lock().map_err(|_| {
+                    CpuError::Host("the guest semaphore table is poisoned".to_owned())
+                })?;
                 let Some(index) = semaphores.iter().position(|item| item.handle == handle) else {
                     drop(semaphores);
                     let mut mutexes = self.mutexes.lock().map_err(|_| {
                         CpuError::Host("the guest mutex table is poisoned".to_owned())
                     })?;
-                    let Some(index) = mutexes.iter().position(|item| item.handle == handle)
-                    else {
+                    let Some(index) = mutexes.iter().position(|item| item.handle == handle) else {
                         return Ok(0);
                     };
                     mutexes.remove(index);
@@ -1817,10 +1806,9 @@ impl ThreadRuntime {
                 return Ok(WAIT_OBJECT_0);
             }
             let Some(deadline) = deadline else {
-                semaphores = self
-                    .semaphore_condition
-                    .wait(semaphores)
-                    .map_err(|_| CpuError::Host("the guest semaphore table is poisoned".to_owned()))?;
+                semaphores = self.semaphore_condition.wait(semaphores).map_err(|_| {
+                    CpuError::Host("the guest semaphore table is poisoned".to_owned())
+                })?;
                 continue;
             };
             let now = std::time::Instant::now();
@@ -1992,9 +1980,7 @@ impl ThreadRuntime {
                 .lock()
                 .map_err(|_| CpuError::Host("the GDK state is poisoned".to_owned()))?;
             gdk.leave_critical_section(memory, &[critical_section])
-                .map_err(|error| {
-                    CpuError::Host(format!("SleepConditionVariableCS: {error}"))
-                })?
+                .map_err(|error| CpuError::Host(format!("SleepConditionVariableCS: {error}")))?
         };
         if !released.1.is_success() {
             state.waiters.remove(&waiter);
@@ -2002,9 +1988,8 @@ impl ThreadRuntime {
             return Ok(0);
         }
 
-        let deadline = (u64::from(timeout) != INFINITE).then(|| {
-            std::time::Instant::now() + Duration::from_millis(u64::from(timeout))
-        });
+        let deadline = (u64::from(timeout) != INFINITE)
+            .then(|| std::time::Instant::now() + Duration::from_millis(u64::from(timeout)));
         let mut timed_out = false;
         while state.waiters.contains(&waiter) {
             let Some(deadline) = deadline else {
@@ -2042,9 +2027,7 @@ impl ThreadRuntime {
                     .lock()
                     .map_err(|_| CpuError::Host("the GDK state is poisoned".to_owned()))?;
                 gdk.enter_critical_section(memory, &[critical_section])
-                    .map_err(|error| {
-                        CpuError::Host(format!("SleepConditionVariableCS: {error}"))
-                    })?
+                    .map_err(|error| CpuError::Host(format!("SleepConditionVariableCS: {error}")))?
             };
             match entered.1 {
                 GdkStatus::Success => break,
@@ -2132,25 +2115,13 @@ pub fn is_thread_export(module: &str, function: &str) -> bool {
 /// thread/service call succeeded. A guest can legitimately observe a failed handle or wait.
 fn thread_call_status(function: &str, value: u64) -> GdkStatus {
     let failed = match function {
-        "CreateThread"
-        | "OpenThread"
-        | "CreateEventW"
-        | "CreateEventA"
-        | "CreateMutexW"
-        | "CreateMutexA"
-        | "CreateSemaphoreExW"
-        | "CreateSemaphoreW"
-        | "CloseHandle"
-        | "SetEvent"
-        | "ResetEvent"
-        | "ReleaseMutex"
-        | "ReleaseSemaphore" => value == 0,
+        "CreateThread" | "OpenThread" | "CreateEventW" | "CreateEventA" | "CreateMutexW"
+        | "CreateMutexA" | "CreateSemaphoreExW" | "CreateSemaphoreW" | "CloseHandle"
+        | "SetEvent" | "ResetEvent" | "ReleaseMutex" | "ReleaseSemaphore" => value == 0,
         "WaitForSingleObject" | "WaitForSingleObjectEx" | "ResumeThread" => {
             value == u64::from(u32::MAX)
         }
-        "SetThreadPriority"
-        | "SetProcessPriorityBoost"
-        | "SetThreadPriorityBoost" => value == 0,
+        "SetThreadPriority" | "SetProcessPriorityBoost" | "SetThreadPriorityBoost" => value == 0,
         "GetThreadPriority" => value == 0x7fff_ffff,
         "GetProcessPriorityBoost" | "GetThreadPriorityBoost" => value == 0,
         "GetThreadId" => value == 0,
@@ -2248,7 +2219,7 @@ pub fn argument_count(module: &str, function: &str) -> usize {
         }
     }
     if is_thread_export(module, function) {
-            return match function {
+        return match function {
             "CreateThread" => 6,
             "OpenThread" => 3,
             "GetThreadId" => 1,
@@ -2506,10 +2477,19 @@ mod tests {
         assert_eq!(argument_count("GameInput.dll", "GetCurrentReading"), 4);
         assert_eq!(argument_count("GameInput.dll", "GetNextReading"), 5);
         assert_eq!(argument_count("GameInput.dll", "GetTemporalReading"), 4);
-        assert_eq!(argument_count("GameInput.dll", "RegisterReadingCallback"), 7);
+        assert_eq!(
+            argument_count("GameInput.dll", "RegisterReadingCallback"),
+            7
+        );
         assert_eq!(argument_count("GameInput.dll", "RegisterDeviceCallback"), 8);
-        assert_eq!(argument_count("GameInput.dll", "RegisterGuideButtonCallback"), 5);
-        assert_eq!(argument_count("GameInput.dll", "RegisterKeyboardLayoutCallback"), 5);
+        assert_eq!(
+            argument_count("GameInput.dll", "RegisterGuideButtonCallback"),
+            5
+        );
+        assert_eq!(
+            argument_count("GameInput.dll", "RegisterKeyboardLayoutCallback"),
+            5
+        );
         assert_eq!(argument_count("GameInput.dll", "UnregisterCallback"), 3);
         assert_eq!(argument_count("GameInput.dll", "FindDeviceFromObject"), 3);
         assert_eq!(argument_count("GameInput.dll", "CreateAggregateDevice"), 3);
@@ -2555,12 +2535,7 @@ mod tests {
         let mut gdk = Gdk::new(0x1234_5678, 0x1_0000, 0x4_0000);
         let mut memory = Bytes(vec![0_u8; 0x5_0000]);
         let created = gdk
-            .call(
-                &mut memory,
-                "GameInput.dll",
-                "GameInputCreate",
-                &[0x40],
-            )
+            .call(&mut memory, "GameInput.dll", "GameInputCreate", &[0x40])
             .expect("create");
         assert_eq!(created.value, 0);
         let object = u64::from_le_bytes(memory.0[0x40..0x48].try_into().expect("object"));
@@ -2641,7 +2616,12 @@ mod tests {
         code.extend_from_slice(&0x0004_0000_u32.to_le_bytes());
         code.extend_from_slice(&[0x41, 0xB9]);
         code.extend_from_slice(&1_u32.to_le_bytes());
-        for (offset, value) in [(0x20_u8, 0_u32), (0x28, 0x1234), (0x30, 0x40_0000), (0x38, 0x2400)] {
+        for (offset, value) in [
+            (0x20_u8, 0_u32),
+            (0x28, 0x1234),
+            (0x30, 0x40_0000),
+            (0x38, 0x2400),
+        ] {
             code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, offset]);
             code.extend_from_slice(&value.to_le_bytes());
         }
@@ -2713,7 +2693,11 @@ mod tests {
         let run = interpreter
             .execute(&mut memory, CODE)
             .expect("synthetic guest GameInput sequence");
-        assert_eq!(run.state.rax(), 1, "legacy UnregisterCallback found the token");
+        assert_eq!(
+            run.state.rax(),
+            1,
+            "legacy UnregisterCallback found the token"
+        );
         let object = u64::from_le_bytes(memory.0[0x2000..0x2008].try_into().expect("object"));
         assert_ne!(object, 0);
         assert_eq!(
@@ -2864,11 +2848,15 @@ mod tests {
             .expect("QueryApiImpl");
         assert_eq!(state.rax(), 0, "S_OK returns zero");
         let mut object_bytes = [0_u8; 8];
-        memory.read(0x200, &mut object_bytes).expect("object pointer");
+        memory
+            .read(0x200, &mut object_bytes)
+            .expect("object pointer");
         let object = u64::from_le_bytes(object_bytes);
         assert_ne!(object, 0, "XThreadingImpl is modelled");
         let mut vtable_bytes = [0_u8; 8];
-        memory.read(object, &mut vtable_bytes).expect("vtable pointer");
+        memory
+            .read(object, &mut vtable_bytes)
+            .expect("vtable pointer");
         let vtable = u64::from_le_bytes(vtable_bytes);
         assert_eq!(vtable, object + 16, "the object points at its guest vtable");
         let mut slot_bytes = [0_u8; 8];
@@ -3481,7 +3469,10 @@ mod tests {
     #[test]
     fn thread_call_status_follows_the_api_contract() {
         assert_eq!(thread_call_status("CreateThread", 0), GdkStatus::Failure);
-        assert_eq!(thread_call_status("CreateThread", 0x101), GdkStatus::Success);
+        assert_eq!(
+            thread_call_status("CreateThread", 0x101),
+            GdkStatus::Success
+        );
         assert_eq!(thread_call_status("CloseHandle", 0), GdkStatus::Failure);
         assert_eq!(thread_call_status("CloseHandle", 1), GdkStatus::Success);
         assert_eq!(

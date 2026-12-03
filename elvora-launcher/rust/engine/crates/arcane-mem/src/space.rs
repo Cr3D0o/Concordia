@@ -216,7 +216,16 @@ impl GuestSpace {
     }
 
     pub fn region_at(&self, address: u64) -> Option<&Region> {
-        self.regions.iter().find(|region| region.contains(address))
+        // `regions` is kept sorted by start by every mutation. Find the last region whose start
+        // is at or below the address, then confirm that address is still inside its half-open
+        // range; the next region starts above it, so no linear scan is needed.
+        let index = self
+            .regions
+            .partition_point(|region| region.start <= address);
+        index
+            .checked_sub(1)
+            .and_then(|index| self.regions.get(index))
+            .filter(|region| region.contains(address))
     }
 
     pub fn region_named(&self, label: &str) -> Option<&Region> {
@@ -603,11 +612,7 @@ impl GuestSpace {
         }
         let mut cursor = address;
         while cursor < end {
-            let region = self
-                .regions
-                .iter()
-                .find(|region| region.contains(cursor))
-                .ok_or(SpaceError::NotReadable)?;
+            let region = self.region_at(cursor).ok_or(SpaceError::NotReadable)?;
             let accessible = match access {
                 Protection::Read => true,
                 Protection::ReadWrite => region.protection.is_writable(),
@@ -830,6 +835,112 @@ mod tests {
         ));
         assert!(space.read(BASE + 0x1000, 1).is_err(), "unmapped page");
         assert!(space.read(BASE - 1, 1).is_err(), "outside the space");
+    }
+
+    #[test]
+    fn region_lookup_handles_gaps_neighbours_and_the_final_region() {
+        let mut space = space();
+        space
+            .map(
+                BASE,
+                0x1000,
+                Protection::Read,
+                RegionKind::Custom,
+                "first",
+                None,
+            )
+            .expect("first");
+        space
+            .map(
+                BASE + 0x1000,
+                0x2000,
+                Protection::ReadWrite,
+                RegionKind::Custom,
+                "second",
+                None,
+            )
+            .expect("second");
+        space
+            .map(
+                BASE + 0x3f000,
+                0x1000,
+                Protection::ReadExecute,
+                RegionKind::Image,
+                "final",
+                None,
+            )
+            .expect("final");
+        assert_eq!(space.region_at(BASE - 1), None);
+        assert_eq!(
+            space.region_at(BASE).map(|r| r.label.as_str()),
+            Some("first")
+        );
+        assert_eq!(
+            space.region_at(BASE + 0xfff).map(|r| r.label.as_str()),
+            Some("first")
+        );
+        assert_eq!(
+            space.region_at(BASE + 0x1000).map(|r| r.label.as_str()),
+            Some("second"),
+            "an adjacent region starts exactly at its own boundary"
+        );
+        assert_eq!(
+            space.region_at(BASE + 0x2fff).map(|r| r.label.as_str()),
+            Some("second")
+        );
+        assert_eq!(space.region_at(BASE + 0x3000), None, "gap between regions");
+        assert_eq!(
+            space.region_at(BASE + 0x3f000).map(|r| r.label.as_str()),
+            Some("final")
+        );
+        assert_eq!(space.region_at(BASE + 0x40000), None);
+    }
+
+    #[test]
+    fn spanning_range_checks_each_region_permission() {
+        let mut space = space();
+        space
+            .map(
+                BASE,
+                0x1000,
+                Protection::ReadExecute,
+                RegionKind::Image,
+                "code",
+                Some(&[0x90]),
+            )
+            .expect("code");
+        space
+            .map(
+                BASE + 0x1000,
+                0x1000,
+                Protection::ReadWrite,
+                RegionKind::Custom,
+                "data",
+                Some(b"data"),
+            )
+            .expect("data");
+        assert_eq!(
+            space.read(BASE, 0x2000).expect("read spans both").len(),
+            0x2000
+        );
+        assert_eq!(space.fetch(BASE, 1).expect("execute code"), &[0x90]);
+        assert!(matches!(
+            space.fetch(BASE + 0x1000, 1),
+            Err(SpaceError::NotExecutable)
+        ));
+        assert!(matches!(
+            space.fetch(BASE, 0x1001),
+            Err(SpaceError::NotExecutable)
+        ));
+        assert!(matches!(
+            space.check(BASE, 0x2000, Protection::ReadWrite),
+            Err(SpaceError::NotWritable)
+        ));
+        space.write(BASE + 0x1000, b"ok").expect("write data");
+        assert!(matches!(
+            space.read(BASE + 0x2000, 1),
+            Err(SpaceError::NotReadable)
+        ));
     }
 
     #[test]
