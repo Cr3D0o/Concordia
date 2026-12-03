@@ -5,19 +5,26 @@ The short version: IAT binding alone was not execution. The dispatch layer now r
 handler per bound stub token, gives it the guest memory the instruction is running against, and
 applies the Microsoft x64 calling convention.
 
-> **Superseded startup coverage (2026-12-03 explicit-offset rerun).**
-> `docs/gta6-runtime-status.md` is canonical. The current run binds **139** and leaves **448**
-> unresolved; it passes the DirectStorage factory, 32 MiB staging, `OpenFile`, real
-> `CreateFileW`/`ReadFile` calls and `strcspn`. The Win32 read path now honours a readable
-> `OVERLAPPED.Offset` (and preserves the file position for that read), so the guest's second 4 KiB
-> request reads offset 0 while its host position is 0x1000; the assembled RPF9 header is now
-> byte-correct (`9FPR`, header length 0x360). It still stops on a null file
-> object at `0x142237320` (method `0x140fc2490` on the object created at `0x140fc21c0`) after
-> **48.69–58.09 million** instructions; the RPF table of contents remains undecoded. The 129/458
-> block below is retained as historical evidence.
+> **Support-DLL pass (2026-12-03) — supersedes the coverage figures below.**
+> `docs/xbox-support-dlls.md` records the mechanism. A bound import now has two forms: a
+> `HostStub` token that this dispatch layer answers, or a `GuestExport` address inside a mapped
+> shipped DLL that the guest executes directly. Only the first is registered here; counting a
+> guest export as a missing handler would misreport real code. Live counts: **354 bound (209
+> guest exports), 4 partial, 229 unresolved** across 68 modules, with seven shipped images loaded
+> (319 of their own imports bound, 278 unresolved). `GetProcAddress` returns the real export
+> address from the same index, following forwarders through loaded images.
+>
+> **Previous startup coverage (2026-12-03 RPF mount pass).**
+> `docs/gta6-runtime-status.md` is canonical. That run bound **155**, had **4 explicit
+> partials**, and left **428** unresolved. It opens all twelve top-level archives through
+> `IDStorageFileX`/`CreateFileW`, reads `appdata0.rpf` at explicit offsets `0`, `0x1000` and
+> `0x22b0`, then reads offsets up to `0x222588000` and stops only on the 150M instruction budget.
+> The header/TOC read is byte-correct (`9FPR`) and the guest dump contains the directory names;
+> no null file object is the current stop. The 139/448 and 129/458 blocks below are historical
+> evidence, and the RPF table of contents still has no host decoder.
 >
 > **Historical startup coverage (2026-12-03 pre-correction rerun).** The mounted retail title
-> bound **129** imports and left **458 unresolved** across 68 modules (the latest real execution
+> bound **129** imports and left **458 unresolved** across 68 modules (that historical execution
 > trace reported 129/458). The
 > bound set includes the Windows thread/affinity/priority-boost, profile/time, locale/geo, CRT, GDK
 > and synchronization exports listed below. `xbox-load --probe-unresolved` runs both TLS callbacks,
@@ -41,7 +48,9 @@ applies the Microsoft x64 calling convention.
    writes a 16-byte stub token into a read-only guest page and stores its address in the IAT slot.
    An unresolved import keeps a zero slot with its reason.
 2. `dispatch::XboxDispatch::install` registers a `GdkImport` handler with the interpreter for every
-   `ImportStatus::Bound` token. Unresolved imports are reported and left unregistered.
+   `ImportStatus::Bound` token and every `ImportStatus::Partial` token. Partial handlers expose only
+   their documented subset and never count as resolved; unresolved imports are reported and left
+   unregistered.
 3. Guest code calls through the IAT slot. The interpreter sees `rip` equal to a registered token,
    pops the return address and calls `HostCall::call_with_memory`.
 4. The handler reads arguments (`RCX`, `RDX`, `R8`, `R9`; later ones behind the 32-byte shadow
@@ -102,15 +111,15 @@ must be corrected before any device binding; no such binding exists today.
 
 Other `xgameruntime` or `xmem` exports remain `Unresolved` at load time rather than bound to a
 guess. The resolver's `XThreadingImpl` object and task-queue lifecycle are implemented; of the
-title's twelve `xmem` imports, only `XMemVirtualAlloc` is bound. Modules outside the GDK surface are
-`MissingModule`; a Windows module imported by mistake is never silently zero-filled with a
-different function.
+title's twelve `xmem` imports, `XMemVirtualAlloc` is complete and four default XMem entries are
+partial. Modules outside the GDK surface are `MissingModule`; a Windows module imported by mistake
+is never silently zero-filled with a different function.
 
-The 448 imports unresolved in the current real-title trace are listed individually by `xbox-load`.
-`__stdio_common_vswprintf_s`, `strtok_s`, `strchr`, the DirectStorage factory, the console file
-path and explicit `OVERLAPPED` offsets on no-buffering reads are implemented; the measured current
-stop is the null file object produced by guest method `0x140fc2490` at `0x142237320`, not an
-unresolved import. An unresolved slot is never treated as a whitelist. Dynamic `GetProcAddress`
+The **428 unresolved plus 4 partial** imports in the current real-title trace are listed
+individually by `xbox-load`. `__stdio_common_vswprintf_s`, `strtok_s`, `strchr`, the DirectStorage
+factory, the console file path and explicit `OVERLAPPED` offsets on no-buffering reads are
+implemented; the measured current stop is the 150M instruction budget, not an unresolved import.
+An unresolved slot is never treated as a whitelist. Dynamic `GetProcAddress`
 exports, named events, contended critical sections and alertable/APC waits are explicit
 limitations, not success paths.
 
@@ -153,12 +162,11 @@ stack must not decommit a neighbour that shares its 16 KiB host page.
 
 ## Remaining work
 
-- The measured next title stop is the null file object produced by guest method `0x140fc2490`,
-  dereferenced at `0x142237320`, after the DirectStorage factory, 32 MiB staging buffer, `OpenFile`,
-  byte-correct RPF header reads and `strcspn`. The next work is the RPF9
-  table-of-contents decryption/mount path, not another import binding. The real empty-device
-  legacy-v0 `IGameInput` object is implemented and covered by unit and synthetic-guest tests, and
-  the current run exercises it.
+- The live run opens all top-level archives and reaches the 150M instruction budget; the old null
+  file object at `0x140fc2490`/`0x142237320` is historical, not the current stop. The next work is
+  the RPF9 table-of-contents decryption/mount path, not another import binding. The real
+  empty-device legacy-v0 `IGameInput` object is implemented and covered by unit and synthetic-guest
+  tests, and the current run exercises it.
 - D3D12.X device objects behind the currently explicit refusal.
 - More kernel32 exports (`ExitThread`, `GetExitCodeThread`, mutexes as guest handles) and per-thread
   TEB/TLS attach callbacks for guest threads.

@@ -1,0 +1,261 @@
+original_relative_path	size_bytes	category	proposed_relative_path	notes
+._GTA6.Xbox.v1.0.2.1-CYBERLEEK	4096	macos_metadata	omit/._GTA6.Xbox.v1.0.2.1-CYBERLEEK	AppleDouble sidecar; not game data; omit from the runtime copy
+._game_scarlett_master.exe	4096	macos_metadata	omit/._game_scarlett_master.exe	AppleDouble sidecar; not game data; omit from the runtime copy
+game_scarlett_master.exe	120181760	executable	game_scarlett_master.exe	Keep at the top level beside Game/; locate_package_root expects this layout
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._Bink2Scarlett.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._Bink2Scarlett.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._Catalog000.bin	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._Catalog000.bin	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._MicrosoftGame.Config	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._MicrosoftGame.Config	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._Update.alignmentchunk	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._Update.alignmentchunk	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._XCurl.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._XCurl.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._XboxBvhBuilder.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._XboxBvhBuilder.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._amd_fidelityfx_loader_xbox.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._amd_fidelityfx_loader_xbox.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._amd_fidelityfx_upscaler_xbox.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._amd_fidelityfx_upscaler_xbox.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._anim.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._anim.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._appdata0.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._appdata0.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._appxmanifest.xml	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._appxmanifest.xml	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._audio.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._audio.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._common.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._common.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._concrt140.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._concrt140.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._data	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._data	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._data.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._data.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._gameos.xvd	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._gameos.xvd	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._layout_3202719e-b4b4-421c-9f8f-70d1c4a7d60b_xs.xml	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._layout_3202719e-b4b4-421c-9f8f-70d1c4a7d60b_xs.xml	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._levels.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._levels.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._libHttpClient.GDK.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._libHttpClient.GDK.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._microsoft_gameconfig.bin	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._microsoft_gameconfig.bin	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._movies.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._movies.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._msvcp140.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._msvcp140.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._msvcp140_1.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._msvcp140_1.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._msvcp140_2.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._msvcp140_2.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._msvcp140_atomic_wait.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._msvcp140_atomic_wait.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._msvcp140_codecvt_ids.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._msvcp140_codecvt_ids.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._navmeshes.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._navmeshes.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._pack	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._pack	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._packs.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._packs.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._resources.pri	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._resources.pri	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._script.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._script.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._shaders.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._shaders.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._textures.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._textures.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._vccorlib140.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._vccorlib140.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._vcomp140.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._vcomp140.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._vcruntime140.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._vcruntime140.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._vcruntime140_1.dll	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._vcruntime140_1.dll	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._xbs_logo_150.png	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._xbs_logo_150.png	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._xbs_logo_44.png	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._xbs_logo_44.png	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._xbs_logo_480.png	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._xbs_logo_480.png	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._xbs_logo_store.png	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._xbs_logo_store.png	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/._xbs_splash.png	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/._xbs_splash.png	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/Bink2Scarlett.dll	255488	runtime_dll	Game/Bink2Scarlett.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/Catalog000.bin	815104	configuration	Game/Catalog000.bin	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/MicrosoftGame.Config	2542	configuration	Game/MicrosoftGame.Config	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/Update.alignmentchunk	1	configuration	Game/Update.alignmentchunk	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/XCurl.dll	199152	runtime_dll	Game/XCurl.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/XboxBvhBuilder.dll	884224	runtime_dll	Game/XboxBvhBuilder.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/amd_fidelityfx_loader_xbox.dll	13312	runtime_dll	Game/amd_fidelityfx_loader_xbox.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/amd_fidelityfx_upscaler_xbox.dll	786432	runtime_dll	Game/amd_fidelityfx_upscaler_xbox.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/anim.rpf	4407626384	rpf_archive	Game/anim.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/appdata0.rpf	8880	rpf_archive	Game/appdata0.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/appxmanifest.xml	3394	configuration	Game/appxmanifest.xml	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/audio.rpf	28543454672	rpf_archive	Game/audio.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/common.rpf	6642192	rpf_archive	Game/common.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/concrt140.dll	298992	runtime_dll	Game/concrt140.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data.rpf	481544304	rpf_archive	Game/data.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/gameos.xvd	348069888	xvd	Game/gameos.xvd	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/layout_3202719e-b4b4-421c-9f8f-70d1c4a7d60b_xs.xml	13698	configuration	Game/layout_3202719e-b4b4-421c-9f8f-70d1c4a7d60b_xs.xml	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/levels.rpf	76155065056	rpf_archive	Game/levels.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/libHttpClient.GDK.dll	975856	runtime_dll	Game/libHttpClient.GDK.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/microsoft_gameconfig.bin	8192	configuration	Game/microsoft_gameconfig.bin	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/movies.rpf	8832481776	rpf_archive	Game/movies.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/msvcp140.dll	565232	runtime_dll	Game/msvcp140.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/msvcp140_1.dll	26104	runtime_dll	Game/msvcp140_1.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/msvcp140_2.dll	187888	runtime_dll	Game/msvcp140_2.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/msvcp140_atomic_wait.dll	57312	runtime_dll	Game/msvcp140_atomic_wait.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/msvcp140_codecvt_ids.dll	22008	runtime_dll	Game/msvcp140_codecvt_ids.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/navmeshes.rpf	6707512496	rpf_archive	Game/navmeshes.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/packs.rpf	4798213264	rpf_archive	Game/packs.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/resources.pri	1152	configuration	Game/resources.pri	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/script.rpf	4358960	rpf_archive	Game/script.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/shaders.rpf	411695600	rpf_archive	Game/shaders.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/textures.rpf	192585024	rpf_archive	Game/textures.rpf	Top-level RPF archive; keep the exact basename
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/vccorlib140.dll	336888	runtime_dll	Game/vccorlib140.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/vcomp140.dll	72176	runtime_dll	Game/vcomp140.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/vcruntime140.dll	97776	runtime_dll	Game/vcruntime140.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/vcruntime140_1.dll	37848	runtime_dll	Game/vcruntime140_1.dll	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/xbs_logo_150.png	54536	media	Game/xbs_logo_150.png	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/xbs_logo_44.png	7102	media	Game/xbs_logo_44.png	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/xbs_logo_480.png	404663	media	Game/xbs_logo_480.png	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/xbs_logo_store.png	29356	media	Game/xbs_logo_store.png	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/xbs_splash.png	2507194	media	Game/xbs_splash.png	Internal package path; keep exact for G:\ resolution
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/._ttdb	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/._ttdb	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._graphics	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._graphics	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._interiors	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._interiors	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._lighting	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._lighting	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._maps	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._maps	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._peds	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._peds	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._props	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._props	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._terrain	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._terrain	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._ui	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._ui	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._vehicles	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._vehicles	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._vfx	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._vfx	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._weapons	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/._weapons	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/graphics/._ttdb_graphics.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/graphics/._ttdb_graphics.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/graphics/ttdb_graphics.ttpf	34411776	ttdb_data	Game/data/ttdb/graphics/ttdb_graphics.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/._ttdb_interiors_0_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/._ttdb_interiors_0_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/._ttdb_interiors_1_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/._ttdb_interiors_1_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/._ttdb_interiors_2_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/._ttdb_interiors_2_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/._ttdb_interiors_3_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/._ttdb_interiors_3_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/ttdb_interiors_0_3.ttpf	883202048	ttdb_data	Game/data/ttdb/interiors/ttdb_interiors_0_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/ttdb_interiors_1_3.ttpf	898113536	ttdb_data	Game/data/ttdb/interiors/ttdb_interiors_1_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/ttdb_interiors_2_3.ttpf	881431552	ttdb_data	Game/data/ttdb/interiors/ttdb_interiors_2_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/interiors/ttdb_interiors_3_3.ttpf	900875008	ttdb_data	Game/data/ttdb/interiors/ttdb_interiors_3_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/lighting/._lighting.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/lighting/._lighting.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/lighting/lighting.ttpf	151531776	ttdb_data	Game/data/ttdb/lighting/lighting.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_0_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_0_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_1_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_1_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_2_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_2_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_3_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_3_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_4_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_4_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_5_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_5_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_6_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_6_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_7_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/._ttdb_maps_7_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/ttdb_maps_0_7.ttpf	1765679616	ttdb_data	Game/data/ttdb/maps/ttdb_maps_0_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/ttdb_maps_1_7.ttpf	1746187776	ttdb_data	Game/data/ttdb/maps/ttdb_maps_1_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/ttdb_maps_2_7.ttpf	1818806528	ttdb_data	Game/data/ttdb/maps/ttdb_maps_2_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/ttdb_maps_3_7.ttpf	1787349760	ttdb_data	Game/data/ttdb/maps/ttdb_maps_3_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/ttdb_maps_4_7.ttpf	1791670784	ttdb_data	Game/data/ttdb/maps/ttdb_maps_4_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/ttdb_maps_5_7.ttpf	1840029440	ttdb_data	Game/data/ttdb/maps/ttdb_maps_5_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/ttdb_maps_6_7.ttpf	1745923072	ttdb_data	Game/data/ttdb/maps/ttdb_maps_6_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/maps/ttdb_maps_7_7.ttpf	1755748608	ttdb_data	Game/data/ttdb/maps/ttdb_maps_7_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._decorations_0_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._decorations_0_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._decorations_1_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._decorations_1_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._decorations_2_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._decorations_2_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._decorations_3_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._decorations_3_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._peds_loose.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._peds_loose.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._ttdb_peds_0_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._ttdb_peds_0_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._ttdb_peds_1_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._ttdb_peds_1_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._ttdb_peds_2_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._ttdb_peds_2_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._ttdb_peds_3_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/._ttdb_peds_3_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/decorations_0_3.ttpf	494316032	ttdb_data	Game/data/ttdb/peds/decorations_0_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/decorations_1_3.ttpf	510001152	ttdb_data	Game/data/ttdb/peds/decorations_1_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/decorations_2_3.ttpf	491507456	ttdb_data	Game/data/ttdb/peds/decorations_2_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/decorations_3_3.ttpf	497391360	ttdb_data	Game/data/ttdb/peds/decorations_3_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/peds_loose.ttpf	135676160	ttdb_data	Game/data/ttdb/peds/peds_loose.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/ttdb_peds_0_3.ttpf	953116416	ttdb_data	Game/data/ttdb/peds/ttdb_peds_0_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/ttdb_peds_1_3.ttpf	965556736	ttdb_data	Game/data/ttdb/peds/ttdb_peds_1_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/ttdb_peds_2_3.ttpf	937699072	ttdb_data	Game/data/ttdb/peds/ttdb_peds_2_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/peds/ttdb_peds_3_3.ttpf	957291520	ttdb_data	Game/data/ttdb/peds/ttdb_peds_3_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/._octa_imposters.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/._octa_imposters.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/._ttdb_props_0_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/._ttdb_props_0_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/._ttdb_props_1_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/._ttdb_props_1_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/._ttdb_props_2_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/._ttdb_props_2_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/._ttdb_props_3_3.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/._ttdb_props_3_3.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/octa_imposters.ttpf	983620352	ttdb_data	Game/data/ttdb/props/octa_imposters.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/ttdb_props_0_3.ttpf	1304458240	ttdb_data	Game/data/ttdb/props/ttdb_props_0_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/ttdb_props_1_3.ttpf	1256908800	ttdb_data	Game/data/ttdb/props/ttdb_props_1_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/ttdb_props_2_3.ttpf	1239990784	ttdb_data	Game/data/ttdb/props/ttdb_props_2_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/props/ttdb_props_3_3.ttpf	1328911616	ttdb_data	Game/data/ttdb/props/ttdb_props_3_3.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_0_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_0_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_1_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_1_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_2_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_2_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_3_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_3_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_4_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_4_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_5_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_5_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_6_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_6_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_7_7.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_7_7.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_image_based_0_1.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_image_based_0_1.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_image_based_1_1.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/._ttdb_terrain_image_based_1_1.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/ttdb_terrain_0_7.ttpf	2775084288	ttdb_data	Game/data/ttdb/terrain/ttdb_terrain_0_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/ttdb_terrain_1_7.ttpf	2739444480	ttdb_data	Game/data/ttdb/terrain/ttdb_terrain_1_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/ttdb_terrain_2_7.ttpf	2780145920	ttdb_data	Game/data/ttdb/terrain/ttdb_terrain_2_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/ttdb_terrain_3_7.ttpf	2718679808	ttdb_data	Game/data/ttdb/terrain/ttdb_terrain_3_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/ttdb_terrain_4_7.ttpf	2741339648	ttdb_data	Game/data/ttdb/terrain/ttdb_terrain_4_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/ttdb_terrain_5_7.ttpf	2674379008	ttdb_data	Game/data/ttdb/terrain/ttdb_terrain_5_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/ttdb_terrain_6_7.ttpf	2688808960	ttdb_data	Game/data/ttdb/terrain/ttdb_terrain_6_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/ttdb_terrain_7_7.ttpf	2828296704	ttdb_data	Game/data/ttdb/terrain/ttdb_terrain_7_7.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/ttdb_terrain_image_based_0_1.ttpf	1946070528	ttdb_data	Game/data/ttdb/terrain/ttdb_terrain_image_based_0_1.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/terrain/ttdb_terrain_image_based_1_1.ttpf	1890978048	ttdb_data	Game/data/ttdb/terrain/ttdb_terrain_image_based_1_1.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/ui/._platform.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/ui/._platform.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/ui/._ttdb_ui.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/ui/._ttdb_ui.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/ui/platform.ttpf	222976	ttdb_data	Game/data/ttdb/ui/platform.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/ui/ttdb_ui.ttpf	845115648	ttdb_data	Game/data/ttdb/ui/ttdb_ui.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vehicles/._ttdb_vehicles.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vehicles/._ttdb_vehicles.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vehicles/._ttdb_vehicles_loose_0_1.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vehicles/._ttdb_vehicles_loose_0_1.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vehicles/._ttdb_vehicles_loose_1_1.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vehicles/._ttdb_vehicles_loose_1_1.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vehicles/ttdb_vehicles.ttpf	195418624	ttdb_data	Game/data/ttdb/vehicles/ttdb_vehicles.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vehicles/ttdb_vehicles_loose_0_1.ttpf	838474496	ttdb_data	Game/data/ttdb/vehicles/ttdb_vehicles_loose_0_1.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vehicles/ttdb_vehicles_loose_1_1.ttpf	890206208	ttdb_data	Game/data/ttdb/vehicles/ttdb_vehicles_loose_1_1.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vfx/._ttdb_vfx.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vfx/._ttdb_vfx.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/vfx/ttdb_vfx.ttpf	238897664	ttdb_data	Game/data/ttdb/vfx/ttdb_vfx.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/weapons/._ttdb_weapons.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/weapons/._ttdb_weapons.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/weapons/._weapon_liveries.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/weapons/._weapon_liveries.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/weapons/ttdb_weapons.ttpf	1421518080	ttdb_data	Game/data/ttdb/weapons/ttdb_weapons.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/data/ttdb/weapons/weapon_liveries.ttpf	739758848	ttdb_data	Game/data/ttdb/weapons/weapon_liveries.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._core_bvh4	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._core_bvh4	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._core_licenses	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._core_licenses	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._core_restofworld	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._core_restofworld	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._core_restofworld001	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._core_restofworld001	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._shared_minigame000	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._shared_minigame000	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._shared_minigame000_bvh4	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._shared_minigame000_bvh4	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._story000	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._story000	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._story000_bvh4	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._story000_bvh4	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._story000_restofworld	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/._story000_restofworld	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_bvh4/._core_bvh4.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_bvh4/._core_bvh4.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_bvh4/core_bvh4.rpf	8297921520	rpf_archive	Game/pack/core_bvh4/core_bvh4.rpf	Pack archive; keep the .rpf basename and pack/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_licenses/._core_licenses_data.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_licenses/._core_licenses_data.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_licenses/core_licenses_data.rpf	13536	rpf_archive	Game/pack/core_licenses/core_licenses_data.rpf	Pack archive; keep the .rpf basename and pack/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/._core_restofworld.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/._core_restofworld.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/._data	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/._data	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/core_restofworld.rpf	1295760752	rpf_archive	Game/pack/core_restofworld/core_restofworld.rpf	Pack archive; keep the .rpf basename and pack/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/._ttdb	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/._ttdb	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/._peds	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/._peds	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/._props	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/._props	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/._textures_loose.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/._textures_loose.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/._ui	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/._ui	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/._vfx	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/._vfx	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/textures_loose.ttpf	21081856	ttdb_data	Game/pack/core_restofworld/data/ttdb/textures_loose.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/peds/._ttdb_peds.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/peds/._ttdb_peds.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/peds/ttdb_peds.ttpf	24529408	ttdb_data	Game/pack/core_restofworld/data/ttdb/peds/ttdb_peds.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/props/._ttdb_props.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/props/._ttdb_props.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/props/ttdb_props.ttpf	35286784	ttdb_data	Game/pack/core_restofworld/data/ttdb/props/ttdb_props.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/ui/._ttdb_ui.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/ui/._ttdb_ui.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/ui/ttdb_ui.ttpf	4729600	ttdb_data	Game/pack/core_restofworld/data/ttdb/ui/ttdb_ui.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/vfx/._ttdb_vfx.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/vfx/._ttdb_vfx.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld/data/ttdb/vfx/ttdb_vfx.ttpf	3129600	ttdb_data	Game/pack/core_restofworld/data/ttdb/vfx/ttdb_vfx.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/._core_restofworld001.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/._core_restofworld001.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/._data	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/._data	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/core_restofworld001.rpf	791984	rpf_archive	Game/pack/core_restofworld001/core_restofworld001.rpf	Pack archive; keep the .rpf basename and pack/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/data/._ttdb	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/data/._ttdb	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/data/ttdb/._ui	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/data/ttdb/._ui	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/data/ttdb/ui/._ttdb_ui.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/data/ttdb/ui/._ttdb_ui.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/core_restofworld001/data/ttdb/ui/ttdb_ui.ttpf	38656	ttdb_data	Game/pack/core_restofworld001/data/ttdb/ui/ttdb_ui.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/._data	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/._data	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/._shared_minigame000.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/._shared_minigame000.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/shared_minigame000.rpf	810581008	rpf_archive	Game/pack/shared_minigame000/shared_minigame000.rpf	Pack archive; keep the .rpf basename and pack/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/._ttdb	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/._ttdb	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/ttdb/._maps	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/ttdb/._maps	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/ttdb/._terrain	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/ttdb/._terrain	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/ttdb/maps/._ttdb_maps.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/ttdb/maps/._ttdb_maps.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/ttdb/maps/ttdb_maps.ttpf	193522176	ttdb_data	Game/pack/shared_minigame000/data/ttdb/maps/ttdb_maps.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/ttdb/terrain/._ttdb_terrain_image_based.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/ttdb/terrain/._ttdb_terrain_image_based.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000/data/ttdb/terrain/ttdb_terrain_image_based.ttpf	1427712	ttdb_data	Game/pack/shared_minigame000/data/ttdb/terrain/ttdb_terrain_image_based.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000_bvh4/._shared_minigame000_bvh4.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000_bvh4/._shared_minigame000_bvh4.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/shared_minigame000_bvh4/shared_minigame000_bvh4.rpf	61987040	rpf_archive	Game/pack/shared_minigame000_bvh4/shared_minigame000_bvh4.rpf	Pack archive; keep the .rpf basename and pack/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/._data	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/._data	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/._story000.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/._story000.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/._story000_script.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/._story000_script.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/story000.rpf	20022508672	rpf_archive	Game/pack/story000/story000.rpf	Pack archive; keep the .rpf basename and pack/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/story000_script.rpf	78023728	rpf_archive	Game/pack/story000/story000_script.rpf	Pack archive; keep the .rpf basename and pack/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/._ttdb	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/._ttdb	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/._maps	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/._maps	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/._terrain	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/._terrain	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/._vfx	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/._vfx	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/maps/._ttdb_maps.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/maps/._ttdb_maps.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/maps/ttdb_maps.ttpf	697378560	ttdb_data	Game/pack/story000/data/ttdb/maps/ttdb_maps.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/terrain/._ttdb_terrain_image_based.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/terrain/._ttdb_terrain_image_based.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/terrain/ttdb_terrain_image_based.ttpf	222333440	ttdb_data	Game/pack/story000/data/ttdb/terrain/ttdb_terrain_image_based.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/vfx/._ttdb_vfx.ttpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/vfx/._ttdb_vfx.ttpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000/data/ttdb/vfx/ttdb_vfx.ttpf	3357184	ttdb_data	Game/pack/story000/data/ttdb/vfx/ttdb_vfx.ttpf	TTDB data; keep the data/ttdb/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000_bvh4/._story000_bvh4.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000_bvh4/._story000_bvh4.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000_bvh4/story000_bvh4.rpf	5632	rpf_archive	Game/pack/story000_bvh4/story000_bvh4.rpf	Pack archive; keep the .rpf basename and pack/ path
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000_restofworld/._story000_restofworld.rpf	4096	macos_metadata	omit/GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000_restofworld/._story000_restofworld.rpf	AppleDouble sidecar; not game data; omit from the runtime copy
+GTA6.Xbox.v1.0.2.1-CYBERLEEK/pack/story000_restofworld/story000_restofworld.rpf	198354992	rpf_archive	Game/pack/story000_restofworld/story000_restofworld.rpf	Pack archive; keep the .rpf basename and pack/ path

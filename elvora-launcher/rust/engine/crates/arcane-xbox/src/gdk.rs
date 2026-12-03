@@ -290,6 +290,9 @@ pub enum GdkStatus {
     OutOfMemory,
     /// The call completed but the API contract says it failed (for example a null thread handle).
     Failure,
+    /// The operation is correct but must wait for another host thread; the dispatcher releases
+    /// the GDK mutex, yields and retries instead of blocking while holding it.
+    Contended,
     /// A real implementation is possible but is not written yet.
     NotSupported(&'static str),
     /// The export is not in this layer's table.
@@ -307,6 +310,7 @@ impl GdkStatus {
             Self::InvalidParameter => "invalid-parameter",
             Self::OutOfMemory => "out-of-memory",
             Self::Failure => "failure",
+            Self::Contended => "contended",
             Self::NotSupported(_) => "not-supported",
             Self::NotImplemented(_) => "not-implemented",
         }
@@ -361,6 +365,143 @@ pub struct HeapStats {
 struct FreeRun {
     offset: u64,
     size: u64,
+}
+
+/// CRT `malloc` blocks carry a 16-byte header immediately before the returned pointer. The
+/// header stores the whole block size (including itself) and a magic value so `free` can reject
+/// pointers that did not come from this allocator and catch a double free.
+const CRT_HEADER_BYTES: u64 = 16;
+const CRT_ALIGNMENT: u64 = 16;
+const CRT_MAGIC: u64 = 0x454c_5643_5254_3031; // "ELVCRT01"
+const CRT_ARENA_MIN: u64 = 0x4_0000; // 256 KiB of virtual address space per arena
+const CRT_ARENA_ALIGN: u64 = ALLOCATION_GRANULARITY;
+
+/// A CRT arena. Its free list is in arena-relative offsets, so a block can be freed without
+/// knowing which page it came from.
+#[derive(Default)]
+struct CrtArena {
+    base: u64,
+    size: u64,
+    free: Vec<FreeRun>,
+}
+
+impl CrtArena {
+    fn take(&mut self, total: u64) -> Option<u64> {
+        let index = self.free.iter().position(|run| run.size >= total)?;
+        let run = self.free[index];
+        if run.size == total {
+            self.free.remove(index);
+        } else {
+            self.free[index].offset += total;
+            self.free[index].size -= total;
+        }
+        Some(run.offset)
+    }
+
+    fn release(&mut self, offset: u64, total: u64) {
+        self.free.push(FreeRun {
+            offset,
+            size: total,
+        });
+        self.free.sort_by_key(|run| run.offset);
+        let mut merged: Vec<FreeRun> = Vec::with_capacity(self.free.len());
+        for run in self.free.drain(..) {
+            if let Some(previous) = merged.last_mut() {
+                if previous.offset + previous.size == run.offset {
+                    previous.size += run.size;
+                    continue;
+                }
+            }
+            merged.push(run);
+        }
+        self.free = merged;
+    }
+}
+
+/// The CRT heap. It is deliberately separate from `XMemVirtualAlloc`: CRT small-object
+/// allocations must not consume the GDK heap's 64 KiB granularity or its bounded 8 MiB budget.
+#[derive(Default)]
+struct CrtHeap {
+    arenas: Vec<CrtArena>,
+}
+
+impl CrtHeap {
+    fn allocate(&mut self, memory: &mut dyn Memory, total: u64) -> Result<Option<u64>, GdkError> {
+        for arena in &mut self.arenas {
+            let Some(offset) = arena.take(total) else {
+                continue;
+            };
+            let block = arena.base + offset;
+            let mut header = [0_u8; CRT_HEADER_BYTES as usize];
+            header[..8].copy_from_slice(&total.to_le_bytes());
+            header[8..].copy_from_slice(&CRT_MAGIC.to_le_bytes());
+            memory
+                .write(block, &header)
+                .map_err(|_| GdkError::GuestMemory(block, CRT_HEADER_BYTES as usize))?;
+            return Ok(Some(block + CRT_HEADER_BYTES));
+        }
+        Ok(None)
+    }
+
+    fn block_total(&self, memory: &dyn Memory, pointer: u64) -> Option<u64> {
+        for arena in &self.arenas {
+            let Some(relative) = pointer.checked_sub(arena.base + CRT_HEADER_BYTES) else {
+                continue;
+            };
+            if relative >= arena.size {
+                continue;
+            }
+            let block = pointer - CRT_HEADER_BYTES;
+            let mut header = [0_u8; CRT_HEADER_BYTES as usize];
+            memory.read(block, &mut header).ok()?;
+            let total = u64::from_le_bytes(header[..8].try_into().ok()?);
+            let magic = u64::from_le_bytes(header[8..].try_into().ok()?);
+            if magic == CRT_MAGIC
+                && total >= CRT_HEADER_BYTES
+                && relative
+                    .checked_add(total)
+                    .is_some_and(|end| end <= arena.size)
+            {
+                return Some(total);
+            }
+            return None;
+        }
+        None
+    }
+
+    fn release(&mut self, memory: &mut dyn Memory, pointer: u64) -> Result<bool, GdkError> {
+        for arena in &mut self.arenas {
+            let Some(relative) = pointer.checked_sub(arena.base + CRT_HEADER_BYTES) else {
+                continue;
+            };
+            if relative >= arena.size {
+                continue;
+            }
+            let block = pointer - CRT_HEADER_BYTES;
+            let mut header = [0_u8; CRT_HEADER_BYTES as usize];
+            if memory.read(block, &mut header).is_err() {
+                return Ok(false);
+            }
+            let total = u64::from_le_bytes(header[..8].try_into().expect("CRT size field"));
+            let magic = u64::from_le_bytes(header[8..].try_into().expect("CRT magic field"));
+            if magic != CRT_MAGIC
+                || total < CRT_HEADER_BYTES
+                || relative
+                    .checked_add(total)
+                    .is_none_or(|end| end > arena.size)
+            {
+                return Ok(false);
+            }
+            // Invalidate the header before releasing the range. A second free of the same
+            // pointer is rejected instead of creating two overlapping free runs.
+            memory
+                .write(block, &[0_u8; CRT_HEADER_BYTES as usize])
+                .map_err(|_| GdkError::GuestMemory(block, CRT_HEADER_BYTES as usize))?;
+            arena.release(relative, total);
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Default)]
@@ -476,6 +617,9 @@ pub struct Gdk {
     /// Dynamic exports with a registered host-call token. `GetProcAddress` returns only these
     /// tokens; an unknown name still fails with ERROR_PROC_NOT_FOUND.
     dynamic_exports: HashMap<(String, String), u64>,
+    /// Export tables of the support DLLs the loader mapped. A dynamic lookup against a shipped
+    /// image returns the export's real guest address, not a host token.
+    support_exports: Option<Arc<crate::exports::ExportIndex>>,
     critical_sections: HashMap<u64, CriticalSectionState>,
     srw_locks: HashMap<u64, SrwLockState>,
     registry_requests: Vec<(u64, String)>,
@@ -551,6 +695,8 @@ pub struct Gdk {
     /// block). The title can see their addresses but must not be able to free them back into
     /// the heap and have them reused while a vtable or the argv array still points there.
     internal_allocations: Vec<(u64, u64)>,
+    /// Small-object allocations made through the CRT heap (`malloc`, `calloc`, `realloc`).
+    crt: CrtHeap,
     /// One queue object per created queue, keyed by an internal id, plus the guest handles that
     /// refer to it. Duplicating a handle must not clone the queue: both handles have to observe
     /// the same ports, termination state and lifetime.
@@ -609,6 +755,7 @@ impl Gdk {
             modules: Vec::new(),
             dynamic_requests: Vec::new(),
             dynamic_exports: HashMap::new(),
+            support_exports: None,
             critical_sections: HashMap::new(),
             srw_locks: HashMap::new(),
             registry_requests: Vec::new(),
@@ -651,6 +798,7 @@ impl Gdk {
             time_sensitive_threads: HashSet::new(),
             current_task_queue: 0,
             internal_allocations: Vec::new(),
+            crt: CrtHeap::default(),
             task_queues: HashMap::new(),
             task_queue_handles: HashMap::new(),
             next_task_queue_handle: 0x6a00_0000_0000,
@@ -797,6 +945,156 @@ impl Gdk {
             free_requests: self.free_requests,
             allocation_failures: self.allocation_failures,
             free_fragments: self.free.len() as u64,
+        }
+    }
+
+    /// Allocates one CRT block. New arenas come from the unified guest space when one is bound
+    /// (the real loader path); the detached test path falls back to the bounded GDK heap. The
+    /// two paths never share bookkeeping: a CRT arena is marked runtime-owned, so a stray
+    /// `XMemVirtualFree` cannot release it underneath live `malloc` pointers.
+    fn crt_allocate(
+        &mut self,
+        memory: &mut dyn Memory,
+        size: u64,
+    ) -> Result<Option<u64>, GdkError> {
+        let Some(total) = crt_total(size) else {
+            return Ok(None);
+        };
+        if let Some(pointer) = self.crt.allocate(memory, total)? {
+            return Ok(Some(pointer));
+        }
+        let Some(arena_size) = crt_arena_size(total) else {
+            return Ok(None);
+        };
+        let Some((base, length)) = self.crt_new_arena(memory, arena_size)? else {
+            return Ok(None);
+        };
+        self.crt.arenas.push(CrtArena {
+            base,
+            size: length,
+            free: vec![FreeRun {
+                offset: 0,
+                size: length,
+            }],
+        });
+        self.crt.allocate(memory, total)
+    }
+
+    fn crt_new_arena(
+        &mut self,
+        memory: &mut dyn Memory,
+        size: u64,
+    ) -> Result<Option<(u64, u64)>, GdkError> {
+        let Some(aligned) = size
+            .checked_add(CRT_ARENA_ALIGN - 1)
+            .map(|value| value & !(CRT_ARENA_ALIGN - 1))
+        else {
+            return Ok(None);
+        };
+        if let Some(space) = self.space.clone() {
+            let result = space
+                .with(|space| {
+                    space.allocate(
+                        aligned,
+                        0x1000,
+                        Protection::ReadWrite,
+                        RegionKind::Heap,
+                        "crt heap",
+                    )
+                })
+                .map_err(|_| {
+                    GdkError::InvalidParameter("the guest address space lock is unavailable".into())
+                })?;
+            let Ok(region) = result else {
+                return Ok(None);
+            };
+            self.internal_allocations.push((region.start, region.len));
+            return Ok(Some((region.start, region.len)));
+        }
+        let (base, status) = self.virtual_alloc(memory, &[0, aligned, 0, 0])?;
+        if !status.is_success() || base == 0 {
+            return Ok(None);
+        }
+        self.internal_allocations.push((base, aligned));
+        Ok(Some((base, aligned)))
+    }
+
+    fn crt_malloc(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let size = arguments.first().copied().unwrap_or(0);
+        let Some(pointer) = self.crt_allocate(memory, size)? else {
+            return Ok((0, GdkStatus::OutOfMemory));
+        };
+        if trace_enabled() {
+            eprintln!("[CRT] malloc size=0x{size:x} -> 0x{pointer:x}");
+        }
+        Ok((pointer, GdkStatus::Success))
+    }
+
+    fn crt_calloc(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let count = arguments.first().copied().unwrap_or(0);
+        let size = arguments.get(1).copied().unwrap_or(0);
+        let Some(total) = count.checked_mul(size) else {
+            return Ok((0, GdkStatus::InvalidParameter));
+        };
+        let Some(pointer) = self.crt_allocate(memory, total)? else {
+            return Ok((0, GdkStatus::OutOfMemory));
+        };
+        zero_guest(memory, pointer, total)?;
+        if trace_enabled() {
+            eprintln!("[CRT] calloc count=0x{count:x} size=0x{size:x} -> 0x{pointer:x}");
+        }
+        Ok((pointer, GdkStatus::Success))
+    }
+
+    fn crt_realloc(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let pointer = arguments.first().copied().unwrap_or(0);
+        let size = arguments.get(1).copied().unwrap_or(0);
+        if pointer == 0 {
+            return self.crt_malloc(memory, &[size]);
+        }
+        if size == 0 {
+            return Ok((0, self.crt_free(memory, pointer)?));
+        }
+        let Some(total) = self.crt.block_total(memory, pointer) else {
+            return Ok((0, GdkStatus::InvalidParameter));
+        };
+        let payload = total - CRT_HEADER_BYTES;
+        if size <= payload {
+            return Ok((pointer, GdkStatus::Success));
+        }
+        let Some(new_pointer) = self.crt_allocate(memory, size)? else {
+            return Ok((0, GdkStatus::OutOfMemory));
+        };
+        copy_guest(memory, pointer, new_pointer, payload)?;
+        if !self.crt.release(memory, pointer)? {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        if trace_enabled() {
+            eprintln!("[CRT] realloc 0x{pointer:x} -> 0x{new_pointer:x} size=0x{size:x}");
+        }
+        Ok((new_pointer, GdkStatus::Success))
+    }
+
+    fn crt_free(&mut self, memory: &mut dyn Memory, pointer: u64) -> Result<GdkStatus, GdkError> {
+        if pointer == 0 {
+            return Ok(GdkStatus::Success);
+        }
+        if self.crt.release(memory, pointer)? {
+            Ok(GdkStatus::Success)
+        } else {
+            Ok(GdkStatus::InvalidParameter)
         }
     }
 
@@ -1013,6 +1311,13 @@ impl Gdk {
                 }
                 (_, "__p___argv") => (self.crt_argv(memory)?, GdkStatus::Success),
                 (_, "__p___argc") => (self.crt_argc(memory)?, GdkStatus::Success),
+                (_, "malloc") | (_, "_malloc_base") => self.crt_malloc(memory, arguments)?,
+                (_, "calloc") | (_, "_calloc_base") => self.crt_calloc(memory, arguments)?,
+                (_, "realloc") | (_, "_realloc_base") => self.crt_realloc(memory, arguments)?,
+                (_, "free") | (_, "_free_base") => {
+                    let pointer = arguments.first().copied().unwrap_or(0);
+                    (0, self.crt_free(memory, pointer)?)
+                }
                 (_, "WSAStartup") => self.wsa_startup(memory, arguments)?,
                 (_, "WSACleanup") => self.wsa_cleanup(),
                 (_, "WSAGetLastError") => (u64::from(self.wsa_last_error), GdkStatus::Success),
@@ -1025,6 +1330,12 @@ impl Gdk {
                 ),
                 ("xmem", "XMemVirtualAlloc") => self.virtual_alloc(memory, arguments)?,
                 ("xmem", "XMemVirtualFree") => self.virtual_free(arguments),
+                ("xmem", "XMemAlloc") | ("xmem", "XMemAllocDefault") => {
+                    self.default_xmem_alloc(memory, arguments)?
+                }
+                ("xmem", "XMemFree") | ("xmem", "XMemFreeDefault") => {
+                    self.default_xmem_free(arguments)
+                }
                 ("xmem", "XMemGetStats") => self.get_stats(memory, arguments)?,
                 ("d3d12_xs", function) if function.starts_with("D3D12X") => (
                     0,
@@ -1057,7 +1368,9 @@ impl Gdk {
             }
             }
         };
-        self.push_call(module, function.to_owned(), status);
+        if status != GdkStatus::Contended {
+            self.push_call(module, function.to_owned(), status);
+        }
         Ok(GdkCall { value, status })
     }
 
@@ -2943,9 +3256,9 @@ impl Gdk {
         Ok(pointer)
     }
 
-    /// Acquires an SRW lock in exclusive or shared mode. A conflicting holder would block on
-    /// Windows; this runtime cannot suspend a guest thread, so the blocking form reports that
-    /// instead of pretending the lock was granted. The try form correctly returns FALSE.
+    /// Acquires an SRW lock in exclusive or shared mode. A conflicting holder blocks on Windows;
+    /// this handler reports `Contended` so the dispatcher can wait without holding the GDK mutex.
+    /// The try form correctly returns FALSE instead of waiting.
     fn acquire_srw_lock(
         &mut self,
         arguments: &[u64],
@@ -2959,30 +3272,42 @@ impl Gdk {
         let current = std::thread::current().id();
         let state = self.srw_locks.entry(pointer).or_default();
         if exclusive {
+            if state.exclusive == Some(current) {
+                return if try_only {
+                    (0, GdkStatus::Success)
+                } else {
+                    (
+                        0,
+                        GdkStatus::NotSupported("an SRW exclusive lock is not recursive"),
+                    )
+                };
+            }
             if state.exclusive.is_some() || state.shared != 0 {
                 return if try_only {
                     (0, GdkStatus::Success)
                 } else {
-                    (
-                        0,
-                        GdkStatus::NotSupported(
-                            "contended SRW lock cannot block in this single-process runtime",
-                        ),
-                    )
+                    (0, GdkStatus::Contended)
                 };
             }
             state.exclusive = Some(current);
         } else {
-            if state.exclusive.is_some() {
+            if state.exclusive == Some(current) {
                 return if try_only {
                     (0, GdkStatus::Success)
                 } else {
                     (
                         0,
                         GdkStatus::NotSupported(
-                            "contended SRW lock cannot block in this single-process runtime",
+                            "a shared SRW acquisition while holding exclusive is not recursive",
                         ),
                     )
+                };
+            }
+            if state.exclusive.is_some() {
+                return if try_only {
+                    (0, GdkStatus::Success)
+                } else {
+                    (0, GdkStatus::Contended)
                 };
             }
             state.shared = state.shared.saturating_add(1);
@@ -3242,7 +3567,7 @@ impl Gdk {
             read_ansi_string(memory, name_pointer)?
         };
         let lower = name.to_ascii_lowercase();
-        if !is_provider_module(&lower) {
+        if !self.can_provide(&lower) {
             crate::windows::set_last_error(126); // ERROR_MOD_NOT_FOUND
             return Ok((0, GdkStatus::Success));
         }
@@ -3325,7 +3650,7 @@ impl Gdk {
         {
             return Ok((*handle, GdkStatus::Success));
         }
-        if !is_provider_module(basename) {
+        if !self.can_provide(basename) {
             crate::windows::set_last_error(ERROR_MOD_NOT_FOUND);
             return Ok((0, GdkStatus::Success));
         }
@@ -3360,6 +3685,22 @@ impl Gdk {
         let name = read_ansi_string(memory, name_pointer)?;
         self.dynamic_requests
             .push((module_name.clone(), name.clone()));
+        // A shipped image owns its module: return the export's real guest address. Only when the
+        // module has no image does the host-call token table answer.
+        if let Some(index) = self.support_exports.as_deref() {
+            if let crate::exports::Lookup::Found(found) =
+                index.lookup(&module_name, crate::exports::SymbolRef::Name(&name))
+            {
+                if trace_enabled() {
+                    eprintln!(
+                        "[DYNAMIC] {}!{} -> guest export 0x{:x}",
+                        module_name, name, found.address
+                    );
+                }
+                crate::windows::set_last_error(0);
+                return Ok((found.address, GdkStatus::Success));
+            }
+        }
         if let Some(token) = self
             .dynamic_exports
             .get(&(normalize_module(&module_name), name.clone()))
@@ -3388,6 +3729,21 @@ impl Gdk {
         self.dynamic_exports = exports;
     }
 
+    /// Makes the support images' export tables available to `LoadLibraryEx` and
+    /// `GetProcAddress`, so a dynamic lookup can reach real guest code.
+    pub fn set_support_exports(&mut self, exports: Arc<crate::exports::ExportIndex>) {
+        self.support_exports = Some(exports);
+    }
+
+    /// Whether a module name has a provider: a host module or a loaded support image.
+    fn can_provide(&self, module: &str) -> bool {
+        is_provider_module(module)
+            || self
+                .support_exports
+                .as_ref()
+                .is_some_and(|index| index.contains_module(module))
+    }
+
     pub(crate) fn enter_critical_section(
         &mut self,
         memory: &mut dyn Memory,
@@ -3407,12 +3763,7 @@ impl Gdk {
             Some(owner) if owner == current => {
                 state.recursion = state.recursion.saturating_add(1);
             }
-            Some(_) => return Ok((
-                0,
-                GdkStatus::NotSupported(
-                    "contended EnterCriticalSection cannot block in this single-process runtime",
-                ),
-            )),
+            Some(_) => return Ok((0, GdkStatus::Contended)),
         }
         let recursion = state.recursion;
         memory
@@ -3738,6 +4089,37 @@ impl Gdk {
         Ok((0, status))
     }
 
+    /// The default `XMemAlloc`/`XMemAllocDefault` heap hook. Only the zero/default attribute set
+    /// is modelled: that is a genuine heap allocation with the existing 64 KiB granularity. A
+    /// title that asks for a graphics/physical page class gets an explicit refusal rather than a
+    /// normal heap pointer disguised as another memory type.
+    fn default_xmem_alloc(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let size = arguments.first().copied().unwrap_or(0);
+        let attributes = arguments.get(1).copied().unwrap_or(0);
+        if attributes != 0 {
+            return self.failed_allocation(GdkStatus::NotSupported(
+                "XMemAlloc attributes other than the default heap are not modelled",
+            ));
+        }
+        let (pointer, status) = self.virtual_alloc(memory, &[0, size, 0, 0])?;
+        Ok((if status.is_success() { pointer } else { 0 }, status))
+    }
+
+    /// The default `XMemFree`/`XMemFreeDefault` hook. The pointer, not the attribute word, owns
+    /// the allocation; an invalid pointer is reported rather than silently ignored.
+    fn default_xmem_free(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
+        let address = arguments.first().copied().unwrap_or(0);
+        if address == 0 {
+            return (0, GdkStatus::Success);
+        }
+        let (_, status) = self.virtual_free(&[address, 0, 0]);
+        (0, status)
+    }
+
     /// Reserves a GPU-scale window in the unified guest space. This is a reservation, not a
     /// promise that 24 GiB of host RAM is resident: anonymous pages stay zero-filled and are only
     /// backed when the guest or the graphics backend touches them. The guest-visible base is a
@@ -3980,6 +4362,24 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
     if module == "xcrdapi" && function == "DStorageGetFactory" {
         return Ok(());
     }
+    // The UCRT heap exports are implemented by the CRT arena in this layer, not by the
+    // stateless Windows table. Both the API-set name and msvcrt are accepted so an older
+    // import table cannot bypass the allocator.
+    if matches!(module.as_str(), "api-ms-win-crt-heap-l1-1-0" | "msvcrt")
+        && matches!(
+            function,
+            "malloc"
+                | "calloc"
+                | "realloc"
+                | "free"
+                | "_malloc_base"
+                | "_calloc_base"
+                | "_realloc_base"
+                | "_free_base"
+        )
+    {
+        return Ok(());
+    }
     if crate::windows::resolve_export(&module, function) {
         return Ok(());
     }
@@ -4012,6 +4412,23 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
     } else {
         Err("export is not in the Elvora GDK table".to_owned())
     }
+}
+
+/// Exports whose handler is real but deliberately narrower than the public contract. The loader
+/// installs the handler token and reports the import as `Partial`; it never counts it as bound or
+/// as a reason that the image is startable. This is the honest boundary for the default
+/// `XMemAlloc`/`XMemFree` hooks: they model the default heap with the zero attribute word only,
+/// not custom allocation hooks, physical pages, tools memory or working-set classes.
+pub fn partial_export(module: &str, function: &str) -> Option<&'static str> {
+    let module = normalize_module(module);
+    (module == "xmem"
+        && matches!(
+            function,
+            "XMemAlloc" | "XMemAllocDefault" | "XMemFree" | "XMemFreeDefault"
+        ))
+    .then_some(
+        "default-heap zero-attribute subset only; allocation hooks, non-heap attributes and physical/tools memory are not modelled",
+    )
 }
 
 /// `xmem.dll` and `D3D12_XS.DLL` name the same module; compare without case or extension.
@@ -4057,6 +4474,43 @@ fn winmain_arguments(command_line: &str) -> &str {
             .map_or("", |(index, _)| &trimmed[index..])
     };
     rest.trim_start()
+}
+
+fn crt_total(size: u64) -> Option<u64> {
+    size.max(1)
+        .checked_add(CRT_HEADER_BYTES)?
+        .checked_add(CRT_ALIGNMENT - 1)
+        .map(|value| value & !(CRT_ALIGNMENT - 1))
+}
+
+fn crt_arena_size(total: u64) -> Option<u64> {
+    total
+        .max(CRT_ARENA_MIN)
+        .checked_add(CRT_ARENA_ALIGN - 1)
+        .map(|value| value & !(CRT_ARENA_ALIGN - 1))
+}
+
+fn copy_guest(
+    memory: &mut dyn Memory,
+    mut source: u64,
+    mut destination: u64,
+    mut length: u64,
+) -> Result<(), GdkError> {
+    const CHUNK: usize = 8 * 1024;
+    let mut buffer = [0_u8; CHUNK];
+    while length != 0 {
+        let chunk = usize::try_from(length.min(CHUNK as u64)).unwrap_or(CHUNK);
+        memory
+            .read(source, &mut buffer[..chunk])
+            .map_err(|_| GdkError::GuestMemory(source, chunk))?;
+        memory
+            .write(destination, &buffer[..chunk])
+            .map_err(|_| GdkError::GuestMemory(destination, chunk))?;
+        length -= chunk as u64;
+        source = source.wrapping_add(chunk as u64);
+        destination = destination.wrapping_add(chunk as u64);
+    }
+    Ok(())
 }
 
 fn align_eight(value: u64) -> u64 {
@@ -4303,10 +4757,11 @@ mod tests {
         );
         assert!(call("AcquireSRWLockShared").status.is_success());
         assert!(call("AcquireSRWLockShared").status.is_success());
-        assert!(matches!(
+        assert_eq!(
             call("AcquireSRWLockExclusive").status,
-            GdkStatus::NotSupported(_)
-        ));
+            GdkStatus::Contended,
+            "another holder is reported to the dispatcher, which waits without the GDK lock"
+        );
         assert!(call("ReleaseSRWLockShared").status.is_success());
         assert!(call("ReleaseSRWLockShared").status.is_success());
         assert_eq!(
@@ -4315,6 +4770,140 @@ mod tests {
         );
         assert!(call("AcquireSRWLockExclusive").status.is_success());
         assert!(call("ReleaseSRWLockExclusive").status.is_success());
+    }
+
+    #[test]
+    fn contended_critical_section_waits_without_guest_side_effects() {
+        use std::sync::{mpsc, Mutex};
+
+        let gdk = Arc::new(Mutex::new(gdk()));
+        let image = Arc::new(Mutex::new(Image::new(0x100, 0x4_0000)));
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner_gdk = Arc::clone(&gdk);
+        let owner_image = Arc::clone(&image);
+        let owner = std::thread::spawn(move || {
+            {
+                let mut gdk = owner_gdk.lock().expect("gdk");
+                let mut image = owner_image.lock().expect("image");
+                gdk.enter_critical_section(&mut *image, &[0x40])
+                    .expect("owner enter");
+            }
+            held_tx.send(()).expect("held");
+            release_rx.recv().expect("release");
+            let mut gdk = owner_gdk.lock().expect("gdk");
+            let mut image = owner_image.lock().expect("image");
+            gdk.leave_critical_section(&mut *image, &[0x40])
+                .expect("owner leave");
+        });
+        held_rx.recv().expect("owner holds the section");
+        {
+            let mut gdk = gdk.lock().expect("gdk");
+            let mut image = image.lock().expect("image");
+            let attempted = gdk
+                .enter_critical_section(&mut *image, &[0x40])
+                .expect("contended enter");
+            assert_eq!(attempted.1, GdkStatus::Contended);
+            assert_eq!(
+                &image.0[0x48..0x4c],
+                [0xff; 4],
+                "the owner's -1 lock word must survive the failed attempt"
+            );
+        }
+        release_tx.send(()).expect("release owner");
+        owner.join().expect("owner thread");
+        {
+            let mut gdk = gdk.lock().expect("gdk");
+            let mut image = image.lock().expect("image");
+            assert_eq!(
+                gdk.enter_critical_section(&mut *image, &[0x40])
+                    .expect("retry enter")
+                    .1,
+                GdkStatus::Success
+            );
+            assert!(gdk
+                .leave_critical_section(&mut *image, &[0x40])
+                .expect("retry leave")
+                .1
+                .is_success());
+        }
+    }
+
+    #[test]
+    fn contended_srw_lock_reports_a_wait_without_mutating_guest_memory() {
+        use std::sync::{mpsc, Mutex};
+
+        let gdk = Arc::new(Mutex::new(gdk()));
+        let image = Arc::new(Mutex::new(Image::new(0x100, 0x4_0000)));
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner_gdk = Arc::clone(&gdk);
+        let owner_image = Arc::clone(&image);
+        let owner = std::thread::spawn(move || {
+            {
+                let mut gdk = owner_gdk.lock().expect("gdk");
+                let mut image = owner_image.lock().expect("image");
+                assert!(gdk
+                    .call(
+                        &mut *image,
+                        "api-ms-win-core-synch-l1-1-0.dll",
+                        "AcquireSRWLockExclusive",
+                        &[0x80]
+                    )
+                    .expect("owner acquire")
+                    .status
+                    .is_success());
+            }
+            held_tx.send(()).expect("held");
+            release_rx.recv().expect("release");
+            let mut gdk = owner_gdk.lock().expect("gdk");
+            let mut image = owner_image.lock().expect("image");
+            gdk.call(
+                &mut *image,
+                "api-ms-win-core-synch-l1-1-0.dll",
+                "ReleaseSRWLockExclusive",
+                &[0x80],
+            )
+            .expect("owner release");
+        });
+        held_rx.recv().expect("owner holds the SRW lock");
+        {
+            let mut gdk = gdk.lock().expect("gdk");
+            let mut image = image.lock().expect("image");
+            let attempted = gdk
+                .call(
+                    &mut *image,
+                    "api-ms-win-core-synch-l1-1-0.dll",
+                    "AcquireSRWLockExclusive",
+                    &[0x80],
+                )
+                .expect("contended acquire");
+            assert_eq!(attempted.status, GdkStatus::Contended);
+            assert_eq!(&image.0[0x80..0x88], [0_u8; 8]);
+        }
+        release_tx.send(()).expect("release owner");
+        owner.join().expect("owner thread");
+        {
+            let mut gdk = gdk.lock().expect("gdk");
+            let mut image = image.lock().expect("image");
+            assert!(gdk
+                .call(
+                    &mut *image,
+                    "api-ms-win-core-synch-l1-1-0.dll",
+                    "AcquireSRWLockExclusive",
+                    &[0x80]
+                )
+                .expect("retry acquire")
+                .status
+                .is_success());
+            gdk.call(
+                &mut *image,
+                "api-ms-win-core-synch-l1-1-0.dll",
+                "ReleaseSRWLockExclusive",
+                &[0x80],
+            )
+            .expect("retry release");
+        }
     }
 
     #[test]
@@ -4450,6 +5039,168 @@ mod tests {
         assert_eq!(image.heap(reused.value, 5), [0_u8; 5]);
         assert_eq!(gdk.heap_stats().free_fragments, 1);
         assert_eq!(gdk.heap_stats().peak_used, 2 * ALLOCATION_GRANULARITY);
+    }
+
+    #[test]
+    fn default_xmem_allocator_uses_existing_heap_and_refuses_unknown_attributes() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x100, 0x4_0000);
+
+        let allocated = gdk
+            .call(&mut image, "xmem.dll", "XMemAlloc", &[0x100, 0])
+            .expect("default allocation");
+        assert_eq!(allocated.value, HEAP_GUEST_BASE);
+        assert!(allocated.status.is_success());
+        image
+            .write(allocated.value, b"xmem")
+            .expect("allocated memory is guest-writable");
+        assert_eq!(image.heap(allocated.value, 4), b"xmem");
+
+        let default = gdk
+            .call(&mut image, "xmem.dll", "XMemAllocDefault", &[0x200, 0])
+            .expect("default-default allocation");
+        assert_eq!(default.value, HEAP_GUEST_BASE + ALLOCATION_GRANULARITY);
+        assert!(default.status.is_success());
+
+        let freed = gdk
+            .call(&mut image, "xmem.dll", "XMemFree", &[allocated.value, 0])
+            .expect("default free");
+        assert!(freed.status.is_success());
+        let freed_default = gdk
+            .call(
+                &mut image,
+                "xmem.dll",
+                "XMemFreeDefault",
+                &[default.value, 0],
+            )
+            .expect("default-default free");
+        assert!(freed_default.status.is_success());
+        assert_eq!(gdk.heap_stats().used, 0);
+
+        let refused = gdk
+            .call(&mut image, "xmem.dll", "XMemAlloc", &[0x100, 1])
+            .expect("attribute refusal");
+        assert_eq!(refused.value, 0);
+        assert!(matches!(refused.status, GdkStatus::NotSupported(_)));
+        assert_eq!(gdk.heap_stats().allocation_failures, 1);
+
+        let invalid_free = gdk
+            .call(&mut image, "xmem.dll", "XMemFree", &[0xdead, 0])
+            .expect("invalid free");
+        assert_eq!(invalid_free.status, GdkStatus::InvalidParameter);
+
+        for export in [
+            "XMemAlloc",
+            "XMemAllocDefault",
+            "XMemFree",
+            "XMemFreeDefault",
+        ] {
+            assert!(
+                resolve_export("xmem.dll", export).is_err(),
+                "{export} must not be counted as a complete implementation"
+            );
+            assert!(
+                partial_export("xmem.dll", export).is_some(),
+                "{export} must still have an explicitly classified partial handler"
+            );
+        }
+        for export in [
+            "XMemAllocatePhysicalPages",
+            "XMemFreePhysicalPages",
+            "XMemMapPhysicalPages",
+            "XMemTransferMemory",
+        ] {
+            assert!(
+                resolve_export("xmem.dll", export).is_err(),
+                "{export} must remain unresolved until its real semantics exist"
+            );
+        }
+    }
+
+    #[test]
+    fn crt_heap_allocates_zeroes_reallocates_and_reuses_freed_blocks() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x100, 0x4_0000);
+        let module = "api-ms-win-crt-heap-l1-1-0.dll";
+
+        let first = gdk
+            .call(&mut image, module, "malloc", &[0x2d30])
+            .expect("malloc");
+        assert!(first.status.is_success());
+        assert_ne!(first.value, 0);
+        assert_eq!(first.value % CRT_ALIGNMENT, 0, "malloc alignment");
+        image.write(first.value, b"hello").expect("payload write");
+        assert_eq!(image.heap(first.value, 5), b"hello");
+
+        let legacy = gdk
+            .call(&mut image, "msvcrt", "malloc", &[0x20])
+            .expect("msvcrt malloc");
+        assert!(legacy.status.is_success(), "msvcrt resolves at call time");
+        assert_eq!(
+            gdk.call(&mut image, "msvcrt", "free", &[legacy.value])
+                .expect("msvcrt free")
+                .status,
+            GdkStatus::Success
+        );
+
+        let zeroed = gdk
+            .call(&mut image, module, "calloc", &[4, 0x20])
+            .expect("calloc");
+        assert!(zeroed.status.is_success());
+        assert_eq!(image.heap(zeroed.value, 0x80), [0_u8; 0x80]);
+
+        let invalid = gdk
+            .call(&mut image, module, "realloc", &[first.value + 1, 0x10])
+            .expect("invalid realloc");
+        assert_eq!(invalid.status, GdkStatus::InvalidParameter);
+        assert_eq!(
+            image.heap(first.value, 5),
+            b"hello",
+            "invalid realloc keeps the block"
+        );
+
+        let shrunk = gdk
+            .call(&mut image, module, "realloc", &[first.value, 0x10])
+            .expect("shrinking realloc");
+        assert!(shrunk.status.is_success());
+        assert_eq!(shrunk.value, first.value, "shrinking keeps the same block");
+        assert_eq!(image.heap(first.value, 5), b"hello");
+
+        let grown = gdk
+            .call(&mut image, module, "realloc", &[first.value, 0x2e00])
+            .expect("realloc");
+        assert!(grown.status.is_success());
+        assert_ne!(
+            grown.value, first.value,
+            "the block grew into a new arena slot"
+        );
+        assert_eq!(
+            image.heap(grown.value, 5),
+            b"hello",
+            "realloc copies payload"
+        );
+
+        let freed = gdk
+            .call(&mut image, module, "free", &[grown.value])
+            .expect("free");
+        assert!(freed.status.is_success());
+        let reused = gdk
+            .call(&mut image, module, "malloc", &[0x2d30])
+            .expect("reuse");
+        assert!(reused.status.is_success());
+        assert_eq!(
+            reused.value, first.value,
+            "first-fit reuses the freed size class"
+        );
+
+        let double_free = gdk
+            .call(&mut image, module, "free", &[reused.value])
+            .expect("double free is a rejected call");
+        assert!(double_free.status.is_success());
+        let rejected = gdk
+            .call(&mut image, module, "free", &[reused.value])
+            .expect("second free");
+        assert_eq!(rejected.status, GdkStatus::InvalidParameter);
     }
 
     #[test]
@@ -5680,7 +6431,15 @@ mod tests {
                 &mut image,
                 "api-ms-win-core-file-l1-1-0.dll",
                 "CreateFileW",
-                &[0x100, 0x8000_0000, 1, 0, 3, FILE_FLAG_NO_BUFFERING as u64, 0],
+                &[
+                    0x100,
+                    0x8000_0000,
+                    1,
+                    0,
+                    3,
+                    FILE_FLAG_NO_BUFFERING as u64,
+                    0,
+                ],
             )
             .expect("create file")
             .value;
@@ -5792,8 +6551,16 @@ mod tests {
             .value,
             1
         );
-        assert_eq!(read_u64(&image, 0x124) as u32, 0, "explicit read moved the pointer");
-        assert_eq!(&image.0[0x180..0x183], &[0, 0, 0], "explicit read moved EOF");
+        assert_eq!(
+            read_u64(&image, 0x124) as u32,
+            0,
+            "explicit read moved the pointer"
+        );
+        assert_eq!(
+            &image.0[0x180..0x183],
+            &[0, 0, 0],
+            "explicit read moved EOF"
+        );
         assert!(gdk.close_host_file(handle));
         assert_eq!(
             gdk.call(
@@ -5826,10 +6593,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "elvora-overlapped-{}-{stamp}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("elvora-overlapped-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&root).expect("temp package");
         std::fs::write(root.join("appdata0.rpf"), b"01234567").expect("package file");
         let mut gdk = gdk();
@@ -5858,7 +6623,15 @@ mod tests {
                 &mut image,
                 "api-ms-win-core-file-l1-1-0.dll",
                 "CreateFileW",
-                &[0x100, 0x8000_0000, 1, 0, 3, FILE_FLAG_NO_BUFFERING as u64, 0],
+                &[
+                    0x100,
+                    0x8000_0000,
+                    1,
+                    0,
+                    3,
+                    FILE_FLAG_NO_BUFFERING as u64,
+                    0,
+                ],
             )
             .expect("explicit handle")
             .value;
@@ -5928,7 +6701,9 @@ mod tests {
             1
         );
         assert_eq!(&image.0[0x180..0x184], b"0123");
-        image.write(0x1d0, &4_u64.to_le_bytes()).expect("offset four");
+        image
+            .write(0x1d0, &4_u64.to_le_bytes())
+            .expect("offset four");
         image.0[0x180..0x184].fill(0);
         assert_eq!(
             gdk.call(
@@ -5959,7 +6734,9 @@ mod tests {
             1
         );
         assert_eq!(read_u64(&image, 0x124) as u32, 0);
-        image.write(0x1d0, &8_u64.to_le_bytes()).expect("offset eof");
+        image
+            .write(0x1d0, &8_u64.to_le_bytes())
+            .expect("offset eof");
         assert_eq!(
             gdk.call(
                 &mut image,
@@ -7035,5 +7812,62 @@ mod tests {
         assert_eq!(ordinal_export("xmem.dll", 115), None);
         assert!(resolve_export("ws2_32.dll", "WSAStartup").is_ok());
         assert!(resolve_export("ws2_32.dll", "socket").is_err());
+    }
+
+    #[test]
+    fn a_dynamic_lookup_reaches_a_loaded_support_image_export() {
+        use crate::exports::{ExportEntry, ExportIndex, ExportTable, ExportTarget};
+
+        let mut gdk = gdk();
+        let mut table = ExportTable {
+            named: 1,
+            ..ExportTable::default()
+        };
+        table.entries.push(ExportEntry {
+            name: Some("FixtureExport".to_owned()),
+            ordinal: 1,
+            target: ExportTarget::Rva(0x1010),
+        });
+        let mut index = ExportIndex::default();
+        assert!(index.insert("fixture.dll", "fixture.dll", 0x1_9000_0000, table));
+        gdk.set_support_exports(Arc::new(index));
+
+        let mut image = Image::new(0x200, 0x4_0000);
+        assert!(
+            gdk.can_provide("fixture.dll"),
+            "the index must answer for the image"
+        );
+        // `LoadLibraryExW` takes a UTF-16 name; `GetProcAddress` takes an ANSI export name.
+        image
+            .write(0x10, &wide("fixture.dll"))
+            .expect("module name");
+        let loaded = gdk
+            .call(&mut image, "kernel32", "LoadLibraryExW", &[0x10, 0, 0])
+            .expect("LoadLibraryExW");
+        assert_eq!(loaded.status, GdkStatus::Success);
+        assert_ne!(loaded.value, 0, "a loaded image must get a handle");
+
+        image.write(0x40, b"FixtureExport\0").expect("export name");
+        let resolved = gdk
+            .call(
+                &mut image,
+                "kernel32",
+                "GetProcAddress",
+                &[loaded.value, 0x40],
+            )
+            .expect("GetProcAddress");
+        assert_eq!(resolved.value, 0x1_9000_1010);
+
+        // A name the image does not export still fails instead of returning a guessed pointer.
+        image.write(0x60, b"Absent\0").expect("absent name");
+        let missing = gdk
+            .call(
+                &mut image,
+                "kernel32",
+                "GetProcAddress",
+                &[loaded.value, 0x60],
+            )
+            .expect("GetProcAddress");
+        assert_eq!(missing.value, 0);
     }
 }

@@ -4,6 +4,9 @@
 //! downloaded C++ relinker, MoltenVK dylib, or toolkit. It can inspect an image, emit the
 //! protocol hello, or run a self-contained guest fixture through the Rust runtime.
 
+mod metrics;
+mod victory;
+
 use arcane_cpu::{CpuError, Interpreter};
 use arcane_elf::ElfInfo;
 use arcane_hle::Hle;
@@ -12,10 +15,12 @@ use arcane_protocol::{
     Session, MAX_LINE_BYTES,
 };
 use arcane_runtime::{Engine, EngineConfig};
+use metrics::{format_run_metrics, RunMetrics};
 use std::env;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -28,9 +33,11 @@ fn main() -> ExitCode {
         [command, path] if command == "xbox" => xbox(Path::new(path)),
         [command, path, rest @ ..] if command == "xbox-map" => xbox_map(Path::new(path), rest),
         [command, path, rest @ ..] if command == "xbox-load" => xbox_load(Path::new(path), rest),
+        [command, path, rest @ ..] if command == "xbox-apis" => xbox_apis(Path::new(path), rest),
         [command, path, rest @ ..] if command == "xbox-stages" => {
             xbox_stages(Path::new(path), rest)
         }
+        [command, rest @ ..] if command == "victory" => victory::run(rest),
         [command, path, rest @ ..] if command == "run" => run(Path::new(path), rest),
         [command, rest @ ..] if command == "session" => session(rest),
         _ => usage(),
@@ -45,8 +52,12 @@ fn usage() -> ExitCode {
          arcane xbox <dump-folder-or-image>\n       \
          arcane xbox-map <dump-folder-or-image> [--execute <n>] [--allow-shared-wx]\n       \
          arcane xbox-load <dump-folder-or-image> [--execute <n>] [--allow-unsupported-relocations]\n       \
-         [--base <hex>] [--probe-unresolved]\n       \
+         [--base <hex>] [--probe-unresolved] [--support-tls] [--victory]\n       \
+         arcane xbox-apis <dump-folder-or-image> [--probe-unresolved] [--support-dir <dir>]\n       \
+         [--no-support-dlls]   (read-only TSV import inventory)\n       \
          arcane xbox-stages <dump-folder-or-image>\n       \
+         arcane victory info | pe|implib|shader|runtime <file> [--json] [--check-providers]\n       \
+         [--bridge <path>] [--timeout <seconds>]\n       \
          arcane run <elf> [--root <game-root>] [--frames <n>]\n       \
          arcane session   (reads Initialize from stdin; paths come from it)"
     );
@@ -252,6 +263,14 @@ fn print_gdk_heap(dispatch: &arcane_xbox::dispatch::XboxDispatch) {
     }
 }
 
+fn guest_heap_peak(dispatch: &arcane_xbox::dispatch::XboxDispatch) -> u64 {
+    dispatch
+        .gdk()
+        .lock()
+        .map(|gdk| gdk.heap_stats().peak_used)
+        .unwrap_or(0)
+}
+
 /// Loads the title through the unified guest space: sections, relocations, imports and TLS.
 ///
 /// This is the loader path the runtime uses; `xbox-map` remains the mapping-only view.
@@ -260,6 +279,8 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
     let mut dumps: Vec<(u64, usize)> = Vec::new();
     let mut trace_range: Option<(u64, u64)> = None;
     let mut load_options = arcane_xbox::loader::LoadOptions::default();
+    let mut support_dlls = true;
+    let mut victory = false;
     let mut index = 0;
     while index < options.len() {
         match options[index].as_str() {
@@ -273,6 +294,17 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             }
             "--allow-unsupported-relocations" => load_options.allow_unsupported_relocations = true,
             "--probe-unresolved" => load_options.probe_unresolved = true,
+            "--support-dir" => {
+                index += 1;
+                let Some(directory) = options.get(index) else {
+                    eprintln!("ARCANE: --support-dir needs a directory");
+                    return ExitCode::from(2);
+                };
+                load_options.support_search.push(PathBuf::from(directory));
+            }
+            "--no-support-dlls" => support_dlls = false,
+            "--victory" => victory = true,
+            "--support-tls" => load_options.support_tls = true,
             "--trace-range" => {
                 index += 1;
                 let Some(spec) = options.get(index) else {
@@ -338,6 +370,19 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
         "image: {}",
         arcane_xbox::clean(&image_path.display().to_string())
     );
+    // The executable's own directory and its `Game` folder are always searched first; an explicit
+    // `--support-dir` adds to them rather than replacing them. `--no-support-dlls` is the way to
+    // turn the pass off.
+    if support_dlls {
+        load_options.support_search = merge_support_dirs(
+            &image_path,
+            std::mem::take(&mut load_options.support_search),
+        );
+    }
+    // `load_path` takes the options by value; the probe flag still gates the execution checks
+    // below, so it is captured before the move.
+    let probe_unresolved = load_options.probe_unresolved;
+    let load_started = Instant::now();
     let mut loaded = match arcane_xbox::loader::load_path(&image_path, load_options) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -345,6 +390,7 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let load_time = load_started.elapsed();
     print!("{}", loaded.render());
     if let Some(diagnostics) = loaded.diagnostics() {
         println!(
@@ -358,6 +404,41 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             diagnostics.fragmentation_basis_points / 100,
             diagnostics.fragmentation_basis_points % 100
         );
+    }
+    if victory {
+        let report = match crate::victory::load_runtime(&image_path) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("ARCANE: victory: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match crate::victory::apply_runtime(&loaded, &report, &image_path) {
+            Ok(application) => {
+                println!(
+                    "victory: build \"{}\"; {}/{} watchdog patch(es) applied; startup archive {} {}",
+                    application.label,
+                    application.applied,
+                    application.total,
+                    application.startup_archive,
+                    if application.startup_archive_present {
+                        "present"
+                    } else {
+                        "MISSING"
+                    }
+                );
+                if !application.startup_archive_present {
+                    eprintln!(
+                        "ARCANE: victory: the recognised build's startup archive is missing; refusing to execute"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(message) => {
+                eprintln!("ARCANE: victory: {message}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     if limit == 0 {
         println!("execute: not requested (pass --execute <n> to run the interpreter)");
@@ -391,13 +472,16 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
         .with_stack_top(stack)
         .with_gs_base(loaded.teb);
 
+    let install_started = Instant::now();
     let installed = dispatch.install(&loaded, &mut interpreter);
+    let install_time = install_started.elapsed();
     print!("{}", installed.render());
-    if !loaded.startable() && !load_options.probe_unresolved {
+    if !loaded.startable() && !probe_unresolved {
         println!(
-            "execute: image is not startable (entry_executable={}, imports_resolved={})",
+            "execute: image is not startable (entry_executable={}, imports_resolved={}, unresolved={} in the title and its support images)",
             loaded.entry_executable(),
-            loaded.imports.all_resolved()
+            loaded.all_imports_resolved(),
+            loaded.unresolved_imports()
         );
         return ExitCode::FAILURE;
     }
@@ -405,6 +489,7 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
         println!("tls: {} callback(s) installed", tls.callbacks.len());
     }
     let mut callback_failed = false;
+    let tls_started = Instant::now();
     match loaded.run_tls_callbacks(&mut interpreter, stack) {
         Ok(runs) => {
             for run in runs {
@@ -419,10 +504,13 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             callback_failed = true;
         }
     }
-    if callback_failed && !load_options.probe_unresolved {
+    let tls_time = tls_started.elapsed();
+    if callback_failed && !probe_unresolved {
         return ExitCode::FAILURE;
     }
+    let execute_started = Instant::now();
     let result = interpreter.execute(&mut loaded, entry);
+    let execute_time = execute_started.elapsed();
     for (address, length) in &dumps {
         print!("{}", render_guest_dump(&loaded, *address, *length));
     }
@@ -450,6 +538,17 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                 );
             }
             print_gdk_heap(&dispatch);
+            println!(
+                "{}",
+                format_run_metrics(&RunMetrics {
+                    load: load_time,
+                    install: install_time,
+                    tls: tls_time,
+                    execute: execute_time,
+                    instructions: run.instructions,
+                    heap_peak: guest_heap_peak(&dispatch),
+                })
+            );
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -490,7 +589,24 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
                 );
             }
             print_gdk_heap(&dispatch);
-            ExitCode::FAILURE
+            println!(
+                "{}",
+                format_run_metrics(&RunMetrics {
+                    load: load_time,
+                    install: install_time,
+                    tls: tls_time,
+                    execute: execute_time,
+                    instructions: interpreter.last_instructions(),
+                    heap_peak: guest_heap_peak(&dispatch),
+                })
+            );
+            // Reaching the requested instruction budget is the run's intended stop, not a
+            // failure: the trace deliberately spends a fixed number of guest instructions.
+            if matches!(error, CpuError::InstructionLimit(_)) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -527,6 +643,33 @@ fn locate_title_image(path: &Path) -> Result<PathBuf, String> {
     })
 }
 
+/// The default search directories plus any explicit `--support-dir`, de-duplicated. An explicit
+/// directory adds to the defaults rather than replacing them.
+fn merge_support_dirs(image: &Path, extra: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut search = default_support_dirs(image);
+    for directory in extra {
+        if !search.contains(&directory) {
+            search.push(directory);
+        }
+    }
+    search
+}
+
+/// The directories a title's shipped DLLs live in: beside the executable and in its `Game`
+/// folder. Neither is invented: only directories that exist are returned.
+fn default_support_dirs(image: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    let Some(parent) = image.parent() else {
+        return directories;
+    };
+    directories.push(parent.to_path_buf());
+    let game = parent.join("Game");
+    if game.is_dir() {
+        directories.push(game);
+    }
+    directories
+}
+
 /// Finds the directory that the title sees as `G:`. The supplied dump has the executable at the
 /// top level and the package payload in one versioned child; both layouts are accepted, but only
 /// when a real package file is present. This never guesses a directory by name.
@@ -545,6 +688,259 @@ fn locate_package_root(image: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Options accepted by the read-only inventory. It intentionally shares [`LoadOptions`] with the
+/// loader so the inventory resolves imports through exactly the same pipeline.
+#[derive(Debug)]
+struct ApiInventoryOptions {
+    load: arcane_xbox::loader::LoadOptions,
+    support_dlls: bool,
+}
+
+fn parse_api_inventory_options(options: &[String]) -> Result<ApiInventoryOptions, u8> {
+    let mut parsed = ApiInventoryOptions {
+        load: arcane_xbox::loader::LoadOptions::default(),
+        support_dlls: true,
+    };
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--probe-unresolved" => parsed.load.probe_unresolved = true,
+            "--support-dir" => {
+                index += 1;
+                let Some(directory) = options.get(index) else {
+                    eprintln!("ARCANE: --support-dir needs a directory");
+                    return Err(2);
+                };
+                parsed.load.support_search.push(PathBuf::from(directory));
+            }
+            "--no-support-dlls" => parsed.support_dlls = false,
+            other => {
+                eprintln!("ARCANE: unknown option {other}");
+                return Err(2);
+            }
+        }
+        index += 1;
+    }
+    Ok(parsed)
+}
+
+/// One row of the compatibility inventory. The projection is deliberately independent of the
+/// report renderers: a script gets stable machine-readable states, not prose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ApiInventoryRow {
+    module: String,
+    function: String,
+    ordinal: Option<u16>,
+    slot: u64,
+    binding: &'static str,
+    state: &'static str,
+    provider: String,
+    /// What kind of provider backs a bound row: a shipped DLL export, a GDK HLE module, a Windows
+    /// HLE module, or a host stub. Empty when nothing is bound.
+    provider_class: &'static str,
+    /// The image whose import table produced the row: `title` or the shipped module.
+    image: String,
+}
+
+/// Classifies a bound host provider by the module whose API surface it implements. This is a
+/// classification of the existing handler, not a claim that the whole module is covered.
+fn provider_class(module: &str) -> &'static str {
+    let module = module.to_ascii_lowercase();
+    if module.starts_with("xgameruntime")
+        || module.starts_with("xmem")
+        || module.starts_with("d3d12_xs")
+        || module.starts_with("xcrdapi")
+        || module.starts_with("xgame")
+    {
+        "gdk-hle"
+    } else if module.starts_with("kernel32")
+        || module.starts_with("ntdll")
+        || module.starts_with("api-ms-win")
+        || module.starts_with("vcruntime")
+        || module.starts_with("msvcp")
+        || module.starts_with("ucrtbase")
+        || module.starts_with("ws2_32")
+        || module.starts_with("winhttp")
+        || module.starts_with("bcrypt")
+        || module.starts_with("combase")
+        || module.starts_with("ole32")
+    {
+        "windows-hle"
+    } else {
+        "host-stub"
+    }
+}
+
+fn api_inventory_row(symbol: &arcane_xbox::imports::ImportSymbol) -> ApiInventoryRow {
+    use arcane_xbox::imports::{BindingKind, ImportStatus};
+    let binding = match symbol.binding {
+        BindingKind::GuestExport => "guest-export",
+        BindingKind::HostStub => "host-stub",
+        BindingKind::Unbound => "unbound",
+    };
+    // Provider is the *actual* resolution: a shipped DLL, a host module, or explicitly nothing.
+    // A partial handler is never promoted to a provider: its contract is broader than the subset.
+    let provider = match (&symbol.binding, &symbol.status) {
+        (_, ImportStatus::Partial(_)) => "partial".to_owned(),
+        (_, ImportStatus::Unresolved(_)) => "unsupported".to_owned(),
+        (_, ImportStatus::MissingModule) => "missing".to_owned(),
+        (_, ImportStatus::Invalid(_)) => "invalid".to_owned(),
+        (BindingKind::GuestExport, ImportStatus::Bound) => "guest-dll".to_owned(),
+        (BindingKind::HostStub, ImportStatus::Bound) => symbol.module.clone(),
+        (BindingKind::Unbound, ImportStatus::Bound) => "unknown".to_owned(),
+    };
+    let function = match (&symbol.name, symbol.ordinal) {
+        (Some(name), _) => name.clone(),
+        (None, Some(ordinal)) => format!("<ordinal {ordinal}>"),
+        (None, None) => "<unnamed>".to_owned(),
+    };
+    ApiInventoryRow {
+        module: symbol.module.clone(),
+        function,
+        ordinal: symbol.ordinal,
+        slot: symbol.slot,
+        binding,
+        state: symbol.status.label(),
+        provider_class: match (&symbol.binding, &symbol.status) {
+            (BindingKind::GuestExport, ImportStatus::Bound) => "guest-dll",
+            (BindingKind::HostStub, ImportStatus::Bound) => provider_class(&symbol.module),
+            _ => "",
+        },
+        provider,
+        image: "title".to_owned(),
+    }
+}
+
+/// Renders the inventory as TSV: 7-field table rows first, then every summary line prefixed with
+/// `#`, so `grep -v '^#'` yields a strictly parseable table.
+fn render_api_inventory(rows: &[ApiInventoryRow]) -> String {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    out.push_str("module\tfunction\tordinal\tslot\tbinding\tstate\tprovider\tclass\timage\n");
+    for row in rows {
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            row.module,
+            row.function,
+            row.ordinal
+                .map(|ordinal| ordinal.to_string())
+                .unwrap_or_default(),
+            if row.slot == 0 {
+                String::new()
+            } else {
+                format!("0x{:x}", row.slot)
+            },
+            row.binding,
+            row.state,
+            row.provider,
+            row.provider_class,
+            row.image
+        );
+    }
+    let _ = writeln!(out, "# summary");
+    let _ = writeln!(out, "#state\tcount");
+    let mut states: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for row in rows {
+        *states.entry(row.state).or_default() += 1;
+    }
+    for state in [
+        "bound",
+        "partial",
+        "unresolved",
+        "missing-module",
+        "invalid",
+    ] {
+        let _ = writeln!(out, "#{state}\t{}", states.get(state).copied().unwrap_or(0));
+    }
+    let _ = writeln!(out, "# unresolved-by-module");
+    let _ = writeln!(out, "#module\tunresolved\tbound");
+    let mut by_module: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for row in rows {
+        let entry = by_module.entry(row.module.as_str()).or_default();
+        if row.state == "unresolved" {
+            entry.0 += 1;
+        } else if row.state == "bound" {
+            entry.1 += 1;
+        }
+    }
+    let mut worst: Vec<(&str, (usize, usize))> = by_module
+        .into_iter()
+        .filter(|(_, (unresolved, _))| *unresolved > 0)
+        .collect();
+    worst.sort_by(|left, right| {
+        right.1 .0.cmp(&left.1 .0).then_with(|| {
+            left.0
+                .to_ascii_lowercase()
+                .cmp(&right.0.to_ascii_lowercase())
+        })
+    });
+    for (module, (unresolved, bound)) in worst.into_iter().take(15) {
+        let _ = writeln!(out, "#{module}\t{unresolved}\t{bound}");
+    }
+    out
+}
+
+/// Read-only import inventory. It loads the title and its support images through the same
+/// pipeline as `xbox-load` but never installs the dispatcher or executes an instruction.
+fn xbox_apis(path: &Path, options: &[String]) -> ExitCode {
+    let parsed = match parse_api_inventory_options(options) {
+        Ok(parsed) => parsed,
+        Err(code) => return ExitCode::from(code),
+    };
+    let image_path = match locate_title_image(path) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("ARCANE: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut load = parsed.load;
+    if parsed.support_dlls {
+        load.support_search =
+            merge_support_dirs(&image_path, std::mem::take(&mut load.support_search));
+    }
+    let loaded = match arcane_xbox::loader::load_path(&image_path, load) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!(
+                "ARCANE: {}: load failed: {error}",
+                arcane_xbox::clean(&image_path.display().to_string())
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut rows: Vec<ApiInventoryRow> = loaded
+        .imports
+        .symbols
+        .iter()
+        .map(api_inventory_row)
+        .collect();
+    // Shipped images are part of the same guest process; their unresolved imports are the ones a
+    // support-DLL investigation needs, so the inventory carries them and names their origin.
+    for image in &loaded.support.images {
+        rows.extend(image.imports.symbols.iter().map(|symbol| {
+            let mut row = api_inventory_row(symbol);
+            row.image = image.module.clone();
+            row
+        }));
+    }
+    rows.sort_by(|left, right| {
+        left.module
+            .to_ascii_lowercase()
+            .cmp(&right.module.to_ascii_lowercase())
+            .then_with(|| {
+                left.function
+                    .to_ascii_lowercase()
+                    .cmp(&right.function.to_ascii_lowercase())
+            })
+            .then_with(|| left.ordinal.cmp(&right.ordinal))
+    });
+    print!("{}", render_api_inventory(&rows));
+    ExitCode::SUCCESS
+}
+
 /// A staged, read-only compatibility report. Each stage has its own result; a passing early stage
 /// never implies a later one passed. No guest instructions run here.
 fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
@@ -559,7 +955,11 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
         "image: {}",
         arcane_xbox::clean(&image_path.display().to_string())
     );
-    let loaded = match arcane_xbox::loader::load_path(&image_path, Default::default()) {
+    let load_options = arcane_xbox::loader::LoadOptions {
+        support_search: default_support_dirs(&image_path),
+        ..Default::default()
+    };
+    let loaded = match arcane_xbox::loader::load_path(&image_path, load_options) {
         Ok(loaded) => loaded,
         Err(error) => {
             println!("A PARSE: BLOCKED — {error}");
@@ -596,16 +996,24 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
         relocations.unsupported.len()
     );
     println!(
-        "D IAT: {} — {} bound, {} unresolved across {} module(s)",
-        if loaded.imports.all_resolved() {
+        "D IAT: {} — {} bound ({} to shipped-DLL exports), {} partial, {} unresolved across {} module(s); support: {} image(s), {} bound, {} unresolved",
+        if loaded.all_imports_resolved() {
             "READY"
         } else {
             "PARTIAL"
         },
         loaded.imports.bound,
+        loaded.imports.guest_exports,
+        loaded.imports.partial,
         loaded.imports.unresolved,
-        loaded.imports.modules.len()
+        loaded.imports.modules.len(),
+        loaded.support.images.len(),
+        loaded.support.bound(),
+        loaded.support.unresolved()
     );
+    for skip in &loaded.support.skipped {
+        println!("  support {} skipped: {}", skip.module, skip.reason);
+    }
     if let Some(tls) = &loaded.tls {
         let slots = loaded.read_guest_u64(loaded.teb + 0x58).unwrap_or(0);
         let block = if slots == 0 {
@@ -628,11 +1036,12 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
         println!("E TLS: NOT PRESENT — the image has no TLS directory");
     }
     println!(
-        "F ENTRY: {} — entry 0x{:x}, executable={}, imports_resolved={}; this command does not execute",
+        "F ENTRY: {} — entry 0x{:x}, executable={}, imports_resolved={} (title and support), unresolved={}; this command does not execute",
         if loaded.startable() { "READY" } else { "BLOCKED" },
         loaded.entry,
         loaded.entry_executable(),
-        loaded.imports.all_resolved()
+        loaded.all_imports_resolved(),
+        loaded.unresolved_imports()
     );
     let gdk = arcane_xbox::gdk::Gdk::new(
         0,
@@ -642,13 +1051,14 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
     let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
     let installed = dispatch.install(&loaded, &mut Interpreter::new());
     println!(
-        "G GDK: {} — {} host handler(s), {} import(s) without a provider",
+        "G GDK: {} — {} host handler(s), {} guest export(s), {} import(s) without a provider",
         if installed.skipped == 0 {
             "PARTIAL"
         } else {
             "BLOCKED"
         },
         installed.registered,
+        installed.guest_exports,
         installed.skipped
     );
     // This command is intentionally static: it installs handlers but executes no guest code.
@@ -702,9 +1112,12 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
         }
     );
     println!("J RENDER: BLOCKED — depends on H (graphics device) and a sustained guest run");
+    // The gate is `all_imports_resolved`, which covers the title and every support image, so the
+    // verdict must report the same totals rather than only the title's table.
     println!(
-        "verdict: execution has not reached game startup; earliest full-boot blockers are D ({} unresolved imports) and G/H",
-        loaded.imports.unresolved
+        "verdict: execution has not reached game startup; earliest full-boot blockers are D ({} unresolved + {} partial imports across the title and its support images) and G/H",
+        loaded.unresolved_imports(),
+        loaded.imports.partial + loaded.support.partial()
     );
     ExitCode::SUCCESS
 }
@@ -1074,6 +1487,199 @@ fn tiny_fixture() -> Vec<u8> {
     bytes[header + 40..header + 48].copy_from_slice(&6_u64.to_le_bytes());
     bytes[0x100..0x106].copy_from_slice(&[0xb8, 42, 0, 0, 0, 0xf4]);
     bytes
+}
+
+#[cfg(test)]
+mod api_inventory_tests {
+    use super::*;
+    use arcane_xbox::imports::{BindingKind, ImportStatus, ImportSymbol};
+
+    fn symbol(
+        module: &str,
+        name: Option<&str>,
+        ordinal: Option<u16>,
+        slot: u64,
+        binding: BindingKind,
+        status: ImportStatus,
+    ) -> ImportSymbol {
+        ImportSymbol {
+            module: module.to_owned(),
+            name: name.map(str::to_owned),
+            ordinal,
+            slot,
+            token: None,
+            probe: false,
+            binding,
+            status,
+        }
+    }
+
+    #[test]
+    fn a_guest_export_is_attributed_to_the_shipped_dll() {
+        let row = api_inventory_row(&symbol(
+            "msvcp140.dll",
+            Some("exception_ctor"),
+            None,
+            0x1_4000_1234,
+            BindingKind::GuestExport,
+            ImportStatus::Bound,
+        ));
+        assert_eq!(row.binding, "guest-export");
+        assert_eq!(row.state, "bound");
+        assert_eq!(row.provider, "guest-dll");
+        assert_eq!(row.function, "exception_ctor");
+    }
+
+    #[test]
+    fn a_host_stub_is_attributed_to_its_provider_module() {
+        let row = api_inventory_row(&symbol(
+            "xgameruntime.dll",
+            Some("XGameRuntimeInitialize"),
+            None,
+            0x1_5000_0000,
+            BindingKind::HostStub,
+            ImportStatus::Bound,
+        ));
+        assert_eq!(row.binding, "host-stub");
+        assert_eq!(row.provider, "xgameruntime.dll");
+    }
+
+    #[test]
+    fn a_partial_or_unresolved_import_is_never_promoted_to_a_provider() {
+        let partial = api_inventory_row(&symbol(
+            "xmem.dll",
+            Some("XMemAlloc"),
+            None,
+            0x1_5000_0100,
+            BindingKind::HostStub,
+            ImportStatus::Partial("default attributes only".to_owned()),
+        ));
+        assert_eq!(partial.state, "partial");
+        assert_eq!(partial.provider, "partial");
+        let unresolved = api_inventory_row(&symbol(
+            "xgameruntime.dll",
+            Some("XGameSaveInitialize"),
+            None,
+            0,
+            BindingKind::Unbound,
+            ImportStatus::Unresolved("no handler".to_owned()),
+        ));
+        assert_eq!(unresolved.state, "unresolved");
+        assert_eq!(unresolved.provider, "unsupported");
+        assert_eq!(unresolved.binding, "unbound");
+    }
+
+    #[test]
+    fn missing_and_invalid_modules_have_distinct_providers() {
+        let missing = api_inventory_row(&symbol(
+            "chad.dll",
+            Some("ChadInit"),
+            None,
+            0,
+            BindingKind::Unbound,
+            ImportStatus::MissingModule,
+        ));
+        assert_eq!(missing.provider, "missing");
+        assert_eq!(missing.state, "missing-module");
+        let invalid = api_inventory_row(&symbol(
+            "kernel32.dll",
+            None,
+            Some(9),
+            0,
+            BindingKind::Unbound,
+            ImportStatus::Invalid("the thunk is unreadable".to_owned()),
+        ));
+        assert_eq!(invalid.provider, "invalid");
+        assert_eq!(invalid.state, "invalid");
+        assert_eq!(invalid.function, "<ordinal 9>");
+        assert_eq!(invalid.ordinal, Some(9));
+    }
+
+    #[test]
+    fn the_table_is_tsv_with_comment_delimited_summaries() {
+        let rows: Vec<ApiInventoryRow> = vec![
+            api_inventory_row(&symbol(
+                "b.dll",
+                Some("Missing"),
+                None,
+                0,
+                BindingKind::Unbound,
+                ImportStatus::Unresolved("no handler".to_owned()),
+            )),
+            api_inventory_row(&symbol(
+                "a.dll",
+                Some("Present"),
+                None,
+                0x1234,
+                BindingKind::HostStub,
+                ImportStatus::Bound,
+            )),
+        ];
+        let text = render_api_inventory(&rows);
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some("module\tfunction\tordinal\tslot\tbinding\tstate\tprovider\tclass\timage")
+        );
+        assert_eq!(
+            lines.next(),
+            Some("b.dll\tMissing\t\t\tunbound\tunresolved\tunsupported\t\ttitle")
+        );
+        assert_eq!(
+            lines.next(),
+            Some("a.dll\tPresent\t\t0x1234\thost-stub\tbound\ta.dll\thost-stub\ttitle")
+        );
+        assert!(text.contains("# summary\n#state\tcount\n"));
+        assert!(text.contains("#bound\t1\n"));
+        assert!(text.contains("#unresolved\t1\n"));
+        assert!(text.contains("# unresolved-by-module\n#module\tunresolved\tbound\n"));
+        assert!(text.contains("#b.dll\t1\t0\n"));
+        // Every non-comment line must be the same 7-field table shape (9 columns).
+        for line in text.lines().filter(|line| !line.starts_with('#')) {
+            assert_eq!(line.split('\t').count(), 9, "ragged TSV row: {line}");
+        }
+    }
+
+    #[test]
+    fn provider_classes_follow_the_bound_provider_module() {
+        let class = |module: &str, binding, status| {
+            api_inventory_row(&symbol(module, Some("F"), None, 0, binding, status)).provider_class
+        };
+        use arcane_xbox::imports::{BindingKind, ImportStatus};
+        let bound = ImportStatus::Bound;
+        assert_eq!(
+            class("xgameruntime.dll", BindingKind::HostStub, bound.clone()),
+            "gdk-hle"
+        );
+        assert_eq!(
+            class("kernel32.dll", BindingKind::HostStub, bound.clone()),
+            "windows-hle"
+        );
+        assert_eq!(
+            class("AcpHal.dll", BindingKind::HostStub, bound.clone()),
+            "host-stub"
+        );
+        assert_eq!(
+            class("other.dll", BindingKind::GuestExport, bound.clone()),
+            "guest-dll"
+        );
+        assert_eq!(
+            class(
+                "kernel32.dll",
+                BindingKind::Unbound,
+                ImportStatus::Unresolved("no handler".to_owned())
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn bad_options_are_rejected_with_exit_two() {
+        let code = parse_api_inventory_options(&["--nonsense".to_owned()]).unwrap_err();
+        assert_eq!(code, 2);
+        let missing = parse_api_inventory_options(&["--support-dir".to_owned()]).unwrap_err();
+        assert_eq!(missing, 2);
+    }
 }
 
 #[cfg(test)]

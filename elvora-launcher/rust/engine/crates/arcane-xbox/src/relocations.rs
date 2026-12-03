@@ -200,11 +200,14 @@ pub fn apply(
                             "HIGHLOW target RVA 0x{target_rva:x} is outside the image"
                         )));
                     }
-                    let guest = actual_base.checked_add(u64::from(target_rva)).ok_or_else(|| {
-                        RelocationError::Malformed(format!(
+                    let guest =
+                        actual_base
+                            .checked_add(u64::from(target_rva))
+                            .ok_or_else(|| {
+                                RelocationError::Malformed(format!(
                             "HIGHLOW target RVA 0x{target_rva:x} overflows the guest address"
                         ))
-                    })?;
+                            })?;
                     let value = space.read_u32(guest)?;
                     let fixed = i128::from(value) + delta;
                     let fixed = u32::try_from(fixed).map_err(|_| {
@@ -221,11 +224,14 @@ pub fn apply(
                             "DIR64 target RVA 0x{target_rva:x} is outside the image"
                         )));
                     }
-                    let guest = actual_base.checked_add(u64::from(target_rva)).ok_or_else(|| {
-                        RelocationError::Malformed(format!(
-                            "DIR64 target RVA 0x{target_rva:x} overflows the guest address"
-                        ))
-                    })?;
+                    let guest =
+                        actual_base
+                            .checked_add(u64::from(target_rva))
+                            .ok_or_else(|| {
+                                RelocationError::Malformed(format!(
+                                    "DIR64 target RVA 0x{target_rva:x} overflows the guest address"
+                                ))
+                            })?;
                     let value = space.read_u64(guest)?;
                     let fixed = i128::from(value) + delta;
                     let fixed = u64::try_from(fixed).map_err(|_| {

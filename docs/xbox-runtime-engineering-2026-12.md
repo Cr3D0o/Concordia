@@ -5,8 +5,40 @@ This report records what the Elvora Xbox runtime does with the read-only
 pass, and what remains unimplemented. The package was mounted for the 2026-12-03 rerun below. This
 is not a playability claim.
 
-> **Later 2026-12-03 status — supersedes the verdict below.** `docs/gta6-runtime-status.md` is the
-> canonical report. The current real run reports **139 bound / 448 unresolved** imports, invokes the
+> **Support-DLL and export-resolution pass (2026-12-03) — supersedes the import counts below.**
+> The loader maps the package's own DLLs into the unified guest space, parses their export
+> directories and binds imports to real guest addresses (`GuestExport`) instead of diagnostic
+> tokens. Live counts: **354 bound (209 guest exports), 4 partial, 229 unresolved** across 68
+> modules, from 155/428 before the pass. Seven images load depth-first with relocations applied
+> (`msvcp140`, `vcruntime140`, `vcruntime140_1`, `XboxBvhBuilder`, `amd_fidelityfx_loader_xbox`,
+> `libHttpClient.GDK`, `Bink2Scarlett`); `GetProcAddress`/`LoadLibraryExW` resolve against the same
+> index, including forwarded exports. The shipped images' own imports are 319 bound / 278
+> unresolved, so the entry point stays blocked (507 unresolved across the title and its images).
+> Executing real `vcruntime140` `memset`/`strchr` required eight SSE2 encodings; with them the
+> 150M-instruction trace completes: 150,000,000 instructions, 15,367–16,320 ms and 9.06–9.61M
+> instructions/s across repeated runs.
+> Workspace tests **499 passed**, Clippy clean. Mechanism, evidence and limits:
+> `docs/xbox-support-dlls.md`.
+>
+> **Previous 2026-12-03 RPF mount pass — supersedes the header-only block below.** The real-title trace
+> now advances past the RPF header/TOC read: it reads `appdata0.rpf` at explicit offsets `0`, `0x1000` and `0x22b0`, opens all twelve
+> top-level archives (`anim`, `appdata0`, `audio`, `common`, `data`, `levels`, `movies`, `navmeshes`,
+> `packs`, `script`, `shaders`, `textures`) and continues into large explicit reads up to
+> `0x222588000`. It stops on the `--execute 150000000` budget, not on an instruction, memory, lock
+> or unresolved-import failure. A guest dump of `0x94ce30000` at the stop contains the decoded
+> directory names (`common.rpf`, `data.rpf`, `levels.rpf`, `navmeshes.rpf`, `audio.rpf`,
+> `packs.rpf`, `textures.rpf`, `anim.rpf`, `movies.rpf`, `script.rpf`, `shaders.rpf`) and
+> `platform:/`/`common:/`/`story000:/` namespaces beside `9FPR`, proving decoded directory
+> enumeration. Entry offsets/sizes were not separately dumped; complete extraction, a graphics
+> device and a frame are still unverified. See
+> `docs/gta6-runtime-status.md` for the full evidence. The live `xbox-stages` count is **155 bound,
+> 4 partial / 428 unresolved** after four default XMem heap exports were classified partial;
+> 150M runs report 14,538–14,996 ms total across four runs, 10,002,167–10,317,671 instructions/s,
+> and a 1,245,184-byte guest-heap peak. Tests now stand at `arcane-cpu` 93, `arcane-xbox` 191 and
+> **469 across the workspace**, with workspace Clippy clean.
+>
+> **Header-only 2026-12-03 status — superseded by the pass above; retained only as history.** `docs/gta6-runtime-status.md` is the
+> canonical report. The superseded real run reported **139 bound / 448 unresolved** imports, invoked the
 > legacy v0 `GameInputCreate`/`RegisterDeviceCallback` path, obtains the DirectStorage factory,
 > allocates a real 32 MiB staging buffer, opens `G:\\appdata0.rpf` through `OpenFile` and a real
 > read-only `CreateFileW`, and reads the RPF header block at explicit offset 0 after the host
@@ -42,37 +74,27 @@ is not a playability claim.
 
 ## Stage result
 
-Current binding/stage summary (from the latest `xbox-load` and `xbox-stages` runs):
-
+Current binding/stage summary (from the latest `xbox-stages` run):
 
 ```text
-A PARSE: READY — PE32+ accepted, 11 section(s)
-B MAP: READY — base 0x140000000, image 0xb06d000, 120179340 mapped section byte(s)
-C RELOC: READY — 598282 applied (0 HIGHLOW, 598282 DIR64), delta +0, 0 unsupported
-D IAT: PARTIAL — 129 bound, 458 unresolved across 68 module(s)
-E TLS: PARTIAL — index 0 at 0x146e08b2c, 5248 byte template, 2 callback(s), TEB slot block 0x14b073000
+D IAT: PARTIAL — 155 bound, 4 partial, 428 unresolved across 68 module(s)
 F ENTRY: BLOCKED — entry 0x1456a1ec8, executable=true, imports_resolved=false
-G GDK: BLOCKED — 129 host handler(s), 458 import(s) without a provider
+G GDK: BLOCKED — 159 host handler(s), 428 import(s) without a provider
 H GFX: BLOCKED — 3 d3d12_xs import(s), 1 policy-only handler(s), 2 unresolved
-I ASSET: NOT RUN — 22 RPF package(s), 17 PE file(s) discovered read-only
-J RENDER: BLOCKED — depends on H and a sustained guest run; the title currently stops at DStorageGetFactory
+I ASSET: PARTIAL — 22 RPF package(s), 17 PE file(s); no RPF decoder/stream
+J RENDER: BLOCKED — depends on H and a sustained guest run
 ```
 
-Measured diagnostic execution with
-`cargo run -q -p arcane -- xbox-load ".../game_scarlett_master.exe" --probe-unresolved --execute 100000000`:
+Historical diagnostic execution (100M, pre-correction; not the current result):
 
 ```text
 imports: 129 bound, 458 unresolved, 68 module(s)
-tls callback: 0x1455dd4f4 rax=0x0 instructions=4
-tls callback: 0x1455e2ebc rax=0x14b88ffa8 instructions=19
 execute: stopped at entry=0x1456a1ec8: host call failed: unresolved import XCRDAPI.dll!DStorageGetFactory (guest return 0x141d8e4f5)
 ```
 
-The command returns a failure exit status when guest execution fails. The probe tokens are
-diagnostic only; they are not counted as bindings and do not make `startable` true. The wide
-formatter now has a real handler, so `__stdio_common_vswprintf_s` is no longer an unresolved stop.
-`GameInputCreate` now returns a real empty-device object and `strtok_s`/`strchr` are implemented; the
-title's current unresolved stop is `XCRDAPI.dll!DStorageGetFactory`.
+The current real run installs the legacy v0 empty-device `IGameInput`, opens all twelve top-level
+archives and reaches the 150M instruction budget with no unresolved-import stop. The historical
+probe above is retained only to show how the earlier DirectStorage stop was diagnosed.
 
 ## Implemented in this pass
 
@@ -132,19 +154,18 @@ support executables. Static imports of the title:
 
 | Module | Imports | Bound/implemented | Remaining state |
 | --- | ---: | ---: | --- |
-| `xmem.dll` | 12 | 1 | Only `XMemVirtualAlloc` is bound; `XMemAlloc`, `XMemFree`, `XMemVirtualQuery` and the rest are unresolved. |
+| `xmem.dll` | 12 | 1 complete + 4 partial | `XMemVirtualAlloc` is complete; the four default `XMemAlloc`/`XMemFree` exports are explicit partials for the zero/default attribute word only. Physical-page, working-set, tools-memory and transfer exports remain unresolved. |
 | `d3d12_xs.dll` | 3 | 1 | Policy-only `D3D12ConfigureVirtualMemoryX`; device creation and root-signature serialization are unresolved. |
 | `chad.dll` | 5 | 0 | No `XDsp*` provider. |
 | `xg_xs.dll` | 2 | 0 | No texture/swizzle provider. |
-| `XCRDAPI.dll` | 1 | 0 | `DStorageGetFactory` is the measured current unresolved stop; no DirectStorage factory/queue. |
+| `XCRDAPI.dll` | 1 | 1 | `DStorageGetFactory` is provided; the real trace uses its factory/staging/file path. This is not a complete DirectStorage queue implementation. |
 | `xapu.dll` | 5 | 0 | No `XApu*` provider. |
 | `AcpHal.dll` | 9 | 0 | No `AcpHal*`/`Apu*` provider. |
 | `GameInput.dll` | 1 ordinal | 1 | The ordinal maps to `GameInputCreate`, which returns a real per-process empty-device `IGameInput` object. |
 
 Game-local support DLLs (`Bink2Scarlett`, `libHttpClient.GDK`, `XboxBvhBuilder`, FidelityFX,
-`XCurl`, …) are not loaded by the runtime. Around 94 of the 458 unresolved title imports belong to
-these modules, so a support-PE loader and dynamic export resolution are a prerequisite for a real
-boot. The Windows/CRT coverage is real but narrow: CRT math and basic string/memory/synchronization
+`XCurl`, …) are not loaded by the runtime. The live run leaves 428 unresolved (plus 4 partial)
+imports; a support-PE loader and dynamic export resolution are a prerequisite for a real boot. The Windows/CRT coverage is real but narrow: CRT math and basic string/memory/synchronization
 work, while file I/O, C++ exception handling, `MSVCP140`, networking, media and COM do not.
 
 ## Dependency graph
@@ -154,7 +175,7 @@ PE parse / plan / section protection                 READY
   -> map into GuestSpace                              READY
   -> 598,282 DIR64 relocations                        READY
   -> TLS template/index/process callbacks             PARTIAL (main thread)
-  -> IAT binding                                      PARTIAL (last run 129 / 458; next 129 / 458)
+  -> IAT binding                                      PARTIAL (live count 155 bound / 4 partial / 428 unresolved)
        -> support-PE loader + dynamic exports         MISSING
        -> remaining GDK/Windows/CRT providers         PARTIAL
   -> guest entry under diagnostic probes               REACHED
@@ -164,7 +185,7 @@ PE parse / plan / section protection                 READY
             -> __stdio_common_vswprintf_s             IMPLEMENTED
             -> strtok_s / strchr                      IMPLEMENTED
             -> GameInputCreate empty-device object     IMPLEMENTED
-            -> XCRDAPI!DStorageGetFactory              UNRESOLVED (current stop)
+            -> XCRDAPI!DStorageGetFactory              IMPLEMENTED (factory/staging; no queue)
             -> GDK service initialization             PARTIAL (XNetworking refused)
                  -> D3D12.X device                    BLOCKED
                       -> Metal device/queue/present   MISSING
@@ -204,8 +225,8 @@ A second read-only review found four regressions that were fixed and covered by 
 ## Not implemented
 
 - Loading the shipped support DLLs, export lookup, and the file/package/network APIs they need.
-- DirectStorage: `XCRDAPI!DStorageGetFactory` is the measured next title-level stop; no factory,
-  queue or IO backend exists.
+- DirectStorage: the factory and staging path exist; no complete queue/IO backend exists. The old
+  `DStorageGetFactory` unresolved stop is historical.
 - GDK classes beyond `XThreadingImpl`: `XNetworkingImpl` is refused with the documented `0x80070032`; user, save, display, system and store classes are not modelled. Task queues have no worker pool and refuse callback submission; app-state notifications never fire; Winsock startup succeeds but no socket provider exists.
 - Per-thread TLS attach/detach callbacks, `ExitThread`, APC delivery and a general exception model.
 - D3D12.X device, queues, resources, root signatures, fences and swap chain; no Rust Metal backend.
@@ -218,8 +239,8 @@ A second read-only review found four regressions that were fixed and covered by 
 ```sh
 cd elvora-launcher/rust
 
-cargo test -p arcane-cpu --lib          # 80 passed
-cargo test -p arcane-xbox --lib         # 177 passed
+cargo test -p arcane-cpu --lib          # 93 passed
+cargo test -p arcane-xbox --lib         # 191 passed
 cargo test -p arcane-mem --lib          # 18 passed
 cargo test -p xbox-detect --lib         # 60 passed
 cargo clippy --workspace --all-targets -- -D warnings

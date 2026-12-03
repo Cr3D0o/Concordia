@@ -1,7 +1,26 @@
 # Xbox runtime: mapper, x86-64 execution, GDK HLE, graphics and audio/input
 
-> **Later 2026-12-03 status — supersedes the block below.** `docs/gta6-runtime-status.md` is the
-> canonical evidence report. The current real run reports **139 bound / 448 unresolved** imports,
+> **Latest 2026-12-03 RPF mount pass — supersedes the header-only block below.** The real-title run
+> advances past the RPF header/TOC read: after `appdata0.rpf` reads at explicit offsets `0`, `0x1000` and
+> `0x22b0`, it opens all twelve top-level archives (`anim`, `appdata0`, `audio`, `common`, `data`,
+> `levels`, `movies`, `navmeshes`, `packs`, `script`, `shaders`, `textures`) and reads large
+> explicit offsets up to `0x222588000`. The `--execute 150000000` budget ends the run with no CPU,
+> memory, lock or unresolved-import failure. A guest dump of `0x94ce30000` at that stop contains
+> the decoded directory names (`common.rpf`, `data.rpf`, `levels.rpf`, `navmeshes.rpf`,
+> `audio.rpf`, `packs.rpf`, `textures.rpf`, `anim.rpf`, `movies.rpf`, `script.rpf`,
+> `shaders.rpf`) and `platform:/`/`common:/`/`story000:/` mount namespaces beside `9FPR`, proving
+> the title decoded and enumerated directory names. Entry offsets/sizes were not separately
+> dumped; extraction, a graphics device, a frame and playability remain unproven. The live
+> `xbox-stages` count is **155 bound, 4 partial, 428 unresolved** after the four default XMem heap
+> exports were classified partial; 150M runs with ASTRIX report 14,538–14,996 ms total across four
+> runs, 10,002,167–10,317,671 instructions/s, and a 1,245,184-byte guest-heap peak. The accompanying fixes are VEX byte
+> unpack/SAD/MADD, 32-bit BEXTR/BZHI zero-extension, VEX.B extraction, VPERMIL immediate forms, the
+> CRT heap, `strcpy`/`strrchr`/`strstr`/`vsscanf`/ASCII ctype, and non-blocking-under-the-GDK-lock
+> contention retry. `arcane-cpu` 93 and `arcane-xbox` 191 tests pass, the full workspace reports
+> 469 passed, and workspace Clippy is clean.
+>
+> **Header-only 2026-12-03 status — superseded by the pass above; retained only as history.** `docs/gta6-runtime-status.md` is the
+> canonical evidence report. The superseded header-only run reported **139 bound / 448 unresolved** imports,
 > invokes the v0 `GameInputCreate` path and `RegisterDeviceCallback`, obtains the DirectStorage
 > factory, allocates a real 32 MiB staging buffer, opens `G:\\appdata0.rpf` through `OpenFile` and
 > `CreateFileW`, and reads the RPF header block at explicit offset 0 even though the host position
@@ -31,7 +50,7 @@
 >
 > Every earlier count, “volume unmounted” statement, or “next stop unknown” claim below is
 > superseded by this rerun and is retained only as history. The current measured counts are
-> 139 bound / 448 unresolved; the concrete commands are at the end of this document.
+> 155 bound, 4 partial, 428 unresolved; the concrete commands are at the end of this document.
 
 This document records what was implemented beyond the read-only preflight, and — with equal
 weight — what is still missing. The retail package at `/Volumes/T7 Shield/PS5/GTA6` was exercised
@@ -124,12 +143,14 @@ protections are enforced by the arena rather than assumed.
 | Module | Implemented | Deliberately not implemented |
 | --- | --- | --- |
 | `xgameruntime.dll` | initialize/uninitialize, initialized query, title id out-parameter, activate/deactivate, active query | Xbox Live, suspend/resume, user sign-in |
-| `xmem.dll` | heap range reserved inside the loaded guest space, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics | physical-page, GPU-memory and title-budget APIs |
+| `xmem.dll` | heap range reserved inside the loaded guest space, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics; default `XMemAlloc`/`XMemFree` are explicit zero-attribute partials | physical-page, GPU-memory, hooks, tools-memory and title-budget APIs |
 | `d3d12_xs.dll` | `D3D12ConfigureVirtualMemoryX` policy validation; unsupported graphics exports return a structured refusal | device, queues, swap chains, root signatures |
 
 `xgameruntime.dll` also implements the six API-impl resolver exports, an `XThreadingImpl` COM
 object and the task-queue lifecycle; `XNetworkingImpl` is refused with the documented
-`0x80070032`. Of the title's twelve `xmem.dll` imports, only `XMemVirtualAlloc` is bound.
+`0x80070032`. Of the title's twelve `xmem.dll` imports, `XMemVirtualAlloc` is complete and four
+default XMem entries are explicit partials; the physical-page and tools-memory exports are
+unresolved.
 
 `Gdk::call` returns a `GdkStatus`; unsupported exports are recorded, never returned as success.
 An unknown module is an error instead of a silent success. Each call is logged with module,
@@ -366,16 +387,18 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
 * The retail title was exercised read-only on 2026-12-03. It passes the earlier wide formatter,
   thread and precise-time startup path, `strtok_s`/`strchr`, `GameInputCreate` and v0
   `RegisterDeviceCallback`, the DirectStorage factory, the 32 MiB staging buffer, `OpenFile`, real
-  file reads and `strcspn`. It stops on a null file object at `0x142237320` after 48.69–58.09
-  million instructions. No frame was reached, and the RPF table of contents is still undecoded.
+  file reads and `strcspn`. The RPF mount pass then reads `appdata0.rpf` at explicit offsets `0`,
+  `0x1000` and `0x22b0`, opens all twelve top-level archives, and reads large explicit offsets up
+  to `0x222588000`. It stops on the 150,000,000-instruction budget with no CPU, memory, lock or
+  unresolved-import failure. That establishes the mount/open path, not full TOC extraction, a
+  graphics device or a frame.
 
 ## What still blocks a GTA VI boot
 
-1. The next title-level blocker is the null file object produced by guest method `0x140fc2490`,
-   dereferenced at `0x142237320`, after the DirectStorage factory, staging buffer, `OpenFile`,
-   byte-correct RPF header reads and `strcspn`. It is the RPF table-of-contents
-   decryption/mount path, not an unresolved import.
-2. 448 imports are unresolved in the current real-title run; every one is listed by
+1. The next title-level gate is no longer the RPF header/TOC read: the title opens every top-level
+   archive and streams data. The unverified parts are complete TOC extraction, resource
+   materialization and the graphics device; the current 150M run ends inside large asset reads.
+2. 428 imports are unresolved and 4 are partial in the current real-title run; every one is listed by
    `xbox-load`/`xbox-stages`, and no unresolved import is bound to a dummy. The full inventory is
    [`gta6-import-inventory-2026-12-03.md`](gta6-import-inventory-2026-12-03.md).
 3. The DirectStorage factory, staging allocation and read-only file path are implemented, but real
@@ -390,7 +413,7 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
    then rerun the real title and capture the genuine import or instruction stop. Do not infer it
    from the static import list.
 2. Load the game-local support PEs and implement their required loader/dynamic-export interfaces;
-   this is the main path to reducing the 448 unresolved imports.
+   this is the main path to reducing the 428 unresolved imports (plus 4 partial).
 3. Add real DirectStorage queue/completion semantics behind the existing factory and staging path.
 4. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
 5. Replace the `d3d12_xs` refusal with a device object and a command-queue translation onto the

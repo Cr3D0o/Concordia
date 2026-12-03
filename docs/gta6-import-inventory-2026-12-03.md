@@ -2,6 +2,15 @@
 
 Generated from the unresolved-import list of the latest real-title run
 (`ARCANE_TRACE=1 target/release/arcane xbox-load ... --probe-unresolved`). That run reported
+> **Historical inventory (pre-support-DLL loading).** The live loader now reports **354 bound
+> (209 bound to shipped-DLL export addresses), 4 partial / 229 unresolved** imports across 68
+> modules after mapping the package's own DLLs. This table is retained for symbol/category
+> classification; its 448 total and 139 bound count are the earliest run. Of the historical 448,
+> **201 names are real exports of the shipped DLLs** and now bind to real guest code; the current
+> 229 residual is entirely OS/GDK surface with no shipped image (`api-ms-win-*`, `WS2_32`,
+> `WINHTTP`, `MFPlat`, `bcrypt`, `ext-ms-*`, `AcpHal`/`xmem`/`xapu`/`chad`/`xg_xs`/`d3d12_xs`).
+> See `docs/xbox-support-dlls.md`.
+
 **139 bound / 448 unresolved imports across 68 modules**. Every row below is an import discovered in
 the mapped title for which no host handler was registered.
 
@@ -544,7 +553,8 @@ dependencies **not established**. The last column is a category-level hypothesis
 
 ## Startup-critical conclusion
 
-The current run proves none of these 448 imports is reached before the stop. The next work should
+This historical table's 448 imports are not the current count: the live run has 428 unresolved
+plus four explicit partial XMem exports. The next work should
 follow the guest object construction at `0x142237320`; implementing imports only to reduce this
 count would not be evidence of startup progress. The groups most likely to matter once that guest
 path is understood are Windows core/CRT, Xbox GDK (`xmem`, `xg_xs`, `chad`, `XCRDAPI`, `xapu`,

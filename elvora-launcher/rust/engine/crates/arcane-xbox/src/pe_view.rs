@@ -76,14 +76,9 @@ impl<'a> PeView<'a> {
     /// Bytes available from `rva` to the end of its section's raw data, capped at `max` and at the
     /// end of the file. Used for NUL-terminated names, which are valid even near EOF.
     pub fn available(&self, rva: u32, max: usize) -> Option<&'a [u8]> {
-        let section = self
-            .image
-            .sections
-            .iter()
-            .find(|section| {
-                rva >= section.virtual_address
-                    && rva - section.virtual_address < section.raw_size
-            })?;
+        let section = self.image.sections.iter().find(|section| {
+            rva >= section.virtual_address && rva - section.virtual_address < section.raw_size
+        })?;
         let within = u64::from(rva - section.virtual_address);
         let section_left = u64::from(section.raw_size).checked_sub(within)?;
         let file = u64::from(section.raw_pointer).checked_add(within)?;
@@ -207,6 +202,24 @@ impl<'a> PeView<'a> {
         self.directory(1)
     }
 
+    /// The export directory `(RVA, size)` from the optional header.
+    pub fn export_directory(&self) -> Option<(u32, u32)> {
+        self.directory(0)
+    }
+
+    /// The COFF `Characteristics` word at the raw file offset, outside any section.
+    ///
+    /// `IMAGE_FILE_DLL` (0x2000) lives here. It is read directly rather than through the section
+    /// map because the headers are not part of any section.
+    pub fn file_characteristics(&self) -> Option<u16> {
+        let dos = u32::from_le_bytes(self.slice(0x3C, 4)?.try_into().ok()?) as usize;
+        if self.slice(dos, 4)? != b"PE\0\0" {
+            return None;
+        }
+        let bytes = self.slice(dos.checked_add(4)?.checked_add(18)?, 2)?;
+        Some(u16::from_le_bytes(bytes.try_into().ok()?))
+    }
+
     fn directory(&self, index: u32) -> Option<(u32, u32)> {
         // The DOS and optional headers are not inside a section, so they are read by raw file
         // offset rather than through the RVA mapping. Validate the optional-header extent before
@@ -226,8 +239,11 @@ impl<'a> PeView<'a> {
             _ => return None,
         };
         let optional_end = optional.checked_add(optional_size)?;
-        let count =
-            u32::from_le_bytes(self.slice(directories.checked_sub(4)?, 4)?.try_into().ok()?);
+        let count = u32::from_le_bytes(
+            self.slice(directories.checked_sub(4)?, 4)?
+                .try_into()
+                .ok()?,
+        );
         if count > 16 || index >= count {
             return None;
         }

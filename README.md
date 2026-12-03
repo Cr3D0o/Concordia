@@ -178,6 +178,7 @@ Elvora is **source-available**, not open source. The proposed **Elvora Source-Av
 - **You may not** redistribute the original or a modified version, repackage or republish Elvora under another name, sell or commercially distribute it, or remove copyright and attribution notices without prior written permission.
 - **Attribution** is required for any permitted published derivative: identify Elvora as the original project, preserve notices, identify your changes and do not imply endorsement.
 - **Third-party material** keeps its own licence. See [THIRD_PARTY_NOTICES.md](elvora-launcher/THIRD_PARTY_NOTICES.md) and the licence texts under `elvora-launcher/THIRD_PARTY_LICENSES/`.
+- **Separately licensed components** keep their own licence: `elvora-launcher/gpl/victory-bridge` is GPL-3.0-or-later, is not built into `Elvora.app` and is not linked by any Elvora crate. See [elvora-launcher/gpl/README.md](elvora-launcher/gpl/README.md).
 - **Prior releases** distributed under GPL-2.0 remain available under that licence. The new licence does not revoke rights already granted for those releases.
 
 Permission requests go through the project's public repository: [github.com/Cr3D0o/Elvora](https://github.com/Cr3D0o/Elvora). No private contact address is published here. Have the terms reviewed by qualified counsel before relying on them.

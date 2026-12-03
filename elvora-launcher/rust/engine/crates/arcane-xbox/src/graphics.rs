@@ -282,7 +282,10 @@ mod tests {
     #[test]
     fn a_terminator_only_program_has_no_shader_body() {
         let program = RdnaProgram::parse(&[S_ENDPGM]).expect("parse");
-        assert_eq!(translate_to_msl(&program), Err(TranslateError::NoInstructions));
+        assert_eq!(
+            translate_to_msl(&program),
+            Err(TranslateError::NoInstructions)
+        );
         assert!(translate_to_msl(&program)
             .unwrap_err()
             .to_string()

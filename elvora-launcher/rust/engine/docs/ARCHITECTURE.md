@@ -100,6 +100,7 @@ sources; unknown behavior remains unknown.
 | `arcane-runtime` | image/session orchestration and frame production |
 | `arcane-protocol` | versioned launcher messages |
 | `arcane-xbox` | read-only Xbox/GTA VI compatibility and memory-plan bridge |
+| `arcane-victory` | client for the separate GPL-3.0-or-later `victory-bridge` process; links no VIctory code |
 | `arcane` | `ARCANE` executable |
 | `arcane-inspect`, `arcane-run` | development probes |
 

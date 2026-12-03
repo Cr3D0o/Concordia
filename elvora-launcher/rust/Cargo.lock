@@ -26,6 +26,7 @@ dependencies = [
  "arcane-hle",
  "arcane-protocol",
  "arcane-runtime",
+ "arcane-victory",
  "arcane-xbox",
  "elvora-self",
  "serde",
@@ -127,6 +128,14 @@ dependencies = [
  "arcane-platform",
  "elvora-self",
  "sha2",
+]
+
+[[package]]
+name = "arcane-victory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

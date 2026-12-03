@@ -5,10 +5,14 @@
 //! address, pops the return address and dispatches the host call. An unbound slot holds zero and
 //! is reported with the reason — never replaced by a different function.
 //!
-//! The layer resolves only against the Xbox GDK surface that really exists in
-//! [`crate::gdk`]. A Windows module imported by mistake is `MissingModule`; a GDK export this
-//! runtime does not implement is `Unresolved`, not silently zero-filled.
+//! The layer resolves against two providers, in this order: the Xbox GDK surface that really
+//! exists in [`crate::gdk`], and the shipped support images recorded in an [`ExportIndex`]. A
+//! support-image import binds to the **guest address of the real export**, so the guest runs that
+//! DLL's own code. A module with neither a provider nor a loaded image is `MissingModule`; an
+//! export no provider implements and no image publishes is `Unresolved`, never silently
+//! zero-filled.
 
+use crate::exports::{ExportIndex, Lookup, SymbolRef};
 use crate::gdk;
 use crate::pe_view::PeView;
 use arcane_mem::GuestSpace;
@@ -37,8 +41,12 @@ pub struct ImportOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportStatus {
-    /// The GDK layer implements this export and the IAT slot holds its stub token.
+    /// The GDK layer implements this export completely and the IAT slot holds its stub token.
     Bound,
+    /// The GDK layer has a real handler for a documented subset of this export. The token is
+    /// installed so that subset can run, but the import is not `Bound`: `all_resolved()` and
+    /// `startable()` stay false, and the limitation is reported by name.
+    Partial(String),
     /// The module is known but this export has no host implementation.
     Unresolved(String),
     /// The module is not part of the Xbox GDK surface Elvora implements.
@@ -51,6 +59,7 @@ impl ImportStatus {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Bound => "bound",
+            Self::Partial(_) => "partial",
             Self::Unresolved(_) => "unresolved",
             Self::MissingModule => "missing-module",
             Self::Invalid(_) => "invalid",
@@ -60,10 +69,26 @@ impl ImportStatus {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Bound => None,
-            Self::Unresolved(reason) | Self::Invalid(reason) => Some(reason),
+            Self::Partial(limitation)
+            | Self::Unresolved(limitation)
+            | Self::Invalid(limitation) => Some(limitation),
             Self::MissingModule => Some("module is not part of the Xbox GDK surface"),
         }
     }
+}
+
+/// What the loader wrote into one IAT slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BindingKind {
+    /// Nothing was written: the slot is zero and the import is unresolved.
+    #[default]
+    Unbound,
+    /// A stub token in the loader's stub page. The interpreter dispatches the call to a host
+    /// handler, or to a diagnostic probe that stops with the import's identity.
+    HostStub,
+    /// The guest address of a real export in a loaded support image. No host handler is involved:
+    /// the guest executes that image's code.
+    GuestExport,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,10 +98,12 @@ pub struct ImportSymbol {
     pub ordinal: Option<u16>,
     /// The guest address of the 8-byte IAT slot.
     pub slot: u64,
-    /// The guest address of the stub token, when bound.
+    /// The value written into the IAT slot, when it is not zero: a host stub token for
+    /// [`BindingKind::HostStub`], or the export's guest address for [`BindingKind::GuestExport`].
     pub token: Option<u64>,
     /// True when `token` is a diagnostic probe, not a host implementation.
     pub probe: bool,
+    pub binding: BindingKind,
     pub status: ImportStatus,
 }
 
@@ -95,6 +122,10 @@ pub struct ImportReport {
     pub symbols: Vec<ImportSymbol>,
     pub modules: Vec<String>,
     pub bound: usize,
+    /// The subset of `bound` whose IAT slot holds a real support-image export address.
+    pub guest_exports: usize,
+    /// Imports with a real handler for only a documented subset of their contract.
+    pub partial: usize,
     pub unresolved: usize,
     /// Unresolved imports that received a diagnostic probe token.
     pub probes: usize,
@@ -106,7 +137,7 @@ impl ImportReport {
     /// Every import has a host implementation and the table was read completely. A truncated
     /// table cannot prove that no later import was missed.
     pub fn all_resolved(&self) -> bool {
-        self.unresolved == 0 && !self.truncated
+        self.unresolved == 0 && self.partial == 0 && !self.truncated
     }
 
     pub fn by_module(&self, module: &str) -> Vec<&ImportSymbol> {
@@ -122,17 +153,39 @@ impl ImportReport {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "imports: {} bound, {} unresolved, {} module(s)",
+            "imports: {} bound ({} to support-image exports), {} partial, {} unresolved, {} module(s)",
             self.bound,
+            self.guest_exports,
+            self.partial,
             self.unresolved,
             self.modules.len()
         );
         for symbol in &self.symbols {
             match &symbol.status {
+                ImportStatus::Bound if symbol.binding == BindingKind::GuestExport => {
+                    let _ = writeln!(
+                        out,
+                        "  {}!{} -> slot 0x{:x} guest export 0x{:x}",
+                        symbol.module,
+                        symbol.display_name(),
+                        symbol.slot,
+                        symbol.token.unwrap_or(0)
+                    );
+                }
                 ImportStatus::Bound => {
                     let _ = writeln!(
                         out,
                         "  {}!{} -> slot 0x{:x} token 0x{:x}",
+                        symbol.module,
+                        symbol.display_name(),
+                        symbol.slot,
+                        symbol.token.unwrap_or(0)
+                    );
+                }
+                ImportStatus::Partial(limitation) => {
+                    let _ = writeln!(
+                        out,
+                        "  {}!{} -> slot 0x{:x} partial token 0x{:x} ({limitation})",
                         symbol.module,
                         symbol.display_name(),
                         symbol.slot,
@@ -225,12 +278,12 @@ pub fn stub_bytes(view: &PeView<'_>) -> Result<u64, ImportError> {
         let at = directory_rva
             .checked_add((index * 20) as u32)
             .ok_or_else(|| ImportError::Malformed("the import directory overflows".to_owned()))?;
-        let name_at = at.checked_add(12).ok_or_else(|| {
-            ImportError::Malformed("an import descriptor overflows".to_owned())
-        })?;
-        let first_thunk_at = at.checked_add(16).ok_or_else(|| {
-            ImportError::Malformed("an import descriptor overflows".to_owned())
-        })?;
+        let name_at = at
+            .checked_add(12)
+            .ok_or_else(|| ImportError::Malformed("an import descriptor overflows".to_owned()))?;
+        let first_thunk_at = at
+            .checked_add(16)
+            .ok_or_else(|| ImportError::Malformed("an import descriptor overflows".to_owned()))?;
         let name_rva = view.u32(name_at).ok_or_else(|| {
             ImportError::Malformed(format!(
                 "import descriptor {index} is truncated at RVA 0x{at:x}"
@@ -242,9 +295,7 @@ pub fn stub_bytes(view: &PeView<'_>) -> Result<u64, ImportError> {
             ))
         })?;
         let first_thunk = view.u32(first_thunk_at).ok_or_else(|| {
-            ImportError::Malformed(format!(
-                "import descriptor {index} has no readable IAT"
-            ))
+            ImportError::Malformed(format!("import descriptor {index} has no readable IAT"))
         })?;
         if name_rva == 0 && lookup == 0 && first_thunk == 0 {
             terminated = true;
@@ -258,13 +309,9 @@ pub fn stub_bytes(view: &PeView<'_>) -> Result<u64, ImportError> {
         }
         let mut thunk_terminated = false;
         for thunk in 0..MAX_THUNKS {
-            let at = thunks
-                .checked_add((thunk * 8) as u32)
-                .ok_or_else(|| {
-                    ImportError::Malformed(format!(
-                        "the thunk table for descriptor {index} overflows"
-                    ))
-                })?;
+            let at = thunks.checked_add((thunk * 8) as u32).ok_or_else(|| {
+                ImportError::Malformed(format!("the thunk table for descriptor {index} overflows"))
+            })?;
             let entry = view.u64(at).ok_or_else(|| {
                 ImportError::Malformed(format!(
                     "the thunk table for descriptor {index} is truncated at RVA 0x{at:x}"
@@ -274,9 +321,9 @@ pub fn stub_bytes(view: &PeView<'_>) -> Result<u64, ImportError> {
                 thunk_terminated = true;
                 break;
             }
-            symbols = symbols.checked_add(1).ok_or_else(|| {
-                ImportError::Malformed("the import count overflows".to_owned())
-            })?;
+            symbols = symbols
+                .checked_add(1)
+                .ok_or_else(|| ImportError::Malformed("the import count overflows".to_owned()))?;
             if symbols > MAX_IMPORTS as u64 {
                 return Err(ImportError::Malformed(format!(
                     "the image imports more than {MAX_IMPORTS} symbols"
@@ -333,6 +380,7 @@ pub fn bind(
     stub_len: u64,
     space: &mut GuestSpace,
     options: ImportOptions,
+    exports: Option<&ExportIndex>,
 ) -> Result<ImportReport, ImportError> {
     let mut report = ImportReport::default();
     let Some((directory_rva, directory_size)) = view.import_directory() else {
@@ -439,9 +487,11 @@ pub fn bind(
                     "the IAT slot at RVA 0x{slot_rva:x} is outside the image or inside an executable section"
                 )));
             }
-            let slot = actual_base.checked_add(u64::from(slot_rva)).ok_or_else(|| {
-                ImportError::Malformed("the IAT guest address overflows".to_owned())
-            })?;
+            let slot = actual_base
+                .checked_add(u64::from(slot_rva))
+                .ok_or_else(|| {
+                    ImportError::Malformed("the IAT guest address overflows".to_owned())
+                })?;
             let ordinal = (entry & 0x8000_0000_0000_0000 != 0).then_some(entry as u16);
             // An ordinal-only import is still an import with an identity. Providers that
             // publish an ordinal table (ws2_32 does, and its numbers are stable across Windows
@@ -463,38 +513,94 @@ pub fn bind(
                 }
             };
 
-            let (status, mut token) = if let Some(reason) = invalid {
-                (ImportStatus::Invalid(reason), None)
-            } else if name.is_none() && ordinal.is_some() {
-                (
-                    ImportStatus::Unresolved(format!(
-                        "ordinal import #{} has no provider mapping",
-                        ordinal.unwrap_or(0)
-                    )),
-                    None,
-                )
-            } else if !gdk::is_gdk_module(&descriptor.module) {
-                (ImportStatus::MissingModule, None)
-            } else {
-                let function = name.as_deref().unwrap_or_default();
-                match gdk::resolve_export(&descriptor.module, function) {
-                    Ok(()) => {
-                        let token = stub_token(stub_base, stub_len, index)?;
-                        (ImportStatus::Bound, Some(token))
+            // A module the package really ships is owned by that image: its export table is the
+            // ABI the title was built against. Only a module with no loaded image falls back to
+            // the host providers, and only a module with neither is missing.
+            let loaded_image = exports.filter(|index| index.contains_module(&descriptor.module));
+            let (status, mut token, mut binding) = if let Some(reason) = invalid {
+                (ImportStatus::Invalid(reason), None, BindingKind::Unbound)
+            } else if let Some(index) = loaded_image {
+                let lookup = match (&name, ordinal) {
+                    (Some(name), _) => index.lookup(&descriptor.module, SymbolRef::Name(name)),
+                    (None, Some(ordinal)) => {
+                        index.lookup(&descriptor.module, SymbolRef::Ordinal(ordinal))
                     }
-                    Err(reason) => (ImportStatus::Unresolved(reason), None),
+                    (None, None) => Lookup::Missing,
+                };
+                let symbol = name
+                    .clone()
+                    .unwrap_or_else(|| format!("#{}", ordinal.unwrap_or(0)));
+                match lookup {
+                    Lookup::Found(found) => (
+                        ImportStatus::Bound,
+                        Some(found.address),
+                        BindingKind::GuestExport,
+                    ),
+                    Lookup::Missing => (
+                        ImportStatus::Unresolved(format!(
+                            "{} is loaded but does not export {symbol}",
+                            descriptor.module
+                        )),
+                        None,
+                        BindingKind::Unbound,
+                    ),
+                    Lookup::Forwarder(reason) => {
+                        (ImportStatus::Unresolved(reason), None, BindingKind::Unbound)
+                    }
+                    Lookup::ModuleAbsent => {
+                        (ImportStatus::MissingModule, None, BindingKind::Unbound)
+                    }
                 }
+            } else if gdk::is_gdk_module(&descriptor.module) {
+                // The GDK providers are the tested host surface for these modules; a file of the
+                // same name is never allowed to take the import away from them.
+                match name.as_deref() {
+                    Some(function) => match gdk::resolve_export(&descriptor.module, function) {
+                        Ok(()) => {
+                            let token = stub_token(stub_base, stub_len, index)?;
+                            (ImportStatus::Bound, Some(token), BindingKind::HostStub)
+                        }
+                        Err(reason) => match gdk::partial_export(&descriptor.module, function) {
+                            Some(limitation) => {
+                                let token = stub_token(stub_base, stub_len, index)?;
+                                (
+                                    ImportStatus::Partial(limitation.to_owned()),
+                                    Some(token),
+                                    BindingKind::HostStub,
+                                )
+                            }
+                            None => (ImportStatus::Unresolved(reason), None, BindingKind::Unbound),
+                        },
+                    },
+                    None => (
+                        ImportStatus::Unresolved(format!(
+                            "ordinal import #{} has no provider mapping",
+                            ordinal.unwrap_or(0)
+                        )),
+                        None,
+                        BindingKind::Unbound,
+                    ),
+                }
+            } else {
+                // Neither a loaded image nor a host provider answers this module.
+                (ImportStatus::MissingModule, None, BindingKind::Unbound)
             };
             let mut probe = false;
             if token.is_none() && options.probe_unresolved {
                 token = Some(stub_token(stub_base, stub_len, index)?);
                 probe = true;
+                binding = BindingKind::HostStub;
             }
-            if token.is_some() {
+            // Only a host stub consumes a slot in the stub page; a guest export does not.
+            if binding == BindingKind::HostStub {
                 index += 1;
+            }
+            if binding == BindingKind::GuestExport {
+                report.guest_exports += 1;
             }
             match &status {
                 ImportStatus::Bound => report.bound += 1,
+                ImportStatus::Partial(_) => report.partial += 1,
                 _ => {
                     report.unresolved += 1;
                     if probe {
@@ -512,6 +618,7 @@ pub fn bind(
                 slot,
                 token,
                 probe,
+                binding,
                 status,
             });
         }
@@ -535,6 +642,7 @@ mod tests {
             slot: 0x1_4000_2000,
             token: Some(0x1_5000_0000),
             probe: false,
+            binding: BindingKind::HostStub,
             status: ImportStatus::Bound,
         };
         assert_eq!(symbol.display_name(), "XGameRuntimeInitialize");
@@ -542,6 +650,8 @@ mod tests {
             symbols: vec![symbol],
             modules: vec!["xgameruntime".to_owned()],
             bound: 1,
+            guest_exports: 0,
+            partial: 0,
             unresolved: 0,
             probes: 0,
             truncated: false,
@@ -552,12 +662,54 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_export_is_installed_but_never_counted_as_resolved() {
+        let report = ImportReport {
+            partial: 1,
+            unresolved: 0,
+            ..ImportReport::default()
+        };
+        assert!(!report.all_resolved());
+        assert!(report.render().contains("1 partial"));
+    }
+
+    #[test]
     fn a_truncated_table_is_not_resolved_even_with_no_known_failures() {
         let report = ImportReport {
             truncated: true,
             ..ImportReport::default()
         };
         assert!(!report.all_resolved());
+    }
+
+    #[test]
+    fn a_guest_export_binding_names_the_real_address() {
+        let symbol = ImportSymbol {
+            module: "msvcp140.dll".to_owned(),
+            name: Some("??0exception@@QEAA@XZ".to_owned()),
+            ordinal: None,
+            slot: 0x1_4000_2000,
+            token: Some(0x1_9000_1234),
+            probe: false,
+            binding: BindingKind::GuestExport,
+            status: ImportStatus::Bound,
+        };
+        let report = ImportReport {
+            symbols: vec![symbol],
+            modules: vec!["msvcp140.dll".to_owned()],
+            bound: 1,
+            guest_exports: 1,
+            partial: 0,
+            unresolved: 0,
+            probes: 0,
+            truncated: false,
+        };
+        assert!(report.all_resolved());
+        let rendered = report.render();
+        assert!(rendered.contains("guest export 0x190001234"), "{rendered}");
+        assert!(
+            rendered.contains("1 to support-image exports"),
+            "{rendered}"
+        );
     }
 
     #[test]

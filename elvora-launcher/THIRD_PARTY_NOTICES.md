@@ -20,8 +20,50 @@ package versions are recorded in `Package.resolved`.
 | LiveKit client SDK (`livekit/client-sdk-swift`) | 2.18.0 | Apache-2.0 | `THIRD_PARTY_LICENSES/Apache-2.0.txt`, NOTICE included |
 | LiveKit UniFFI XCFramework (`livekit/livekit-uniffi-xcframework`) | 0.1.9 | Apache-2.0 | `THIRD_PARTY_LICENSES/LiveKit-UniFFI-Apache-2.0.txt` |
 | LiveKit WebRTC XCFramework (`livekit/webrtc-xcframework`) | 150.7871.3 | MIT | `THIRD_PARTY_LICENSES/LiveKit-WebRTC-MIT.txt` |
+| VIctory-macOS source (`third_party/victory-macos`) | commit `d6436a3cf84c40c4621619578fbc10235e1e5ef2` | GPL-3.0-or-later | Vendored unmodified, **not linked**; `THIRD_PARTY_LICENSES/GPL-3.0-or-later.txt`; provenance in `third_party/victory-macos/ELVORA-PROVENANCE.md` |
+| `victory-bridge` (`gpl/victory-bridge`) | Elvora-authored 0.1.0 | GPL-3.0-or-later | Separately licensed component, **not linked** into Elvora and not in `Elvora.app`; scope note in `gpl/README.md` |
 
 LiveKit's NOTICE is reproduced in `THIRD_PARTY_LICENSES/LiveKit-NOTICE.txt`.
+
+## Vendored source: VIctory-macOS (GPL-3.0-or-later)
+
+`third_party/victory-macos/` is the complete VIctory-macOS source tree at
+commit `d6436a3cf84c40c4621619578fbc10235e1e5ef2`, imported unmodified on
+2026-12-04. It keeps upstream's GPL-3.0-or-later `LICENSE`, its `README.md`,
+`CONTRIBUTING.md` and all copyright notices. Its origin returned HTTP 451 with
+a Take-Two notice at import time; the source came from a complete pre-takedown
+clone. A 576-entry SHA-256 manifest and the full provenance record are in
+`third_party/victory-macos/ELVORA-PROVENANCE.md`.
+
+This material is **not** a member of Elvora's Cargo workspace and no Elvora
+crate or binary links it. `gpl/victory-bridge/` is a separate
+GPL-3.0-or-later program that uses two of the vendored crates; ARCANE runs it
+as a child process and reads JSON from it. Elvora claims no copyright in this
+material and places no additional restriction on it. A distributed copy of the
+bridge must carry the GPL text and the complete corresponding source for the
+bridge and the vendored tree.
+
+The GPL source is not part of `Elvora.app` and is not built by the application's
+build. See `docs/victory-integration-2026-12-04.md` for the boundary and the
+specific operations that were rejected because they would create a combined
+work.
+
+## Separately licensed component: victory-bridge (GPL-3.0-or-later)
+
+`gpl/victory-bridge/` is written for Elvora but released under
+GPL-3.0-or-later because it links the vendored VIctory crates. The root licence's
+definitions do not carve it out textually: §1.2 calls Elvora source "Software"
+unless it is Third-Party Material, and §1.7 limits Third-Party Material to
+material owned by a third party. The bridge is Elvora-authored, so a literal
+reading would put it under the root licence, while GPL-3.0 §10 forbids adding
+that licence's restrictions to it.
+
+The intended scope is stated in `gpl/README.md`: the directory is a separately
+licensed component under its own `LICENSE`, not "Software" under the root
+licence, not built into `Elvora.app`, and not linked by any Elvora crate. The
+licensor should make that textual by adding a "Separately Licensed Component"
+category to §1.2/§1.7, or by moving the directory outside this repository. This
+notice does not amend the licence.
 
 ## Rust dependencies
 
@@ -107,3 +149,9 @@ dependency in this list is GPL-only.
 - This notice does not replace a full dependency-licence review for a public
   binary release. Legal counsel should confirm that the packaged frameworks and
   every resolved crate are accompanied by the notices their licences require.
+- The GPL-3.0-or-later VIctory source under `third_party/` is deliberate
+  third-party material, not a dependency of Elvora's crates or application. It
+  is reached only across a process boundary; linking it into an Elvora binary
+  or bundling the bridge into `Elvora.app` would create obligations Elvora's
+  own licence does not permit, and neither is done. Counsel should confirm the
+  aggregation analysis for any distribution model that includes the bridge.

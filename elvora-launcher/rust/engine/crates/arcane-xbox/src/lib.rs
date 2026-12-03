@@ -6,8 +6,11 @@
 //! * [`mapper`] is the real host side: it reserves the image, installs section bytes, zero-fills
 //!   BSS and applies host-page protections. [`gdk`] provides the first GDK host modules and
 //!   [`graphics`] lowers translated command lists and emits Metal shader source.
+//! * [`support`] maps the DLLs shipped beside the title into the same guest space and [`exports`]
+//!   indexes their export tables, so an import binds to real guest code instead of a probe.
 
 pub mod dispatch;
+pub mod exports;
 pub mod gdk;
 pub mod graphics;
 pub mod imports;
@@ -15,6 +18,7 @@ pub mod loader;
 pub mod mapper;
 pub(crate) mod pe_view;
 pub mod relocations;
+pub mod support;
 pub mod threads;
 pub mod tls;
 pub mod windows;
@@ -139,6 +143,66 @@ mod tests {
         let inspection = inspect(&folder).expect("inspect");
         assert!(inspection.report.title.is_none());
         assert!(inspection.render().contains("No Xbox Series executable"));
+        std::fs::remove_dir_all(folder).expect("cleanup");
+    }
+
+    /// A minimal PE with one read-execute `.text` and no imports, so it can be
+    /// patched without a support-DLL pass.
+    fn patch_fixture() -> Vec<u8> {
+        fn put(bytes: &mut [u8], offset: usize, value: &[u8]) {
+            bytes[offset..offset + value.len()].copy_from_slice(value);
+        }
+        let mut bytes = vec![0_u8; 0x400];
+        put(&mut bytes, 0, b"MZ");
+        put(&mut bytes, 0x3c, &0x80_u32.to_le_bytes());
+        let pe = 0x80;
+        put(&mut bytes, pe, b"PE\0\0");
+        put(&mut bytes, pe + 4, &0x8664_u16.to_le_bytes());
+        put(&mut bytes, pe + 6, &1_u16.to_le_bytes());
+        put(&mut bytes, pe + 20, &240_u16.to_le_bytes());
+        let optional = pe + 24;
+        put(&mut bytes, optional, &0x20b_u16.to_le_bytes());
+        put(&mut bytes, optional + 16, &0x1000_u32.to_le_bytes());
+        put(&mut bytes, optional + 24, &0x1_4000_0000_u64.to_le_bytes());
+        put(&mut bytes, optional + 56, &0x2000_u32.to_le_bytes());
+        put(&mut bytes, optional + 60, &0x200_u32.to_le_bytes());
+        put(&mut bytes, optional + 68, &3_u16.to_le_bytes());
+        let section = optional + 240;
+        put(&mut bytes, section, b".text");
+        put(&mut bytes, section + 8, &0x100_u32.to_le_bytes());
+        put(&mut bytes, section + 12, &0x1000_u32.to_le_bytes());
+        put(&mut bytes, section + 16, &0x200_u32.to_le_bytes());
+        put(&mut bytes, section + 20, &0x200_u32.to_le_bytes());
+        put(&mut bytes, section + 36, &0x6000_0020_u32.to_le_bytes());
+        put(&mut bytes, 0x200, &[0xb8, 7, 0, 0, 0, 0xf4]);
+        bytes
+    }
+
+    #[test]
+    fn a_code_patch_crosses_read_execute_and_restores_it() {
+        use crate::loader::{load_path, LoadOptions};
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("arcane-xbox-patch-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("fixture");
+        let path = folder.join("game_scarlett_master.exe");
+        std::fs::write(&path, patch_fixture()).expect("PE");
+        let loaded = load_path(&path, LoadOptions::default()).expect("load");
+        let address = loaded.image_base + 0x1000;
+        assert_eq!(
+            loaded.read_guest(address, 6).expect("read entry"),
+            [0xb8, 7, 0, 0, 0, 0xf4]
+        );
+        loaded
+            .patch_guest(address, &[0xcc])
+            .expect("patch through RX");
+        assert_eq!(loaded.read_guest(address, 1).expect("read patch"), [0xcc]);
+        // The section must be read-execute again, so a plain guest write fails.
+        assert!(loaded.write_guest(address, &[0x90]).is_none());
         std::fs::remove_dir_all(folder).expect("cleanup");
     }
 

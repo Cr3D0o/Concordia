@@ -6,10 +6,12 @@
 //! protections applied. Applying protections first would make relocation and IAT writes fail on
 //! read-only and executable sections.
 
+use crate::exports::{self, ExportError, ExportIndex};
 use crate::imports::{self, ImportError, ImportOptions, ImportReport};
 use crate::pe_view::PeView;
 use crate::relocations::{self, RelocationError, RelocationOptions, RelocationReport};
-use crate::tls::{self, TlsError, TlsLayout};
+use crate::support::{self, SupportOptions, SupportReport, SupportWindow};
+use crate::tls::{TlsError, TlsLayout, TlsRegistry};
 use arcane_cpu::{CpuError, GuestState, Interpreter, Memory};
 use arcane_mem::{GuestSpace, Protection, Region, RegionKind, SharedPage, SharedSpace, SpaceError};
 use std::fmt;
@@ -28,6 +30,10 @@ pub const DEFAULT_GDK_HEAP: u64 = 8 * 1024 * 1024;
 /// startup contract requests (2 x 24 GiB). It is reserved, never committed in bulk; pages become
 /// readable and writable when the guest actually allocates a GPU resource in the range.
 const GPU_VIRTUAL_RESERVE: u64 = 48 * 1024 * 1024 * 1024;
+/// Address space for the package's own DLLs, placed **after** the GPU reserve. A shipped DLL's
+/// preferred base (`0x180000000` for every image in this package) would otherwise be mapped inside
+/// that reserve and split it into two runs too small for the two 24 GiB reservations.
+pub const SUPPORT_RESERVE: u64 = 256 * 1024 * 1024;
 
 /// Optional `ARCANE_WATCH=0xADDRESS:LENGTH` write probe. It is parsed once and stays disabled
 /// unless explicitly requested, so normal execution pays only a cached `Option` check per write.
@@ -60,7 +66,7 @@ fn watch_min() -> Option<usize> {
     })
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoadOptions {
     /// Keep an image whose relocation table has a type the loader does not implement.
     pub allow_unsupported_relocations: bool,
@@ -70,6 +76,12 @@ pub struct LoadOptions {
     /// Give unresolved imports diagnostic probe tokens. A probe stops with its import identity if
     /// the guest calls it; it is never reported as a working binding.
     pub probe_unresolved: bool,
+    /// Directories searched for the title's shipped support DLLs. Empty disables the support
+    /// loader, which keeps mapping-only and test loads inert.
+    pub support_search: Vec<std::path::PathBuf>,
+    /// Install shipped DLLs' TLS directories. Off by default: see `docs/xbox-support-dlls.md`
+    /// for the measured title-initialisation stop when two support images install TLS.
+    pub support_tls: bool,
 }
 
 #[derive(Debug)]
@@ -78,6 +90,7 @@ pub enum LoadError {
     Space(SpaceError),
     Relocation(RelocationError),
     Import(ImportError),
+    Export(ExportError),
     Tls(TlsError),
     Plan(String),
     Execution(String),
@@ -92,6 +105,7 @@ impl fmt::Display for LoadError {
             Self::Space(error) => write!(f, "memory: {error}"),
             Self::Relocation(error) => write!(f, "relocations: {error}"),
             Self::Import(error) => write!(f, "imports: {error}"),
+            Self::Export(error) => write!(f, "exports: {error}"),
             Self::Tls(error) => write!(f, "tls: {error}"),
         }
     }
@@ -120,6 +134,12 @@ impl From<RelocationError> for LoadError {
 impl From<ImportError> for LoadError {
     fn from(error: ImportError) -> Self {
         Self::Import(error)
+    }
+}
+
+impl From<ExportError> for LoadError {
+    fn from(error: ExportError) -> Self {
+        Self::Export(error)
     }
 }
 
@@ -154,8 +174,21 @@ pub struct LoadedXbox {
     pub preferred_base: u64,
     pub image_size: u64,
     pub imports: ImportReport,
+    /// The shipped DLLs mapped beside the title, with their own import reports.
+    pub support: SupportReport,
+    /// Every loaded image's export table, including the title's. The dispatcher hands it to GDK so
+    /// `GetProcAddress` can return a real guest address.
+    pub exports: std::sync::Arc<ExportIndex>,
+    /// Exports the title image itself publishes, for diagnostics.
+    pub main_exports: usize,
+    /// The guest window the shipped DLLs were allowed to occupy. It never intersects the GPU
+    /// virtual reserve.
+    pub support_window: SupportWindow,
     pub relocations: RelocationReport,
     pub tls: Option<TlsLayout>,
+    /// Every loaded image's TLS layout, indexed by the module's process-wide TLS slot. The title
+    /// is one entry, not a special case.
+    pub tls_modules: TlsRegistry,
     /// The main thread's TLS block, referenced from the TEB TLS slot array.
     pub main_tls: Option<Region>,
     /// False when the host refused executable code pages or a page had to stay writable.
@@ -234,6 +267,41 @@ impl LoadedXbox {
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     }
 
+    /// Writes guest bytes inside the unified space. Used for build-specific
+    /// compatibility patches; the caller must verify the original bytes first.
+    pub fn write_guest(&self, address: u64, bytes: &[u8]) -> Option<()> {
+        self.space
+            .with(|space| space.write(address, bytes).ok())
+            .ok()
+            .flatten()
+    }
+
+    /// Writes a code patch through a section's guest protection. A `.text`
+    /// region is mapped read-execute, so a plain [`Self::write_guest`] is
+    /// refused; this temporarily makes the containing section writable and
+    /// restores its original protection, even when the write fails. Returns
+    /// `None` if the write or the protection restore failed.
+    pub fn patch_guest(&self, address: u64, bytes: &[u8]) -> Option<()> {
+        let end = address.checked_add(u64::try_from(bytes.len()).ok()?)?;
+        let region = self
+            .sections
+            .iter()
+            .find(|region| region.start <= address && end <= region.end())?;
+        let (start, len, protection) = (region.start, region.len, region.protection);
+        if protection == Protection::ReadWrite {
+            return self.write_guest(address, bytes);
+        }
+        self.space
+            .with(|space| {
+                space.protect(start, len, Protection::ReadWrite).ok()?;
+                let write = space.write(address, bytes);
+                let restore = space.protect(start, len, protection);
+                (write.is_ok() && restore.is_ok()).then_some(())
+            })
+            .ok()
+            .flatten()
+    }
+
     /// Names the mapped section that contains a guest address. The loader maps only the title, so
     /// an address outside its sections is reported as such rather than attributed to a module.
     pub fn describe_guest_address(&self, address: u64) -> String {
@@ -242,14 +310,16 @@ impl LoadedXbox {
             .iter()
             .find(|section| section.contains(address))
         {
+            // Sections of the title and of every loaded support image share this list, so the
+            // label is the only honest source of which image an address belongs to.
             Some(section) => format!(
-                "main image {} (0x{:x}-0x{:x}, {})",
+                "image section {} (0x{:x}-0x{:x}, {})",
                 section.label,
                 section.start,
                 section.end(),
                 section.protection.label()
             ),
-            None => "outside the main image's mapped sections".to_owned(),
+            None => "outside every mapped image section".to_owned(),
         }
     }
 
@@ -438,24 +508,22 @@ impl LoadedXbox {
         self.space.with(|space| space.diagnostics()).ok()
     }
 
-    /// Runs the image's TLS callbacks with `DLL_PROCESS_ATTACH`, before the title's entry point.
+    /// Runs every loaded module's TLS callbacks with `DLL_PROCESS_ATTACH`, in load order, before
+    /// the title's entry point: support images first (dependencies before dependants), then the
+    /// title.
     ///
-    /// Each callback is entered as Microsoft x64 code with `RCX` the image base, `RDX` the
-    /// reason and `R8` zero, on a 16-byte aligned stack with the shadow space available. A
-    /// one-instruction `hlt` page stands in for the return address, so a callback's `ret` ends it
-    /// instead of running into whatever follows the stack. Host imports bound by [`Self::imports`]
-    /// must already be registered with `interpreter` or a callback that calls one stops with the
-    /// usual unbound-token fault.
+    /// Each callback is entered as Microsoft x64 code with `RCX` its own module's image base,
+    /// `RDX` the reason and `R8` zero, on a 16-byte aligned stack with the shadow space available.
+    /// A one-instruction `hlt` page stands in for the return address, so a callback's `ret` ends
+    /// it instead of running into whatever follows the stack. Host imports bound by
+    /// [`Self::imports`] must already be registered with `interpreter` or a callback that calls
+    /// one stops with the usual unbound-token fault.
     pub fn run_tls_callbacks(
         &mut self,
         interpreter: &mut Interpreter,
         stack_top: u64,
     ) -> Result<Vec<TlsCallbackRun>, LoadError> {
-        let callbacks = self
-            .tls
-            .as_ref()
-            .map(|tls| tls.callbacks.clone())
-            .unwrap_or_default();
+        let callbacks = self.tls_modules.callbacks();
         if callbacks.is_empty() {
             return Ok(Vec::new());
         }
@@ -484,7 +552,7 @@ impl LoadedXbox {
             )));
         }
         let mut runs = Vec::with_capacity(callbacks.len());
-        for address in callbacks {
+        for (image_base, address) in callbacks {
             if !self.executable_at(address) {
                 self.unmap_quietly(sentinel.start);
                 return Err(LoadError::Execution(format!(
@@ -510,7 +578,7 @@ impl LoadedXbox {
                 return Err(error);
             }
             let mut state = GuestState::at(address);
-            state.registers[GuestState::RCX] = self.image_base;
+            state.registers[GuestState::RCX] = image_base;
             state.registers[GuestState::RDX] = u64::from(DLL_PROCESS_ATTACH);
             state.registers[GuestState::R8] = 0;
             state.registers[GuestState::RSP] = entry_rsp;
@@ -537,13 +605,25 @@ impl LoadedXbox {
         let _ = self.space.with(|space| space.unmap(address));
     }
 
+    /// True when the title and every support image it loaded have every import bound. A support
+    /// image with an unresolved import is a real blocker: its code would fault on that call even
+    /// though the title's own table looks complete.
+    pub fn all_imports_resolved(&self) -> bool {
+        self.imports.all_resolved() && self.support.all_resolved()
+    }
+
+    /// Unresolved imports across the title and every loaded support image.
+    pub fn unresolved_imports(&self) -> usize {
+        self.imports.unresolved + self.support.unresolved()
+    }
+
     /// Whether the interpreter can start: the entry lies in a guest-executable region and every
     /// import has a host implementation. This is distinct from `execute_available`, which says
     /// whether the *host* granted PROT_EXEC for a future JIT. The interpreter reads guest code
     /// through `Memory::fetch`, so it can run a code region whose host page had to stay writable
     /// for a data neighbour; a JIT cannot.
     pub fn startable(&self) -> bool {
-        self.entry_executable() && self.imports.all_resolved()
+        self.entry_executable() && self.all_imports_resolved()
     }
 
     /// Whether an address is inside a region the guest may fetch instructions from.
@@ -567,6 +647,13 @@ impl LoadedXbox {
             "loaded image: base 0x{:x} (preferred 0x{:x}), entry 0x{:x}, image 0x{:x}",
             self.image_base, self.preferred_base, self.entry, self.image_size
         );
+        if !self.support.images.is_empty() {
+            let _ = writeln!(
+                out,
+                "support window: 0x{:x}-0x{:x} (after the GPU virtual reserve)",
+                self.support_window.start, self.support_window.end
+            );
+        }
         let _ = writeln!(
             out,
             "mapped {} section byte(s) into a {} byte space",
@@ -584,7 +671,11 @@ impl LoadedXbox {
             );
         }
         out.push_str(&self.relocations.render());
+        if self.main_exports > 0 {
+            let _ = writeln!(out, "title exports: {}", self.main_exports);
+        }
         out.push_str(&self.imports.render());
+        out.push_str(&self.support.render());
         if let Some(tls) = &self.tls {
             let _ = writeln!(out, "{}", tls.render());
         } else {
@@ -613,7 +704,7 @@ impl LoadedXbox {
             if self.startable() {
                 "yes"
             } else {
-                "no (unresolved imports or entry is not in an RX guest region)"
+                "no (unresolved imports in the title or a support image, or the entry is not in an RX guest region)"
             }
         );
         out
@@ -722,10 +813,24 @@ pub fn load(
         .checked_add(EXTRA_SPACE)
         .and_then(|size| size.checked_add(DEFAULT_GDK_HEAP))
         .and_then(|size| size.checked_add(GPU_VIRTUAL_RESERVE))
+        .and_then(|size| size.checked_add(SUPPORT_RESERVE))
         .ok_or_else(|| LoadError::Plan("the reservation overflows".to_owned()))?;
     let requested_base = options.image_base.unwrap_or(plan.image_base);
     let mut space = GuestSpace::reserve(requested_base, reserved)?;
     let actual_base = space.base();
+    // The support window starts where the GPU reserve ends, so loading a DLL can never fragment
+    // the 48 GiB the D3D12 startup contract asks to keep free.
+    let support_window = SupportWindow {
+        start: actual_base
+            .checked_add(plan.reservation_size)
+            .and_then(|value| value.checked_add(EXTRA_SPACE))
+            .and_then(|value| value.checked_add(DEFAULT_GDK_HEAP))
+            .and_then(|value| value.checked_add(GPU_VIRTUAL_RESERVE))
+            .ok_or_else(|| LoadError::Plan("the support window overflows".to_owned()))?,
+        end: actual_base
+            .checked_add(reserved)
+            .ok_or_else(|| LoadError::Plan("the support window overflows".to_owned()))?,
+    };
 
     // Every section is writable while the loader installs bytes and patches addresses.
     let mut mapped_sections = Vec::with_capacity(plan.regions.len());
@@ -781,6 +886,39 @@ pub fn load(
         },
     )?;
 
+    // The title's own export table is indexed first: a shipped DLL may import back from the
+    // image that loaded it. A directory that names no module is reported by count but cannot be
+    // addressed by name.
+    let mut exports = ExportIndex::default();
+    let export_table = exports::parse(&view)?;
+    let main_exports = export_table.entries.len();
+    if let Some(module) = export_table.module_name.clone() {
+        exports.insert(&module, "title image", actual_base, export_table);
+    }
+
+    // TLS is process-wide: the title takes the first index, and every support image with a TLS
+    // directory takes the next one. Callback order is not index order: `TlsRegistry::callbacks`
+    // runs every shipped DLL before the title, as Windows does.
+    let mut tls_modules = TlsRegistry::new();
+    let title_tls =
+        tls_modules.install_title(&view, plan.image_base, actual_base, &mut space, "title")?;
+
+    // Map the DLLs that ship beside the title into this same space. They must be present before
+    // the title's IAT is written, because a shipped export is what an import binds to.
+    let support = support::load(
+        &mut space,
+        &mut exports,
+        &image.imports,
+        &SupportOptions {
+            search: options.support_search.clone(),
+            max_images: 0,
+            window: Some(support_window),
+            install_tls: options.support_tls,
+        },
+        options.probe_unresolved,
+        &mut tls_modules,
+    );
+
     // Count every import before mapping the stub page. The title can declare hundreds of imports;
     // a fixed page would fail after 256 tokens once providers cover more of the table.
     let stub_bytes = imports::stub_bytes(&view)?.max(0x1000);
@@ -800,9 +938,10 @@ pub fn load(
         ImportOptions {
             probe_unresolved: options.probe_unresolved,
         },
+        Some(&exports),
     )?;
 
-    let tls = tls::install(&view, plan.image_base, actual_base, &mut space)?;
+    let tls = title_tls.and_then(|index| tls_modules.layout(index).cloned());
 
     // The GDK heap is part of this space from the start: a pointer XMemVirtualAlloc returns is
     // an address the CPU and every guest thread can read and write like any other guest page.
@@ -829,10 +968,14 @@ pub fn load(
     space.write_u64(teb.start + 0x30, teb.start)?;
 
     // NT_TIB's ThreadLocalStoragePointer is at TEB+0x58 on x64. It points at an array indexed by
-    // the image's TLS index. Allocate both the array and the main thread's block here; otherwise
-    // a static CRT initializer reading gs:[0x58] dereferences NULL.
-    let main_tls = if let Some(layout) = &tls {
-        let block = layout.new_thread_block(&mut space, "main tls block")?;
+    // the process TLS index. Allocate the array and a block for every installed module here;
+    // otherwise a static initializer reading gs:[0x58] dereferences NULL or reads another
+    // module's block. The array is 0x800 bytes; the TLS registry caps installed modules at 64
+    // (512 bytes of slots), so the array has headroom for the cap.
+    let main_tls_blocks = if tls_modules.is_empty() {
+        Vec::new()
+    } else {
+        let blocks = tls_modules.new_thread_blocks(&mut space, "main tls block")?;
         let slots = space.allocate(
             0x800,
             8,
@@ -841,17 +984,10 @@ pub fn load(
             "teb tls slots",
         )?;
         space.write_u64(teb.start + 0x58, slots.start)?;
-        let slot = slots.start + u64::from(layout.index) * 8;
-        if slot >= slots.start + slots.len {
-            return Err(LoadError::Plan(
-                "the image TLS index does not fit the TEB slot array".to_owned(),
-            ));
-        }
-        space.write_u64(slot, block.start)?;
-        Some(block)
-    } else {
-        None
+        tls_modules.write_slots(&mut space, &slots, &blocks)?;
+        blocks
     };
+    let main_tls = title_tls.and_then(|index| main_tls_blocks.get(index).cloned());
 
     // The image's own protections are applied last, now that nothing else writes to it.
     let mut execute_available = true;
@@ -895,8 +1031,13 @@ pub fn load(
         preferred_base: plan.image_base,
         image_size: plan.image_size,
         imports,
+        support,
+        exports: std::sync::Arc::new(exports),
+        main_exports,
+        support_window,
         relocations,
         tls,
+        tls_modules,
         main_tls,
         execute_available,
         conflicts,
@@ -1068,6 +1209,76 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn support_images_live_outside_the_gpu_virtual_reserve() {
+        let _guard = space_guard();
+        let (path, _bytes) = write_fixture();
+        let loaded = load_path(&path, LoadOptions::default()).expect("load");
+        let window = loaded.support_window;
+        let reserve_end = window.start;
+        let reserve_start = reserve_end - GPU_VIRTUAL_RESERVE;
+        assert_eq!(
+            window.end - window.start,
+            SUPPORT_RESERVE,
+            "the support window is exactly its own reservation"
+        );
+        assert!(
+            window.start > loaded.image_base + loaded.image_size,
+            "the window is beyond the title image"
+        );
+        // Nothing at all may be mapped inside the 48 GiB the two 24 GiB D3D12 reservations need.
+        let inside: Vec<String> = loaded
+            .space
+            .with(|space| {
+                space
+                    .regions()
+                    .iter()
+                    .filter(|region| region.start < reserve_end && region.end() > reserve_start)
+                    .map(|region| region.label.clone())
+                    .collect()
+            })
+            .expect("space");
+        assert!(
+            inside.is_empty(),
+            "regions fragment the GPU reserve: {inside:?}"
+        );
+        for image in &loaded.support.images {
+            assert!(
+                window.contains(image.guest_base, image.image_size),
+                "{} at 0x{:x} is outside the support window",
+                image.module,
+                image.guest_base
+            );
+        }
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
+    fn partial_import_writes_a_token_but_does_not_resolve_the_image() {
+        let _guard = space_guard();
+        let (path, mut bytes) = write_fixture();
+        // Replace the fixture's complete `XMemVirtualAlloc` import name with a partial
+        // `XMemAlloc` name. The loader must install its host token but keep the image unresolved.
+        bytes[0x842..0x84c].copy_from_slice(b"XMemAlloc\0");
+        std::fs::write(&path, &bytes).expect("rewrite fixture");
+        let loaded = load_path(&path, LoadOptions::default()).expect("load");
+        assert_eq!(loaded.imports.bound, 2, "{}", loaded.imports.render());
+        assert_eq!(loaded.imports.partial, 1, "{}", loaded.imports.render());
+        assert_eq!(loaded.imports.unresolved, 0);
+        assert!(!loaded.imports.all_resolved());
+        assert!(!loaded.startable());
+        assert_ne!(
+            loaded.read_guest_u64(BASE + 0x2008).expect("partial iat"),
+            0,
+            "a partial handler still needs a guest-call token"
+        );
+        assert!(loaded
+            .imports
+            .render()
+            .contains("xmem.dll!XMemAlloc -> slot"));
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
+    }
+
+    #[test]
     fn loads_relocates_binds_and_installs_tls() {
         let _guard = space_guard();
         let (path, _bytes) = write_fixture();
@@ -1124,7 +1335,9 @@ pub(crate) mod tests {
         // entry is in an RX region and every import is bound.
         assert!(loaded.entry_executable());
         assert!(loaded.startable());
-        assert!(loaded.render().contains("imports: 3 bound, 0 unresolved"));
+        assert!(loaded
+            .render()
+            .contains("imports: 3 bound (0 to support-image exports), 0 partial, 0 unresolved"));
         std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
     }
 
@@ -1226,7 +1439,9 @@ pub(crate) mod tests {
         registers.registers[GuestState::RCX] = 0x2800;
         let report = loaded.render_breakpoint(entry, &registers, "main", "unit test");
         assert!(report.contains("guest int3"), "{report}");
-        assert!(report.contains("main image .text"), "{report}");
+        // The section list covers the title and any loaded support image, so the report names the
+        // section without claiming which image owns it.
+        assert!(report.contains("image section .text"), "{report}");
         assert!(report.contains("return address 0x"), "{report}");
         assert!(report.contains("direct call (E8 rel32)"), "{report}");
         assert!(report.contains("rcx=0x2800"), "{report}");

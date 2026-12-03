@@ -7,12 +7,16 @@ covers the project overview and build steps.
 | --- | --- |
 | [elvora-xbox-runtime.md](elvora-xbox-runtime.md) | Xbox host mapper, x86-64 interpreter subset, GDK HLE modules, D3D12.X command lowering, Metal shader emission and the exact remaining gaps |
 | [xbox-import-dispatch.md](xbox-import-dispatch.md) | Import token → host handler pipeline, coverage matrix and dispatch invariants |
+| [xbox-support-dlls.md](xbox-support-dlls.md) | Support-DLL mapping, export-directory parsing, guest-export and dynamic resolution, measured import counts and limits |
 | [elvora-xbox-memory.md](elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory comparison, the implemented plan and the runtime boundary |
 | [elvora-memory-review.md](elvora-memory-review.md) | Memory architecture investigation, option scores, the retain-and-harden decision and its evidence |
 | [findings-macos-address-space.md](findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS, with the experiments run |
 | [launcher-fixes.md](launcher-fixes.md) | Three launcher fixes, with their tests |
 | [theme-system.md](theme-system.md) | Theme model, appearance recipes, gallery previews, Studio, presets, persistence and accessibility |
 | [elvora-overhaul-scorecard-2026-12.md](elvora-overhaul-scorecard-2026-12.md) | Compatibility scorecard and the work still outstanding |
+| [victory-elvora-engineering-audit-2026-12-03.md](victory-elvora-engineering-audit-2026-12-03.md) | VIctory-macOS architecture and licensing audit, Elvora comparison, four-system map and the measured XMem/ASTRIX implementation |
+| [xbox-architecture-alignment-2026-12-03.md](xbox-architecture-alignment-2026-12-03.md) | VIctory source status after the takedown, exact loader/runtime/GPU comparison, process-wide TLS registry, host-execution decision, licensing and current blockers |
+| [victory-integration-2026-12-04.md](victory-integration-2026-12-04.md) | Vendored GPL-3.0-or-later VIctory tree, the separate `victory-bridge` process, protocol 1, the licence boundary and the measured title/DLL results |
 
 The engine and Xbox documentation lives with the launcher's Rust workspace:
 
