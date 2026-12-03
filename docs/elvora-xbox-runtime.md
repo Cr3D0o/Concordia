@@ -24,21 +24,17 @@
 > v2-labelled 17-slot object, but the callback arguments fit the legacy v0 `RegisterDeviceCallback`
 > slot. The provider now exposes the 22-slot v0 interface, the v0 IID, real empty-device callback
 > tokens and legacy stop/unregister semantics; focused unit, synthetic-guest and full library tests
-> pass. The external game volume disappeared before the corrected build could be rerun, so the
-> latest real-title evidence is still the pre-correction trace and 129/458 is carried forward.
-> DirectStorage has no factory or queue, so that import remains unresolved rather than bound to a
-> dummy. **No graphics device, frame, asset stream, save/user service, or gameplay has been
-> reached.**
+> pass. That historical run was captured before the corrected build could be rerun; the later run
+> above supersedes it. **No graphics device, frame, asset stream, save/user service, or gameplay
+> has been reached.**
 >
 > Every earlier count, “volume unmounted” statement, or “next stop unknown” claim below is
-> superseded by this rerun and is retained only as history. The last measured counts are
-> 129 bound / 458 unresolved; the corrected GameInput build has not been rerun. The concrete
-> commands are at the end of this document.
+> superseded by this rerun and is retained only as history. The current measured counts are
+> 139 bound / 448 unresolved; the concrete commands are at the end of this document.
 
 This document records what was implemented beyond the read-only preflight, and — with equal
 weight — what is still missing. The retail package at `/Volumes/T7 Shield/PS5/GTA6` was exercised
-read-only for the last verified trace, but the external volume is currently unmounted, so the
-corrected GameInput build has not been rerun. See the current-status block above. Earlier
+read-only for the current verified trace. See the current-status block above. Earlier
 synthetic-fixture commands below remain reproducible without the game.
 
 ## Verified command output
@@ -366,34 +362,39 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
 * AVX-128 and the listed AVX-256 moves/logical/add and FMA forms are implemented; most other
   AVX-256 arithmetic, SSE3+ outside the implemented scalar forms, x87 and most scalar forms
   remain unsupported, and the interpreter stops with the exact encoding.
-* The retail title was exercised read-only on 2026-12-03. It is now verified through the
-  `DStorageGetFactory` stop: the earlier wide formatter, thread and precise-time startup path, and
-  `strtok_s`/`strchr` calls are passed. `GameInputCreate` created a real empty-device object and
-  the trace logged `AddRef`, `Release` and one callback registration; the pre-correction provider
-  labelled that callback with the v2 slot. The provider now uses the legacy v0 ABI, but the
-  external volume is unmounted and the corrected build has not been rerun. No frame was reached.
+* The retail title was exercised read-only on 2026-12-03. It passes the earlier wide formatter,
+  thread and precise-time startup path, `strtok_s`/`strchr`, `GameInputCreate` and v0
+  `RegisterDeviceCallback`, the DirectStorage factory, the 32 MiB staging buffer, `OpenFile`, real
+  file reads and `strcspn`. It stops on a null guest virtual-method result at `0x142237320` after
+  about 48.7 million instructions. No frame was reached.
 
 ## What still blocks a GTA VI boot
 
-1. The next title-level blocker is `XCRDAPI.dll!DStorageGetFactory`: there is no DirectStorage
-   factory or queue, so the import stays unresolved and no dummy factory is returned.
-2. 458 imports are unresolved in the last real-title run; every one is listed by
-   `xbox-load`/`xbox-stages`, and no unresolved import is bound to a dummy.
-3. Per-thread TLS attach/detach callbacks, `ExitThread` and APC delivery are incomplete.
-4. `d3d12_xs` has no device, so no frame is ever produced by the title.
-5. RDNA decoding and resource binding do not exist, so no title shader can be translated.
+1. The next title-level blocker is the null result of guest virtual method `0x1440647c0`,
+   dereferenced at `0x142237320`, after the DirectStorage factory, staging buffer, `OpenFile`, real
+   RPF reads and `strcspn`. It is guest-side object/interface initialization, not an unresolved
+   import.
+2. 448 imports are unresolved in the current real-title run; every one is listed by
+   `xbox-load`/`xbox-stages`, and no unresolved import is bound to a dummy. The full inventory is
+   [`gta6-import-inventory-2026-12-03.md`](gta6-import-inventory-2026-12-03.md).
+3. The DirectStorage factory, staging allocation and read-only file path are implemented, but real
+   queue/completion semantics are not.
+4. Per-thread TLS attach/detach callbacks, `ExitThread` and APC delivery are incomplete.
+5. `d3d12_xs` has no device, so no frame is ever produced by the title.
+6. RDNA decoding and resource binding do not exist, so no title shader can be translated.
 
 ## Next gates
 
-1. Implement DirectStorage (`XCRDAPI!DStorageGetFactory`) only with a real queue and IO backend,
+1. Implement the missing guest-side object/interface initialization reached after the RPF reads,
    then rerun the real title and capture the genuine import or instruction stop. Do not infer it
-   from the static import list and do not bind a dummy factory.
+   from the static import list.
 2. Load the game-local support PEs and implement their required loader/dynamic-export interfaces;
-   this is the main path to reducing the 458 unresolved imports.
-3. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
-4. Replace the `d3d12_xs` refusal with a device object and a command-queue translation onto the
+   this is the main path to reducing the 448 unresolved imports.
+3. Add real DirectStorage queue/completion semantics behind the existing factory and staging path.
+4. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
+5. Replace the `d3d12_xs` refusal with a device object and a command-queue translation onto the
    existing `GpuBackend`, then add a real Metal backend behind that trait.
-5. Decode the RDNA instruction subset needed by the first translated shader with an authoritative
+6. Decode the RDNA instruction subset needed by the first translated shader with an authoritative
    ISA reference, then bind resources and root signatures.
-6. Wire output audio to `WavSink` and a CoreAudio unit, and poll a GameController source in the
+7. Wire output audio to `WavSink` and a CoreAudio unit, and poll a GameController source in the
    engine loop.
