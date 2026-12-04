@@ -4751,17 +4751,18 @@ impl Gdk {
                     }
                     Err(error) => {
                         let message = error.to_string();
-                        if self
+                        let native_failure = self
                             .d3d12
                             .fence(this)
                             .and_then(|record| record.native.error())
-                            .is_some()
-                        {
+                            .is_some();
+                        if native_failure {
                             self.d3d12.fence_device_failure = Some(message.clone());
                         }
                         self.d3d12.note_fence_error(message);
-                        self.d3d12.note(function, E_INVALIDARG as u32);
-                        Ok((E_INVALIDARG, GdkStatus::Success))
+                        let hresult = if native_failure { E_FAIL } else { E_INVALIDARG };
+                        self.d3d12.note(function, hresult as u32);
+                        Ok((hresult, GdkStatus::Success))
                     }
                 }
             }

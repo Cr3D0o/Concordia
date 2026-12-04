@@ -254,7 +254,8 @@ impl MetalFence {
     }
 
     /// Register a non-blocking completion callback. The callback is invoked immediately when the
-    /// value is already reached, and exactly once otherwise. It is never called for an error.
+    /// value is already reached, and exactly once otherwise. A device-removal error publishes
+    /// `UINT64_MAX`, so every registered callback is released exactly once as D3D12 requires.
     pub fn register_waiter(
         &self,
         value: u64,
@@ -295,11 +296,11 @@ impl MetalFence {
             .lock()
             .map_err(|_| GpuError::Synchronization("the fence wait lock is poisoned".to_owned()))?;
         loop {
-            if self.completed_value() >= value {
-                return Ok(true);
-            }
             if let Some(error) = self.error() {
                 return Err(GpuError::Synchronization(error));
+            }
+            if self.completed_value() >= value {
+                return Ok(true);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -321,16 +322,21 @@ impl MetalFence {
     }
 
     fn record_error(&self, message: impl Into<String>) {
-        // Keep the wait-lock -> error-lock order used by `wait_until`; this prevents a lock
-        // inversion while still waking a waiter after publishing the failure.
+        // D3D12 defines device removal as all fences reaching UINT64_MAX. Publish that terminal
+        // value and wake every registered event waiter; otherwise an INFINITE guest
+        // WaitForSingleObject could never return after a failed command buffer. `wait_until`
+        // still reports the error explicitly, while `GetCompletedValue` and guest event
+        // callbacks observe the terminal value.
         if let Ok(_guard) = self.wait_lock.lock() {
             if let Ok(mut error) = self.error.lock() {
                 if error.is_none() {
                     *error = Some(message.into());
                 }
             }
+            self.event.set_signaled_value(u64::MAX);
             self.wait_condition.notify_all();
         }
+        self.notify_waiters();
     }
 
     /// Called from a real Metal completion handler. The native event must already have reached
@@ -1082,11 +1088,31 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_failed_metal_completion_never_advances_the_fence() {
+    fn a_failed_metal_completion_reports_device_removal_and_wakes_waiters() {
         let backend = backend();
         let fence = backend.create_fence(0, true).expect("fence");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let waiter_hits = Arc::clone(&hits);
+        fence
+            .register_waiter(4, move || {
+                waiter_hits.fetch_add(1, Ordering::SeqCst);
+            })
+            .expect("event waiter");
         fence.mark_gpu_completed(4, MetalCommandStatus::Error);
-        assert_eq!(fence.completed_value(), 0);
+        assert_eq!(
+            fence.completed_value(),
+            u64::MAX,
+            "D3D12 device removal completes every fence at UINT64_MAX"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "event waiter must be released"
+        );
+        assert!(matches!(
+            fence.wait_until(4, Duration::from_millis(1)),
+            Err(GpuError::Synchronization(_))
+        ));
         assert!(fence.error().is_some());
         assert!(matches!(
             fence.signal_cpu(4),
