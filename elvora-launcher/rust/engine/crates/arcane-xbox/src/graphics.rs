@@ -193,7 +193,8 @@ pub const GTA_IMAGE_COPY_WORDS: [u32; 16] = [
 /// descriptor-load and wait-count instructions are decoded as the fixed descriptor binding and
 /// implicit Metal ordering used by this path; every other instruction is rejected by index and
 /// word instead of being approximated. The source texture is `texture(0)`, the destination is
-/// `texture(1)`, and `s5`/`s6` are supplied as two zero `buffer` uniforms by the probe.
+/// `texture(1)`, and `s5`/`s6` are supplied as two `buffer` uniforms; the probe exercises both
+/// zero and synthetic nonzero offsets.
 pub fn translate_gta_image_copy(program: &RdnaProgram) -> Result<String, TranslateError> {
     if program.instruction_count() == 0 {
         return Err(TranslateError::NoInstructions);

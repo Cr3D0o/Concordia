@@ -1,8 +1,9 @@
-//! App-level Part 6 probe: extract one real GTA VI RDNA shader, translate the selected image-copy
-//! operation group to MSL, compile it with Apple's Metal compiler, dispatch it on an ARCANE
-//! command queue, and read back the destination texture. The running title stops before
-//! requesting shaders, so this is an actual asset shader exercised through ARCANE's guest
-//! Asset/Graphics boundary, not a title-requested draw. No game file is written.
+//! App-level Part 6 probe: extract one real GTA VI RDNA shader directly from the title's
+//! `shaders.rpf`, translate the selected image-copy operation group to MSL, compile it with
+//! Apple's Metal compiler, dispatch it on an ARCANE command queue, and read back the destination
+//! texture. The running title stops before requesting shaders, so this is an actual asset shader
+//! exercised by Elvora's app diagnostic and shared Metal backend, not a guest asset request or a
+//! title-requested draw. No game file is written.
 
 use crate::graphics::{translate_gta_image_copy, RdnaProgram, TranslateError};
 use crate::shader::read_gta_shader;

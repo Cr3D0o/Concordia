@@ -501,12 +501,14 @@ allocation failures; the full startup run reports 524,288 bytes. This is guest h
 RSS or total allocator traffic. The change removes one host `Vec` allocation per guest access, but
 the process-level memory saving was not separately profiled. No game file was written.
 
-**Shader cache: not implemented, deliberately.** The runtime has no RDNA instruction decoder, no
-scalar-to-Metal shader path that accepts real shaders, and no Metal pipeline/device to compile. A
-cache written today would be empty or fabricated. The existing converted-game launch path already
-uses `CONCORDIA_SHADER_CACHE_DIR` for its external toolkit; ARCANE must not claim that cache until
-it has a real shader compiler and pipeline. Only then should a versioned pipeline cache be added
-with a content/descriptor/device key, atomic writes, LRU eviction and explicit hit statistics.
+**Persistent shader cache: not implemented; an in-process pipeline cache exists.** Part 6 now
+has one real GTA VI RDNA image-copy translator, Apple's Metal compiler, a genuine
+`MTLComputePipelineState` and an in-process cache keyed by entry point and source. It still has no
+general RDNA decoder or title-requested shader path, so a versioned persistent cache would cover
+only that one operation group and its fixed resource shape. The existing converted-game launch
+path already uses `CONCORDIA_SHADER_CACHE_DIR` for its external toolkit; ARCANE does not claim that
+cache. A persistent ARCANE cache should wait for broader descriptor/root-state support and then
+use a content/descriptor/device key, atomic writes, LRU eviction and explicit hit statistics.
 
 ## What was independently exercised
 
