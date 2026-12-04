@@ -2669,6 +2669,58 @@ impl Gdk {
         if address.value == 0 {
             return Err("the created buffer has no Metal GPU address".to_owned());
         }
+        let map_out = self.probe_alloc(memory, 8)?;
+        memory
+            .write(heap, &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])
+            .map_err(|error| error.to_string())?;
+        let upload_created = self
+            .call(
+                memory,
+                "d3d12_xs.dll",
+                "D3D12CreateCommittedResource",
+                &[device, heap, 0, desc, 0, 0, resource_iid, resource_out],
+            )
+            .map_err(|error| error.to_string())?;
+        if upload_created.value != 0 {
+            return Err(format!("upload buffer creation returned 0x{:x}", upload_created.value));
+        }
+        let mut upload_bytes = [0_u8; 8];
+        memory.read(resource_out, &mut upload_bytes).map_err(|error| error.to_string())?;
+        let upload = u64::from_le_bytes(upload_bytes);
+        created_resources.push(upload);
+        let mapped = self
+            .call(memory, "d3d12_xs.dll", "D3D12ResourceMap", &[upload, 0, 0, map_out])
+            .map_err(|error| error.to_string())?;
+        if mapped.value != 0 {
+            return Err(format!("upload Map returned 0x{:x}", mapped.value));
+        }
+        let mut mapped_bytes = [0_u8; 8];
+        memory.read(map_out, &mut mapped_bytes).map_err(|error| error.to_string())?;
+        let mapped_pointer = u64::from_le_bytes(mapped_bytes);
+        if mapped_pointer == 0 {
+            return Err("upload Map published a null pointer".to_owned());
+        }
+        memory.write(mapped_pointer, b"PART3MAP").map_err(|error| error.to_string())?;
+        self.call(memory, "d3d12_xs.dll", "D3D12ResourceUnmap", &[upload, 0, 0])
+            .map_err(|error| error.to_string())?;
+        let uploaded = self
+            .d3d12
+            .resource(upload)
+            .and_then(ResourceRecord::buffer)
+            .and_then(|buffer| buffer.contents())
+            .map(|contents| unsafe {
+                std::slice::from_raw_parts(contents.cast::<u8>(), 8) == b"PART3MAP"
+            })
+            .unwrap_or(false);
+        if !uploaded {
+            return Err("upload Map/Unmap did not reach the Metal buffer".to_owned());
+        }
+        self.call(memory, "d3d12_xs.dll", "D3D12ResourceRelease", &[upload])
+            .map_err(|error| error.to_string())?;
+        created_resources.retain(|resource| *resource != upload);
+        memory
+            .write(heap, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])
+            .map_err(|error| error.to_string())?;
         let mut texture_desc = buffer_desc;
         texture_desc[0..4].copy_from_slice(&3_u32.to_le_bytes());
         texture_desc[16..24].copy_from_slice(&64_u64.to_le_bytes());
@@ -2714,7 +2766,7 @@ impl Gdk {
             return Err("resource probe completed with live resources".to_owned());
         }
         Ok(format!(
-            "real Metal buffer 4096 bytes gpu=0x{:x}; real Metal texture {texture_info}; resources_created={} failures={} live=0",
+            "real Metal buffer 4096 bytes gpu=0x{:x}; upload Map/Unmap verified; real Metal texture {texture_info}; resources_created={} failures={} live=0",
             address.value, status.resources_created, status.resource_failures
         ))
         })();
@@ -2991,6 +3043,10 @@ impl Gdk {
             }
             "D3D12ResourceMap" => {
                 let subresource = arguments.get(1).copied().unwrap_or(0);
+                let data_out = arguments.get(3).copied().unwrap_or(0);
+                if data_out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
                 if subresource != 0 {
                     return Ok((E_INVALIDARG, GdkStatus::Success));
                 }
@@ -3023,8 +3079,13 @@ impl Gdk {
                     }
                 }
                 self.d3d12.resource_mut(this).expect("checked resource").mapped = Some(backing);
+                if write_pointer(memory, data_out, backing).is_err() {
+                    self.d3d12.resource_mut(this).expect("checked resource").mapped = None;
+                    let _ = self.virtual_free(&[backing, 0, 0]);
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
                 self.d3d12.note(function, 0);
-                Ok((backing, GdkStatus::Success))
+                Ok((0, GdkStatus::Success))
             }
             "D3D12ResourceUnmap" => {
                 let (backing, len, contents, heap_kind) = {
@@ -8427,17 +8488,37 @@ mod tests {
         );
         let upload = read_u64(&image, 0x280);
         let used_after_upload = gdk.used;
-        let mapped = gdk
-            .call(
+        assert_eq!(
+            gdk.call(
                 &mut image,
                 "d3d12_xs.dll",
                 "D3D12ResourceMap",
                 &[upload, 0, 0, 0],
             )
-            .expect("map");
-        assert_ne!(mapped.value, 0);
+            .expect("null map output")
+            .value,
+            E_POINTER
+        );
         image
-            .write(mapped.value, b"Metal-backed")
+            .write(0x2A0, &0xdead_beef_u64.to_le_bytes())
+            .expect("map sentinel");
+        assert_eq!(
+            gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12ResourceMap",
+                &[upload, 0, 0, 0x2A0],
+            )
+            .expect("map")
+            .value,
+            0,
+            "Map returns HRESULT and writes ppData"
+        );
+        let mapped = read_u64(&image, 0x2A0);
+        assert_ne!(mapped, 0);
+        image
+            .write(mapped, b"Metal-backed")
             .expect("guest upload write");
         assert_eq!(
             gdk.call(
@@ -8615,6 +8696,26 @@ mod tests {
             "repeated creates reuse the bounded guest object pool"
         );
         assert!(gdk.d3d12.resources.is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_resource_probe_creates_and_releases_real_metal_allocations() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping D3D12 resource probe test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = Gdk::new(0x1234_5678, HEAP_GUEST_BASE, 0x10_0000);
+        gdk.set_metal_backend(Arc::new(metal));
+        let mut image = Image::new(0x800, 0x10_0000);
+        let report = gdk
+            .d3d12_resource_probe(&mut image)
+            .expect("real Metal resource probe");
+        assert!(report.contains("real Metal buffer 4096 bytes"));
+        assert!(report.contains("real Metal texture 64x64 RGBA8"));
+        assert!(report.contains("live=0"));
+        assert!(gdk.d3d12.resources.is_empty());
+        assert_eq!(gdk.d3d12_status().live_native_bytes, 0);
     }
 
     #[test]

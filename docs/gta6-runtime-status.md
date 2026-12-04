@@ -30,8 +30,8 @@ The built `Elvora.app` was launched with its diagnostic Play path and
 through the Elvora/ARCANE call path; it is separate from GTA's guest execution. It printed:
 
 ```text
-R RESOURCE: READY — real Metal buffer 4096 bytes gpu=0x10000018000; real Metal texture 64x64 RGBA8 (RGBA8Unorm); resources_created=2 failures=0 live=0
-H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after 2 call(s); last method "slot 8 (unsupported)" hr=0x80004001; unsupported slots [8]; resources created=2 live_buffers=0 live_textures=0 native_bytes=0 failures=0; no frame is presented
+R RESOURCE: READY — real Metal buffer 4096 bytes gpu=0x10000018000; upload Map/Unmap verified; real Metal texture 64x64 RGBA8 (RGBA8Unorm); resources_created=3 failures=0 live=0
+H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after 2 call(s); last method "slot 8 (unsupported)" hr=0x80004001; unsupported slots [8]; resources created=3 live_buffers=0 live_textures=0 native_bytes_est=0 failures=0; no frame is presented
 J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)
 K START: STOPPED — instruction budget 290000000 reached after 290000000 instruction(s); no sustained startup; 0 frame(s)
 ```

@@ -852,7 +852,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             String::new()
         } else {
             format!(
-                "; resources created={} live_buffers={} live_textures={} native_bytes={} failures={}",
+                "; resources created={} live_buffers={} live_textures={} native_bytes_est={} failures={}",
                 status.resources_created,
                 status.buffers_live,
                 status.textures_live,
