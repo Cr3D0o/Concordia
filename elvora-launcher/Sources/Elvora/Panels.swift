@@ -184,8 +184,9 @@ extension AppModel {
         }
     }
 
-    /// The bundled `xbox-compat`'s report on the selected Xbox title, with a copy button and a
-    /// retry. Read-only: the preflight never maps, patches or starts the image.
+    /// The bundled `xbox-compat`'s report on the selected Xbox title, the clearly labelled
+    /// Wine/VIctory play action, a copy button and a retry. The preflight itself never maps,
+    /// patches or starts the image; the play action starts a separate VIctory process.
     func xboxReportRows() -> [PanelRow] {
         guard let report = xboxReport else { return [] }
         let body: String
@@ -196,13 +197,35 @@ extension AppModel {
         } else {
             body = "…"
         }
-        var rows: [PanelRow] = [
-            PanelRow(id: "xbox-report", title: T.text(.xboxTitle),
-                     detail: T.text(.xboxNotSupported) + "\n\n" + body,
-                     symbol: report.isReading ? "hourglass" : (report.failure == nil ? "xbox.logo" : "exclamationmark.triangle"),
-                     kind: .info(""), wraps: true, monospaced: true),
-        ]
-        // Retry stays on row 1 while the report arrives, so the focus does not jump.
+        var rows: [PanelRow] = []
+        if let game = selectedGame {
+            let victory = xboxVictory?.gameID == game.id ? xboxVictory : nil
+            let failure = xboxPlayFailure.map { "\n\n" + $0 } ?? ""
+            if victory?.running == true {
+                rows.append(PanelRow(id: "xbox-stop", title: T.text(.xboxVictoryStop), symbol: "stop.fill",
+                                     kind: .action(destructive: false) { [weak self] in self?.stopVictory() }))
+            } else {
+                rows.append(PanelRow(id: "xbox-victory", title: T.text(.xboxPlayVictory),
+                                     detail: T.text(.xboxPlayVictoryDetail) + failure,
+                                     symbol: "play.rectangle", kind: .action(destructive: false) { [weak self] in
+                                         self?.playViaVictory(game)
+                                     }))
+            }
+            if let victory {
+                let tail = victory.tail.isEmpty ? "" : "\n\n" + victory.tail.suffix(20).joined(separator: "\n")
+                rows.append(PanelRow(id: "xbox-victory-status", title: victory.running ? T.text(.xboxVictoryRunning) : T.text(.xboxVictoryStatus),
+                                     detail: victory.status + "\n" + victory.log.path + tail,
+                                     symbol: victory.running ? "hourglass" : "doc.text", kind: .info(""),
+                                     wraps: true, monospaced: true))
+                rows.append(PanelRow(id: "xbox-victory-log", title: T.text(.xboxVictoryLog), symbol: "doc.text.magnifyingglass",
+                                     kind: .action(destructive: false) { NSWorkspace.shared.open(victory.log) }))
+            }
+        }
+        rows.append(PanelRow(id: "xbox-report", title: T.text(.xboxTitle),
+                             detail: T.text(.xboxNotSupported) + "\n\n" + body,
+                             symbol: report.isReading ? "hourglass" : (report.failure == nil ? "xbox.logo" : "exclamationmark.triangle"),
+                             kind: .info(""), wraps: true, monospaced: true))
+        // Retry stays above Copy while the report arrives, so the focus does not jump.
         if let game = selectedGame {
             rows.append(PanelRow(id: "xbox-retry", title: T.text(.retry), symbol: "arrow.clockwise",
                                  kind: .action(destructive: false) { [weak self] in self?.readXboxReport(game) }))
@@ -210,6 +233,11 @@ extension AppModel {
         if report.text != nil {
             rows.append(PanelRow(id: "xbox-copy", title: TC.text(.reportCopy), symbol: "doc.on.doc",
                                  kind: .action(destructive: false) { [weak self] in self?.copyXboxReport() }))
+        }
+        if xboxVictory?.running != true {
+            rows.append(PanelRow(id: "xbox-victory-setup", title: T.text(.xboxVictorySetup),
+                                 detail: T.text(.xboxVictorySetupDetail), symbol: "wrench.and.screwdriver",
+                                 kind: .action(destructive: false) { [weak self] in self?.openVictorySetup() }))
         }
         return rows
     }

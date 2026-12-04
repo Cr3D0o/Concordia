@@ -766,7 +766,7 @@ struct HeroInfo: View {
     private func primaryTitle(_ state: GameState) -> String {
         switch state {
         case .installed: return T.text(.play)
-        case .xbox: return T.text(.xboxTitle)
+        case .xbox: return model.xboxVictoryIsRunning(game) ? T.text(.xboxVictoryStop) : T.text(.xboxPlayVictory)
         case .locked, .unreadable: return T.text(.unlock)
         case .failed: return T.text(.retry)
         case .installing, .queued: return T.text(.cancel)
@@ -807,7 +807,7 @@ struct HeroInfo: View {
     private func primarySymbol(_ state: GameState) -> String {
         switch state {
         case .installed: return "play.fill"
-        case .xbox: return "xbox.logo"
+        case .xbox: return model.xboxVictoryIsRunning(game) ? "stop.fill" : "play.rectangle"
         case .locked, .unreadable: return "lock.open.fill"
         case .failed: return "arrow.clockwise"
         case .installing, .queued: return "xmark"

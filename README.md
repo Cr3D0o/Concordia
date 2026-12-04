@@ -37,7 +37,7 @@ downloads: they are Rust crates in the launcher's workspace, built by the launch
 | ⚙️ | **ARCANE engine**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. |
 | 🔎 | **Xbox tools**, built in | Read-only identification, decoding and extraction of Xbox files, including the compatibility preflight the launcher runs on an Xbox Series title. |
 
-Everything is native: no Electron, no Windows runtime, and no external runtime downloaded at launch.
+Everything in the launcher and ARCANE is native: no Electron and no bundled Windows runtime. The one exception is clearly labelled: an Xbox title's **Play via VIctory (Wine)** action starts your separate VIctory checkout under CrossOver Wine and Apple's D3DMetal. That is not the Elvora engine, and it is not downloaded at launch.
 
 ## Current status
 
@@ -45,7 +45,7 @@ Everything is native: no Electron, no Windows runtime, and no external runtime d
 | --- | --- |
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
 | ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. D3D12.X device objects, RDNA decoding, most AVX-256 arithmetic and the full GDK surface are not implemented. |
-| Xbox tools | **Working.** Read-only reports, archive carving, mesh decoding and PE memory plans; the launcher runs the compatibility preflight on an Xbox title and shows its report. They never modify a game file. |
+| Xbox tools | **Working.** Read-only reports, archive carving, mesh decoding and PE memory plans; the launcher runs the compatibility preflight on an Xbox title and shows its report. They never modify a game file. An Xbox title's Play action starts your separate GPL VIctory checkout under Wine when it is installed; it does not run on ARCANE. |
 | Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
 
 The launcher's unlock pipeline uses a relinker/kernel toolkit that is not bundled in this
@@ -59,7 +59,7 @@ and shipped with the app, but it is not yet wired into that unlock path.
 2. Unzip and move `Elvora.app` to `/Applications`.
 3. Requires **Apple silicon** and **macOS 14 (Sonoma)** or newer.
 
-Releases are code-signed and ship `SHA256SUMS` plus `SHA256SUMS.sig`.
+Releases are ad-hoc signed and ship `SHA256SUMS` plus `SHA256SUMS.sig`; the app is not Developer ID signed or notarized.
 
 ## Build from source
 
@@ -160,6 +160,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
+| [docs/releases/0.2.0.md](docs/releases/0.2.0.md) | 0.2.0 release notes: the labelled Xbox play-through-VIctory action and its limits |
 | [rust/engine/docs/ARCHITECTURE.md](elvora-launcher/rust/engine/docs/ARCHITECTURE.md) | ARCANE crate map and runtime design |
 | [rust/engine/docs/REPLACEMENT.md](elvora-launcher/rust/engine/docs/REPLACEMENT.md) | What the native engine replaces, and what is still missing |
 | [rust/xbox/docs/macos-compatibility.md](elvora-launcher/rust/xbox/docs/macos-compatibility.md) | Read-only compatibility preflight for Xbox dumps |

@@ -15,6 +15,7 @@ for counsel at the end.
 | `arcane-victory`, the client and protocol types | `elvora-launcher/rust/engine/crates/arcane-victory/` | Elvora licence | Links no VIctory code; spawns the bridge |
 | `arcane victory ...`, the CLI | `elvora-launcher/rust/engine/crates/arcane/src/victory.rs` | Elvora licence | Calls the client; cross-checks imports against Elvora's tables |
 | `arcane xbox-load --victory`, the runtime applier | `arcane/src/main.rs`, `arcane/src/victory.rs` | Elvora licence | Queries the bridge, verifies each build patch against guest memory and applies it; no file is written |
+| `VictoryPlay`, the launcher's labelled Wine play action | `Sources/ElvoraCore/VictoryPlay.swift`, `AppModel.swift`, `Panels.swift` | Elvora licence | Starts the user's `tools/macos/victory.sh` as a separate process; it does not link or bundle VIctory |
 
 Four capabilities are now available to ARCANE from VIctory's parsers:
 
@@ -330,6 +331,8 @@ launch path. The measured run has moved from the older 150 M budget to
 | `cargo test -p arcane-xbox --lib` | 218 passed, 0 failed, including an RX code-patch protection test |
 | `cargo test -p arcane-cpu --lib` | 105 passed, 0 failed, including locked byte ALU |
 | `cargo test --workspace` | 553 passed, 0 failed |
+| `swift test --filter VictoryPlayTests` | 15 passed, 0 failed |
+| `swift test --filter ElvoraTests` | 240 passed, 8 skipped, 0 failed (includes the Xbox panel order and localisation keys) |
 | Real title read + provider check | 587 imports, 155/4/335/93, as above |
 | Real title runtime apply | build `Series 1.0.2.1`, 3/3 watchdog patches, startup archive found; 250M limit, 263,231,341 before the `qsort` probe |
 | Real shipped DLL read | parsed, 57 imports, 12 exports |
@@ -349,12 +352,15 @@ used by the test suite.
 
 - **No linking.** No Elvora crate depends on VIctory code. Only a process
   boundary exists.
-- **No application bundling.** `Package.swift` is unchanged; the bridge is not
-  copied into `Elvora.app`.
+- **No application bundling.** `Package.swift` is unchanged; neither the bridge
+  nor the VIctory checkout is copied into `Elvora.app`. The play action uses
+  `/Users/kanishk/Documents/VIctory-macOS` when present, the vendored checkout
+  otherwise, or `VICTORY_ROOT` / `ELVORA_VICTORY_SCRIPT`.
 - **No Windows-only crates built.** `victory-metal`, `victory-d3d12`,
   `victory-dxgi`, `victory-hle`, `victory-loader`, `victorymsc*` and
-  `victoryfx*` are not compiled or tested here. Wine, CrossOver and D3DMetal
-  are not installed on this machine.
+  `victoryfx*` are not compiled or tested here. The external checkout has a
+  built CrossOver Wine, but its D3DMetal framework, `victory.exe` and play
+  prefix are absent on this machine.
 - **No shader data in the dump.** The shipped folder has no `.sgd` or `.lib`
   file, so `implib` and `shader` are verified against synthetic fixtures only.
   Shader databases live inside the game's archives; extracting them is a
@@ -368,6 +374,63 @@ used by the test suite.
   contents, and it presents no frame. The measured stop is recorded in
   `gta6-runtime-status.md`.
 - **No Metal/D3D12 device, swapchain, PSO or frame.**
+
+### 6.1 The Wine/VIctory play action
+
+The launcher's Xbox Play button now has one real play path: it starts the
+user's VIctory checkout through `tools/macos/victory.sh` as a separate process.
+This is deliberately **not** the Elvora engine. The button, the row and the
+toast all say "Play via VIctory (Wine)", and the panel says that it uses
+CrossOver Wine and Apple's D3DMetal.
+
+The plan follows the runtime's contract, not a reimplementation:
+
+- root: `/Users/kanishk/Documents/VIctory-macOS` when present, then the vendored
+  checkout, then `VICTORY_ROOT` / `ELVORA_VICTORY_SCRIPT` overrides;
+- script: `<root>/tools/macos/victory.sh`, executable;
+- Wine: `WINE` when set, otherwise `<root>/target/wine-cx` or the
+  `~/Library/Caches/victory-macos` fallback;
+- `<wine-root>/lib/external/D3DMetal.framework` exists;
+- the title is readable and outside the VIctory checkout.
+
+The command is exactly the script's positional form:
+
+```sh
+tools/macos/victory.sh run 'Z:\Volumes\…\game_scarlett_master.exe' --console series-s --execute
+```
+
+The profile comes from the Mac's RAM (`16gb`, `24gb`, then `m1max`) unless
+`VICTORY_SET` is already set; `m5pro`, `m5air-16gb`, `fps30` and `zerocopy` are
+available through that override. Series S is used below 32 GB. The launcher sets
+`WINEPREFIX` (the persistent default), `VICTORY_GAME_DIR`, and a unique
+`VICTORY_QUIT_FILE` under `/tmp`. It does **not** check `appdata0.rpf` itself: a
+nested dump is left for the runtime to reject, so its own "Move every package's
+files up…" message reaches the log and the panel.
+
+Lifecycle:
+
+- a lock at `~/Library/Application Support/Elvora/victory-run.lock` refuses a
+  second run before `victory.sh` can run `wineserver -k`; a stale lock whose PID
+  is gone is reclaimed;
+- stdout and stderr go to a per-run log under
+  `~/Library/Logs/Elvora/Victory/`;
+- the launcher polls the log once a second and shows `build`, `console`,
+  `title dll`, `missing dlls` and `title exited with` markers;
+- Stop writes `VICTORY_QUIT_FILE`, waits 15 s, then uses `wineserver -k` with the
+  same prefix and says it did; the quit file and lock are removed either way;
+- a nonzero exit shows the last 40 log lines and the `crashes.log` path when the
+  prefix has one.
+
+State on this machine: the external checkout exists and its CrossOver Wine is
+built, but `D3DMetal.framework`, `victory.exe` and the Wine prefix are not, so
+the action correctly stops at "D3DMetal is missing". The happy path was **not**
+executed end to end here. The 15 Swift tests cover the plan and exact arguments,
+profiles, the lock, a real quit-file stop, long-log status parsing, a corrupt
+lock and the crash-log locator. The panel also has an explicit setup button
+that opens `setup.sh` in Terminal, and quitting the launcher stops a live run
+through the same quit file. Starting the retail title still requires the user to
+install Apple's Game Porting Toolkit and run VIctory's `setup.sh`; the result
+then runs under Wine, not on ARCANE.
 
 ## 7. Reproduce
 
@@ -410,5 +473,8 @@ arcane victory pe <file> --bridge /path/to/victory-bridge
 | `elvora-launcher/rust/engine/crates/arcane-xbox/src/loader.rs` | reads/writes guest memory; `patch_guest` crosses RX protection |
 | `elvora-launcher/rust/engine/crates/arcane-cpu/src/lib.rs` | locked byte ALU forms (`0xf0 0x20` and siblings) |
 | `elvora-launcher/rust/engine/crates/arcane/Cargo.toml` | `arcane-victory` dependency |
+| `elvora-launcher/Sources/ElvoraCore/VictoryPlay.swift` | new: labelled Wine/VIctory launch plan and prerequisite checks |
+| `elvora-launcher/Sources/Elvora/{AppModel,Panels,HomeView,Localization}.swift`, `l10n/en.json` | Xbox Play action, panel row and texts |
+| `elvora-launcher/Tests/ElvoraCoreTests/VictoryPlayTests.swift` | new: plan, failures and child-process tests |
 | `elvora-launcher/THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES/GPL-3.0-or-later.txt` | notices |
 | `.gitignore` | bridge `target/` |

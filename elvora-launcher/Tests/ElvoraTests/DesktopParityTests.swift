@@ -131,10 +131,27 @@ final class DesktopParityTests: XCTestCase {
         model.selected = 0
         model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
         let rows = model.xboxReportRows()
-        XCTAssertEqual(rows.map(\.id), ["xbox-report", "xbox-retry", "xbox-copy"])
-        XCTAssertEqual(rows.first?.title, T.text(.xboxTitle))
-        XCTAssertTrue(try XCTUnwrap(rows.first?.detail).hasPrefix(T.text(.xboxNotSupported)))
-        guard case .action = rows[1].kind else { return XCTFail("Retry is an action") }
-        guard case .action = rows[2].kind else { return XCTFail("Copy is an action") }
+        XCTAssertEqual(rows.map(\.id), ["xbox-victory", "xbox-report", "xbox-retry", "xbox-copy", "xbox-victory-setup"])
+        XCTAssertEqual(rows.first?.title, T.text(.xboxPlayVictory))
+        XCTAssertEqual(rows[1].title, T.text(.xboxTitle))
+        XCTAssertTrue(try XCTUnwrap(rows[1].detail).hasPrefix(T.text(.xboxNotSupported)))
+        guard case .action = rows[0].kind else { return XCTFail("Play is an action") }
+        guard case .action = rows[2].kind else { return XCTFail("Retry is an action") }
+        guard case .action = rows[3].kind else { return XCTFail("Copy is an action") }
+    }
+
+    func testTheXboxPanelOffersStopAndTheLogWhileVictoryRuns() throws {
+        let model = try LauncherFixture.model()
+        let game = try XCTUnwrap(model.games.first)
+        model.selected = 0
+        model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
+        model.xboxVictory = XboxVictoryState(gameID: game.id, status: "build Series 1.0.2.1 · series-s",
+                                             log: URL(fileURLWithPath: "/tmp/victory.log"), running: true)
+        let rows = model.xboxReportRows()
+        XCTAssertEqual(rows.map(\.id), ["xbox-stop", "xbox-victory-status", "xbox-victory-log", "xbox-report", "xbox-retry", "xbox-copy"])
+        guard case .action = rows[0].kind else { return XCTFail("Stop is an action") }
+        XCTAssertEqual(rows[1].title, T.text(.xboxVictoryRunning))
+        XCTAssertTrue(try XCTUnwrap(rows[1].detail).contains("build Series 1.0.2.1"))
+        guard case .action = rows[2].kind else { return XCTFail("Log is an action") }
     }
 }

@@ -157,6 +157,22 @@ device path is still absent, and (c) a minimal prototype loads a synthetic PE, r
 DLL, executes an entry point and creates a D3D12 device under that environment. None of those
 conditions holds today. This decision is recorded, not assumed.
 
+### 5.1 Addendum, 2026-12-04: a labelled external play action
+
+The native-execution decision above still governs ARCANE: no VIctory code is linked, no Wine is
+used for ARCANE's loader/CPU, and the Metal/D3D12 device remains unfinished. The user then asked for
+an actual playable path, accepting the Wine/VIctory branch if native rendering was out of scope. The
+launcher now offers exactly that as a separately labelled action, `Play via VIctory (Wine)`.
+
+It starts the user's `/Users/kanishk/Documents/VIctory-macOS/tools/macos/victory.sh` (or the vendored
+checkout) as a child process; it does not bundle VIctory into `Elvora.app`, does not link it, and
+does not route ARCANE's CPU or graphics through it. The action states that the title runs under
+Wine, not on the Elvora engine, and it checks the script, Wine, D3DMetal and the title before
+starting. It enforces one run with a lock and stops through `VICTORY_QUIT_FILE`, with
+`wineserver -k` only as the fallback. This is the separate-program aggregation
+described in §6, not a reversal of the engine decision. The native first frame still requires the
+Metal/D3D12.X device, shader translation, RPF9 stream and remaining imports described in §4 and §9.
+
 ## 6. Licensing
 
 - VIctory-authored source: GPL-3.0-or-later (workspace `Cargo.toml`, `LICENSE`); BCPack tables have

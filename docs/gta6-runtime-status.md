@@ -20,6 +20,20 @@ exists.
 > run. This is execution progress, not a playability claim: no graphics device,
 > frame or gameplay exists.
 >
+> **Labelled Wine/VIctory play action (2026-12-04).** The launcher's Xbox Play
+> button no longer only opens the report: it attempts the one play path this
+> build has, `Play via VIctory (Wine)`. That action starts VIctory's own
+> `tools/macos/victory.sh run <Z:\…\game_scarlett_master.exe> --console series-s
+> --execute` as a separate process under CrossOver Wine and Apple's D3DMetal. It
+> **does not run the title on ARCANE**, and the button, row and toast say so. It
+> checks the script, Wine and D3DMetal, then uses a lock, a per-run log and a
+> unique `VICTORY_QUIT_FILE`; Stop waits, then falls back to `wineserver -k`.
+> A nested dump is left for the runtime to reject so its own message reaches the
+> panel. This machine has the Wine build but not D3DMetal, `victory.exe` or the
+> prefix, so the action stops at "D3DMetal is missing" and its happy path was
+> not run end to end. The native engine still has no device, frame or gameplay;
+> its measured 250M/263M-instruction progress is unchanged.
+>
 > **Support-DLL pass (2026-12-03) — supersedes the import counts below.** The loader now maps the
 > package's own DLLs into the guest space and binds imports to their real export addresses. Live
 > `xbox-stages`: **354 bound (209 to shipped-DLL exports), 4 partial, 229 unresolved** across 68

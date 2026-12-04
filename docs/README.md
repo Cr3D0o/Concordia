@@ -17,6 +17,7 @@ covers the project overview and build steps.
 | [victory-elvora-engineering-audit-2026-12-03.md](victory-elvora-engineering-audit-2026-12-03.md) | VIctory-macOS architecture and licensing audit, Elvora comparison, four-system map and the measured XMem/ASTRIX implementation |
 | [xbox-architecture-alignment-2026-12-03.md](xbox-architecture-alignment-2026-12-03.md) | VIctory source status after the takedown, exact loader/runtime/GPU comparison, process-wide TLS registry, host-execution decision, licensing and current blockers |
 | [victory-integration-2026-12-04.md](victory-integration-2026-12-04.md) | Vendored GPL-3.0-or-later VIctory tree, the separate `victory-bridge` process, protocol 1, the licence boundary and the measured title/DLL results |
+| [releases/0.2.0.md](releases/0.2.0.md) | 0.2.0 release notes: the labelled Xbox play-through-VIctory action, its lifecycle and its limits |
 
 The engine and Xbox documentation lives with the launcher's Rust workspace:
 
