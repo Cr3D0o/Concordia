@@ -52,6 +52,17 @@ pub const ARGUMENT_REGISTERS: [usize; 4] = [1, 2, 8, 9];
 /// The shadow space between the return address and the fifth argument.
 pub const SHADOW_SPACE: u64 = 0x20;
 
+/// The comparator gets its own guest stack so a qsort call never overwrites the caller's live
+/// frame. One MiB is enough for ordinary CRT comparators and any guest helpers they call, while
+/// still being a bounded temporary allocation.
+const QSORT_STACK_BYTES: u64 = 0x10_0000;
+/// A malformed comparator must not consume the whole run. Each comparison is a bounded nested
+/// guest execution; the total comparison count is bounded separately.
+const QSORT_COMPARE_LIMIT: u64 = 10_000_000;
+const QSORT_MAX_COMPARISONS: u64 = 50_000_000;
+const QSORT_MAX_ELEMENTS: u64 = 16_777_216;
+const QSORT_MAX_ELEMENT_BYTES: u64 = 1 << 20;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatchEntry {
     pub module: String,
@@ -296,11 +307,29 @@ impl HostCall for GdkImport {
                 &arguments[..count.min(8)]
             );
         }
+        if trace_enabled()
+            && matches!(
+                self.function.as_str(),
+                "Sleep" | "WaitForSingleObject" | "WaitForSingleObjectEx"
+            )
+        {
+            eprintln!(
+                "[WAIT] tid={} rip=0x{:x} {}!{} {:x?}",
+                crate::windows::current_thread_id(),
+                state.rip,
+                self.module,
+                self.function,
+                &arguments[..count.min(8)]
+            );
+        }
         if self.function == "RtlCaptureContext" {
             return capture_context(state, memory, arguments[0]);
         }
         if matches!(self.function.as_str(), "_initterm" | "_initterm_e") {
             return self.initterm(state, memory, &arguments[..count]);
+        }
+        if self.function == "qsort" && crate::windows::is_module(&self.module) {
+            return self.qsort(state, memory, &arguments[..count]);
         }
         if CONDITION_EXPORTS.contains(&self.function.as_str()) {
             return self.condition_call(state, memory, &arguments[..count]);
@@ -582,6 +611,299 @@ impl GdkImport {
             }
         };
         state.registers[GuestState::RAX] = value;
+        Ok(())
+    }
+
+    /// UCRT `qsort(base, count, width, comparator)`.
+    ///
+    /// The comparator is guest code. It is entered through the same [`Interpreter`] and route
+    /// table as the title, one comparison at a time, with the Microsoft x64 argument registers
+    /// and a real return address. The array stays in guest memory: only two element-sized scratch
+    /// buffers and one bounded comparator stack are allocated on the host.
+    fn qsort(
+        &self,
+        state: &mut GuestState,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(), CpuError> {
+        let base = arguments.first().copied().unwrap_or(0);
+        let count = arguments.get(1).copied().unwrap_or(0);
+        let width = arguments.get(2).copied().unwrap_or(0);
+        let comparator = arguments.get(3).copied().unwrap_or(0);
+
+        if count == 0 {
+            state.registers[GuestState::RAX] = 0;
+            return Ok(());
+        }
+        if width == 0 {
+            return Err(CpuError::Host(
+                "qsort: element width is zero for a non-empty array".to_owned(),
+            ));
+        }
+        if width > QSORT_MAX_ELEMENT_BYTES {
+            return Err(CpuError::Host(format!(
+                "qsort: element width {width} exceeds the {QSORT_MAX_ELEMENT_BYTES}-byte bound"
+            )));
+        }
+        if count > QSORT_MAX_ELEMENTS {
+            return Err(CpuError::Host(format!(
+                "qsort: element count {count} exceeds the {QSORT_MAX_ELEMENTS}-element bound"
+            )));
+        }
+        let bytes = count.checked_mul(width).ok_or_else(|| {
+            CpuError::Host("qsort: the array byte length overflows".to_owned())
+        })?;
+        base.checked_add(bytes).ok_or_else(|| {
+            CpuError::Host("qsort: the array address range wraps the guest address space".to_owned())
+        })?;
+        if count > 1 && comparator == 0 {
+            return Err(CpuError::Host(
+                "qsort: a null comparator cannot sort a non-empty array".to_owned(),
+            ));
+        }
+
+        let shared = memory.shared_space().ok_or_else(|| {
+            CpuError::Host("qsort needs a shared guest space for its comparator stack".to_owned())
+        })?;
+        let prepared = shared.with(|space| -> Result<(Region, Region, u64), String> {
+            let stack = space
+                .allocate(
+                    QSORT_STACK_BYTES,
+                    arcane_mem::GUEST_PAGE,
+                    Protection::ReadWrite,
+                    RegionKind::Stack,
+                    "qsort comparator stack",
+                )
+                .map_err(|error| format!("cannot allocate the comparator stack: {error}"))?;
+            let sentinel = match space.allocate(
+                arcane_mem::GUEST_PAGE,
+                arcane_mem::GUEST_PAGE,
+                Protection::ReadWrite,
+                RegionKind::Stub,
+                "qsort comparator return",
+            ) {
+                Ok(region) => region,
+                Err(error) => {
+                    let _ = space.unmap(stack.start);
+                    return Err(format!("cannot allocate the comparator return page: {error}"));
+                }
+            };
+            // The caller's shadow space sits above the return address. RSP % 16 == 8 is the
+            // documented function-entry alignment after a call.
+            let return_slot = stack.start + stack.len - 0x28;
+            let initialized = (|| -> Result<(), String> {
+                space
+                    .write(sentinel.start, &[0xf4])
+                    .map_err(|error| format!("cannot write the comparator sentinel: {error}"))?;
+                space
+                    .protect(
+                        sentinel.start,
+                        sentinel.len,
+                        Protection::ReadExecute,
+                    )
+                    .map_err(|error| format!("cannot protect the comparator sentinel: {error}"))?;
+                space
+                    .write(return_slot, &sentinel.start.to_le_bytes())
+                    .map_err(|error| format!("cannot write the comparator return slot: {error}"))?;
+                Ok(())
+            })();
+            if let Err(error) = initialized {
+                let _ = space.unmap(sentinel.start);
+                let _ = space.unmap(stack.start);
+                return Err(error);
+            }
+            Ok((stack, sentinel, return_slot))
+        });
+        let (stack, sentinel, return_slot) = prepared
+            .map_err(|error| CpuError::Host(format!("qsort cannot lock the guest space: {error}")))?
+            .map_err(|error| CpuError::Host(format!("qsort: {error}")))?;
+
+        let mut interpreter = Interpreter::new()
+            .with_instruction_limit(QSORT_COMPARE_LIMIT)
+            .with_gs_base(state.gs_base)
+            .with_fs_base(state.fs_base);
+        register_routes(&mut interpreter, &self.routes, &self.gdk, self.runtime.as_ref());
+        let mut sorter = QsortGuest {
+            memory,
+            base,
+            count,
+            width,
+            comparator,
+            return_slot,
+            sentinel: sentinel.start,
+            interpreter,
+            comparisons: 0,
+            comparison_budget: count
+                .saturating_mul(64)
+                .saturating_add(1024)
+                .min(QSORT_MAX_COMPARISONS),
+            left: vec![0_u8; width as usize],
+            right: vec![0_u8; width as usize],
+        };
+        let outcome = sorter.sort();
+        drop(sorter);
+        let _ = shared.with(|space| {
+            let _ = space.unmap(sentinel.start);
+            space.unmap(stack.start)
+        });
+        outcome?;
+        // qsort is void; zero is not an error code and is not observed by a conforming caller.
+        state.registers[GuestState::RAX] = 0;
+        Ok(())
+    }
+}
+
+/// One in-flight qsort. The array is sorted in place with an iterative heapsort: O(n log n), no
+/// recursion depth and no full-array host copy. The comparator remains guest code.
+struct QsortGuest<'a> {
+    memory: &'a mut dyn Memory,
+    base: u64,
+    count: u64,
+    width: u64,
+    comparator: u64,
+    return_slot: u64,
+    sentinel: u64,
+    interpreter: Interpreter,
+    comparisons: u64,
+    comparison_budget: u64,
+    left: Vec<u8>,
+    right: Vec<u8>,
+}
+
+impl QsortGuest<'_> {
+    fn element_pointer(&self, index: u64) -> Result<u64, CpuError> {
+        if index >= self.count {
+            return Err(CpuError::Host(format!(
+                "qsort: element index {index} is outside the array"
+            )));
+        }
+        let offset = index.checked_mul(self.width).ok_or_else(|| {
+            CpuError::Host("qsort: an element offset overflows".to_owned())
+        })?;
+        self.base.checked_add(offset).ok_or_else(|| {
+            CpuError::Host("qsort: an element address wraps the guest address space".to_owned())
+        })
+    }
+
+    fn compare(&mut self, left: u64, right: u64) -> Result<i32, CpuError> {
+        if self.comparisons >= self.comparison_budget {
+            return Err(CpuError::Host(format!(
+                "qsort: comparator exceeded its {}-call budget",
+                self.comparison_budget
+            )));
+        }
+        let left_pointer = self.element_pointer(left)?;
+        let right_pointer = self.element_pointer(right)?;
+        // Validate both ranges before entering the comparator, so a bad qsort base is reported
+        // as a qsort argument fault rather than as an arbitrary comparator crash.
+        self.memory
+            .read(left_pointer, &mut self.left)
+            .map_err(|_| {
+                CpuError::Host(format!(
+                    "qsort: cannot read element {left} at 0x{left_pointer:x}"
+                ))
+            })?;
+        self.memory
+            .read(right_pointer, &mut self.right)
+            .map_err(|_| {
+                CpuError::Host(format!(
+                    "qsort: cannot read element {right} at 0x{right_pointer:x}"
+                ))
+            })?;
+        self.memory
+            .write(self.return_slot, &self.sentinel.to_le_bytes())
+            .map_err(|_| {
+                CpuError::Host(format!(
+                    "qsort: cannot write the comparator return address at 0x{:x}",
+                    self.return_slot
+                ))
+            })?;
+        let mut child = GuestState::at(self.comparator);
+        child.registers[GuestState::RCX] = left_pointer;
+        child.registers[GuestState::RDX] = right_pointer;
+        child.registers[GuestState::RSP] = self.return_slot;
+        let run = self
+            .interpreter
+            .execute_state(self.memory, child)
+            .map_err(|error| {
+                error.with_context(|| {
+                    format!("qsort comparator at 0x{:x} stopped", self.comparator)
+                })
+            })?;
+        self.comparisons += 1;
+        Ok(run.state.rax() as u32 as i32)
+    }
+
+    fn swap(&mut self, left: u64, right: u64) -> Result<(), CpuError> {
+        let left_pointer = self.element_pointer(left)?;
+        let right_pointer = self.element_pointer(right)?;
+        self.memory
+            .read(left_pointer, &mut self.left)
+            .map_err(|_| {
+                CpuError::Host(format!(
+                    "qsort: cannot read element {left} at 0x{left_pointer:x}"
+                ))
+            })?;
+        self.memory
+            .read(right_pointer, &mut self.right)
+            .map_err(|_| {
+                CpuError::Host(format!(
+                    "qsort: cannot read element {right} at 0x{right_pointer:x}"
+                ))
+            })?;
+        self.memory
+            .write(left_pointer, &self.right)
+            .map_err(|_| {
+                CpuError::Host(format!(
+                    "qsort: cannot write element {left} at 0x{left_pointer:x}"
+                ))
+            })?;
+        self.memory
+            .write(right_pointer, &self.left)
+            .map_err(|_| {
+                CpuError::Host(format!(
+                    "qsort: cannot write element {right} at 0x{right_pointer:x}"
+                ))
+            })?;
+        Ok(())
+    }
+
+    fn sift_down(&mut self, mut root: u64, end: u64) -> Result<(), CpuError> {
+        loop {
+            let left = root
+                .checked_mul(2)
+                .and_then(|value| value.checked_add(1))
+                .ok_or_else(|| CpuError::Host("qsort: heap index overflows".to_owned()))?;
+            if left >= end {
+                return Ok(());
+            }
+            let mut child = left;
+            if left + 1 < end && self.compare(left, left + 1)? < 0 {
+                child = left + 1;
+            }
+            if self.compare(root, child)? >= 0 {
+                return Ok(());
+            }
+            self.swap(root, child)?;
+            root = child;
+        }
+    }
+
+    fn sort(&mut self) -> Result<(), CpuError> {
+        if self.count < 2 {
+            return Ok(());
+        }
+        let mut start = self.count / 2;
+        while start > 0 {
+            start -= 1;
+            self.sift_down(start, self.count)?;
+        }
+        let mut end = self.count;
+        while end > 1 {
+            end -= 1;
+            self.swap(0, end)?;
+            self.sift_down(0, end)?;
+        }
         Ok(())
     }
 }
@@ -2379,6 +2701,8 @@ pub fn argument_count(module: &str, function: &str) -> usize {
         (_, "calloc") | (_, "_calloc_base") | (_, "realloc") | (_, "_realloc_base") => 2,
         ("xmem", "XMemVirtualAlloc") => 5,
         ("xmem", "XMemVirtualFree") => 3,
+        ("xmem", "XMemAllocatePhysicalPages") | ("xmem", "XMemMapPhysicalPages") => 3,
+        ("xmem", "XMemFreePhysicalPages") => 2,
         ("xmem", "XMemAlloc") | ("xmem", "XMemAllocDefault") => 2,
         ("xmem", "XMemFree") | ("xmem", "XMemFreeDefault") => 2,
         ("xmem", "XMemGetStats") => 1,
@@ -2705,6 +3029,202 @@ mod tests {
         assert!(text.contains("args=[100, 30, 10, 14258e150]"), "{text}");
         assert!(text.contains("guest return 0x14227b245"), "{text}");
         assert!(text.contains("probe token 0x14b077720"), "{text}");
+    }
+
+    fn qsort_keys(loaded: &LoadedXbox, base: u64, count: usize) -> Vec<(u32, u32)> {
+        let mut raw = vec![0_u8; count * 16];
+        loaded.read(base, &mut raw).expect("read sorted array");
+        raw.as_chunks::<16>().0.iter()
+            .map(|element| {
+                assert_eq!(&element[8..16], &[0x5a; 8], "the full element moved");
+                (
+                    u32::from_le_bytes(element[0..4].try_into().expect("key")),
+                    u32::from_le_bytes(element[4..8].try_into().expect("marker")),
+                )
+            })
+            .collect()
+    }
+
+    fn write_qsort_keys(
+        loaded: &mut LoadedXbox,
+        base: u64,
+        keys: &[u32],
+    ) {
+        let mut raw = Vec::with_capacity(keys.len() * 16);
+        for (index, key) in keys.iter().enumerate() {
+            raw.extend_from_slice(&key.to_le_bytes());
+            raw.extend_from_slice(&(0xa000_u32 + index as u32).to_le_bytes());
+            raw.extend_from_slice(&[0x5a; 8]);
+        }
+        loaded.write(base, &raw).expect("write array");
+    }
+
+    fn call_qsort(
+        handler: &mut GdkImport,
+        loaded: &mut LoadedXbox,
+        stack: u64,
+        base: u64,
+        count: u64,
+        width: u64,
+        comparator: u64,
+    ) -> Result<(), CpuError> {
+        let mut state = GuestState::at(0x1000);
+        state.registers[GuestState::RSP] = stack;
+        state.registers[GuestState::RCX] = base;
+        state.registers[GuestState::RDX] = count;
+        state.registers[GuestState::R8] = width;
+        state.registers[GuestState::R9] = comparator;
+        handler.call_with_memory(0, &mut state, loaded)?;
+        assert_eq!(state.rax(), 0, "qsort is void");
+        Ok(())
+    }
+
+    #[test]
+    fn qsort_runs_the_guest_comparator_and_sorts_in_place() {
+        let _guard = crate::loader::tests::SPACE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (path, mut bytes) = crate::loader::tests::write_fixture();
+        // .text + 0x10: mov eax, [rcx]; sub eax, [rdx]; ret. The comparator only knows the
+        // guest pointers; qsort cannot call a host function masquerading as this code.
+        bytes[0x210..0x215].copy_from_slice(&[0x8b, 0x01, 0x2b, 0x02, 0xc3]);
+        // .text + 0x20: mov eax, 0x80000000; ret. The sign bit must survive as INT_MIN.
+        bytes[0x220..0x226].copy_from_slice(&[0xb8, 0x00, 0x00, 0x00, 0x80, 0xc3]);
+        std::fs::write(&path, &bytes).expect("write fixture");
+        let mut loaded = crate::loader::load_path(&path, crate::loader::LoadOptions::default())
+            .expect("load fixture");
+        let stack = loaded.allocate_stack(16).expect("stack");
+        let comparator = loaded.image_base + 0x1010;
+        let always_less = loaded.image_base + 0x1020;
+        let array = loaded
+            .space
+            .with(|space| {
+                space.allocate(
+                    0x2_0000,
+                    arcane_mem::GUEST_PAGE,
+                    Protection::ReadWrite,
+                    RegionKind::Custom,
+                    "qsort test array",
+                )
+            })
+            .expect("space")
+            .expect("array region");
+        let mut handler = GdkImport {
+            module: "api-ms-win-crt-utility-l1-1-0.dll".to_owned(),
+            function: "qsort".to_owned(),
+            gdk: Arc::new(Mutex::new(gdk())),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        assert!(
+            crate::windows::resolve_export(
+                "api-ms-win-crt-utility-l1-1-0.dll",
+                "qsort"
+            ),
+            "qsort must bind as a provider"
+        );
+
+        let cases: Vec<Vec<u32>> = vec![
+            vec![1, 2, 3, 4],
+            vec![9, 7, 5, 1],
+            vec![3, 1, 3, 2, 3, 1],
+            (0..257)
+                .map(|index| ((index as u32).wrapping_mul(37).wrapping_add(11)) % 97)
+                .collect(),
+            (0..4096).rev().collect(),
+        ];
+        for keys in &cases {
+            let before = loaded.space.with(|space| space.regions().len()).expect("space");
+            write_qsort_keys(&mut loaded, array.start, keys);
+            call_qsort(
+                &mut handler,
+                &mut loaded,
+                stack,
+                array.start,
+                keys.len() as u64,
+                16,
+                comparator,
+            )
+            .expect("qsort");
+            let sorted = qsort_keys(&loaded, array.start, keys.len());
+            assert!(
+                sorted.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+                "keys are sorted: {sorted:?}"
+            );
+            for (key, marker) in sorted {
+                let original = (marker - 0xa000) as usize;
+                assert_eq!(key, keys[original], "the element kept its payload");
+            }
+            assert_eq!(
+                loaded.space.with(|space| space.regions().len()).expect("space"),
+                before,
+                "qsort releases its temporary comparator stack and sentinel"
+            );
+        }
+
+        let before = loaded.space.with(|space| space.regions().len()).expect("space");
+        call_qsort(&mut handler, &mut loaded, stack, 0, 0, 0, 0).expect("empty");
+        call_qsort(&mut handler, &mut loaded, stack, array.start, 1, 16, 0)
+            .expect("single element");
+        assert_eq!(
+            loaded.space.with(|space| space.regions().len()).expect("space"),
+            before,
+            "no temporary regions are left after empty and single-element calls"
+        );
+
+        // A comparator with an always-negative result is still bounded and reaches the guest
+        // return sentinel; qsort's order is unspecified for an inconsistent comparator.
+        write_qsort_keys(&mut loaded, array.start, &[2, 1]);
+        call_qsort(
+            &mut handler,
+            &mut loaded,
+            stack,
+            array.start,
+            2,
+            16,
+            always_less,
+        )
+        .expect("signed comparator result");
+
+        for (case, (base, count, width, comparator)) in [
+            (0_u64, 2_u64, 16_u64, comparator),
+            (array.start, 2, 16, 0),
+            (array.start, 2, 0, comparator),
+            (array.start, u64::MAX, 16, comparator),
+            (array.start, 2, u64::MAX, comparator),
+            // The GPU virtual reserve immediately below the support window is deliberately
+            // unmapped, so this is an address in the reservation that cannot be read as an
+            // array. (The last bytes of the test array are not a good negative case: qsort's
+            // temporary stack may be allocated in the immediately following free run.)
+            (loaded.support_window.start - 0x1000, 2, 16, comparator),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = loaded.space.with(|space| space.regions().len()).expect("space");
+            let error = call_qsort(
+                &mut handler,
+                &mut loaded,
+                stack,
+                base,
+                count,
+                width,
+                comparator,
+            )
+            .expect_err(&format!(
+                "invalid qsort case {case} must fail: base=0x{base:x} count={count} width={width} comparator=0x{comparator:x}"
+            ));
+            assert!(
+                error.to_string().contains("qsort"),
+                "the failure names qsort: {error}"
+            );
+            assert_eq!(
+                loaded.space.with(|space| space.regions().len()).expect("space"),
+                before,
+                "a failed qsort still releases its temporary regions"
+            );
+        }
+        std::fs::remove_dir_all(path.parent().expect("parent")).expect("cleanup");
     }
 
     #[test]

@@ -29,6 +29,9 @@ const MAX_PRINTF_OUTPUT: usize = 1 << 20;
 thread_local! {
     static LAST_ERROR: Cell<u32> = const { Cell::new(0) };
     static THREAD_ID: Cell<u32> = const { Cell::new(0) };
+    /// The UCRT `rand`/`srand` sequence is per-thread, not process-global. Each guest thread
+    /// therefore owns its own 32-bit LCG state, initialised to the CRT's default seed of 1.
+    static CRT_RAND_STATE: Cell<u32> = const { Cell::new(1) };
 }
 
 static NEXT_THREAD_ID: AtomicU32 = AtomicU32::new(2);
@@ -65,6 +68,24 @@ fn rand_next() -> u32 {
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     (value ^ (value >> 31)) as u32
+}
+
+/// `srand(seed)`: sets this thread's C generator state. The UCRT return type is void.
+fn crt_srand(seed: u32) -> u64 {
+    CRT_RAND_STATE.with(|state| state.set(seed));
+    0
+}
+
+/// `rand()`: the UCRT LCG `state = state * 214013 + 2531011`, returning bits 16..30.
+fn crt_rand() -> u64 {
+    CRT_RAND_STATE.with(|state| {
+        let next = state
+            .get()
+            .wrapping_mul(214_013)
+            .wrapping_add(2_531_011);
+        state.set(next);
+        u64::from((next >> 16) & 0x7fff)
+    })
 }
 
 fn module_name(module: &str) -> String {
@@ -129,12 +150,29 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "GetSystemDefaultUILanguage"
                 | "GetUserDefaultLCID"
                 | "GetSystemDefaultLCID"
+                | "LocaleNameToLCID"
                 | "GetThreadLocale"
                 | "SetThreadLocale"
                 | "IsDebuggerPresent"
                 | "SetUnhandledExceptionFilter"
                 | "_set_new_mode"
                 | "rand_s"
+                | "srand"
+                | "rand"
+                | "RegisterClassExA"
+                | "RegisterClassExW"
+                | "CreateWindowExA"
+                | "CreateWindowExW"
+                | "ShowWindow"
+                | "GetClientRect"
+                | "GetWindowTextA"
+                | "GetWindowTextW"
+                | "GetWindowTextLengthA"
+                | "GetWindowTextLengthW"
+                | "GetClassNameA"
+                | "GetClassNameW"
+                | "GetWindowLongPtrA"
+                | "GetWindowLongPtrW"
                 | "tanf"
                 | "sinf"
                 | "cosf"
@@ -173,6 +211,7 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "atan2"
                 | "_initterm"
                 | "_initterm_e"
+                | "qsort"
                 | "_set_app_type"
                 | "_configure_narrow_argv"
                 | "_initialize_narrow_environment"
@@ -222,6 +261,7 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "memmove"
                 | "memcmp"
                 | "strlen"
+                | "atoi"
                 | "strcpy"
                 | "MultiByteToWideChar"
                 | "WideCharToMultiByte"
@@ -251,6 +291,7 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
                 | "strcspn"
                 | "strtok_s"
                 | "wcslen"
+                | "wcscmp"
                 | "strcmp"
                 | "strncmp"
                 | "_stricmp"
@@ -290,6 +331,7 @@ pub fn resolve_export(module: &str, function: &str) -> bool {
 pub fn argument_count(function: &str) -> Option<usize> {
     Some(match function {
         "_initterm" | "_initterm_e" => 2,
+        "qsort" => 4,
         "_set_app_type" | "_configure_narrow_argv" => 1,
         "_set_fmode" => 1,
         "_get_fmode" => 1,
@@ -343,6 +385,8 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "SetFilePointerEx" => 4,
         "GetFileTime" => 4,
         "strlen" | "wcslen" => 1,
+        "atoi" => 1,
+        "wcscmp" => 2,
         "strcpy" => 2,
         "strchr" => 2,
         "strrchr" => 2,
@@ -376,6 +420,19 @@ pub fn argument_count(function: &str) -> Option<usize> {
         "SetUnhandledExceptionFilter" => 1,
         "_set_new_mode" => 1,
         "rand_s" => 1,
+        "srand" => 1,
+        "rand" => 0,
+        "RegisterClassExA" | "RegisterClassExW" => 1,
+        // Only the first eight arguments are read by the dispatcher. The class, title and
+        // geometry all live in those eight; parent/menu/instance/parameter are not needed for a
+        // virtual window.
+        "CreateWindowExA" | "CreateWindowExW" => 8,
+        "ShowWindow" => 2,
+        "GetClientRect" => 2,
+        "GetWindowTextA" | "GetWindowTextW" => 3,
+        "GetWindowTextLengthA" | "GetWindowTextLengthW" => 1,
+        "GetClassNameA" | "GetClassNameW" => 3,
+        "GetWindowLongPtrA" | "GetWindowLongPtrW" => 2,
         "tanf" => 1,
         "SetLastError" => 1,
         "GetCurrentProcess"
@@ -392,7 +449,10 @@ pub fn argument_count(function: &str) -> Option<usize> {
         | "GetThreadLocale"
         | "IsDebuggerPresent" => 0,
         "GetUserDefaultGeoName" | "GetUserDefaultLocaleName" => 2,
+        "LocaleNameToLCID" => 2,
         "SetThreadLocale" => 1,
+        "VirtualAlloc" => 4,
+        "VirtualFree" => 3,
         _ => return None,
     })
 }
@@ -448,6 +508,8 @@ pub fn call(
             // An unmapped destination is a guest access fault, not a handled UCRT error.
             Err(error) => return Err(error),
         },
+        "srand" => (crt_srand(argument(arguments, 0) as u32), GdkStatus::Success),
+        "rand" => (crt_rand(), GdkStatus::Success),
         "GetTickCount" => (
             u64::from(epoch().elapsed().as_millis() as u32),
             GdkStatus::Success,
@@ -466,6 +528,11 @@ pub fn call(
         "GetUserDefaultLCID" | "GetSystemDefaultLCID" | "GetThreadLocale" => {
             (0x0409, GdkStatus::Success)
         }
+        "LocaleNameToLCID" => locale_name_to_lcid(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1) as u32,
+        )?,
         "SetThreadLocale" => (1, GdkStatus::Success),
         "IsDebuggerPresent" => (0, GdkStatus::Success),
         // The host CRT owns these settings. There is no Microsoft CRT state to configure, so
@@ -536,6 +603,7 @@ pub fn call(
             argument(arguments, 2),
         )?,
         "strlen" => strlen(memory, argument(arguments, 0))?,
+        "atoi" => atoi(memory, argument(arguments, 0))?,
         "strcpy" => strcpy(memory, argument(arguments, 0), argument(arguments, 1))?,
         "MultiByteToWideChar" => multi_byte_to_wide_char(
             memory,
@@ -617,6 +685,11 @@ pub fn call(
             argument(arguments, 2),
         )?,
         "wcslen" => wide_strlen(memory, argument(arguments, 0))?,
+        "wcscmp" => wide_compare(
+            memory,
+            argument(arguments, 0),
+            argument(arguments, 1),
+        )?,
         "wcsrchr" => wide_character_search(
             memory,
             argument(arguments, 0),
@@ -2549,6 +2622,140 @@ fn wide_strlen(memory: &dyn Memory, pointer: u64) -> Result<(u64, GdkStatus), Gd
     }
 }
 
+/// `wcscmp`: lexicographic comparison of NUL-terminated UTF-16 code units. The return value is a
+/// signed `int`-style difference, so a caller that examines only its sign observes the documented
+/// ordering. Surrogate pairs are compared as their constituent code units, exactly as UCRT does
+/// for `wchar_t` strings; decoding them as Unicode scalar values would change the ordering.
+fn wide_compare(
+    memory: &dyn Memory,
+    left: u64,
+    right: u64,
+) -> Result<(u64, GdkStatus), GdkError> {
+    if left == 0 || right == 0 {
+        return Ok((0, GdkStatus::InvalidParameter));
+    }
+    const MAX_UNITS: u64 = 1 << 24;
+    for index in 0..MAX_UNITS {
+        let offset = index * 2;
+        let left_address = left.wrapping_add(offset);
+        let right_address = right.wrapping_add(offset);
+        let mut a = [0_u8; 2];
+        let mut b = [0_u8; 2];
+        memory
+            .read(left_address, &mut a)
+            .map_err(|_| GdkError::GuestMemory(left_address, 2))?;
+        memory
+            .read(right_address, &mut b)
+            .map_err(|_| GdkError::GuestMemory(right_address, 2))?;
+        let a = u16::from_le_bytes(a);
+        let b = u16::from_le_bytes(b);
+        if a != b {
+            let difference = i32::from(a) - i32::from(b);
+            return Ok((difference as i64 as u64, GdkStatus::Success));
+        }
+        if a == 0 {
+            return Ok((0, GdkStatus::Success));
+        }
+    }
+    Err(GdkError::InvalidParameter(
+        "wcscmp exceeds the 16 MiB wide-string safety limit".to_owned(),
+    ))
+}
+
+/// The public Windows locale names this layer maps to real LCIDs. The table is deliberately
+/// explicit: an unknown name returns 0 (the documented failure) rather than an invented locale.
+/// Neutral names are only accepted when `LOCALE_ALLOW_NEUTRAL_NAMES` is set, matching UCRT.
+fn locale_name_to_lcid(
+    memory: &dyn Memory,
+    pointer: u64,
+    flags: u32,
+) -> Result<(u64, GdkStatus), GdkError> {
+    const LOCALE_ALLOW_NEUTRAL_NAMES: u32 = 0x0800_0000;
+    if pointer == 0 || flags & !LOCALE_ALLOW_NEUTRAL_NAMES != 0 {
+        return Ok((0, GdkStatus::Success));
+    }
+    let mut name = read_guest_wide_string(memory, pointer, 85)?;
+    name.make_ascii_lowercase();
+    name = name.replace('_', "-");
+    if name.is_empty() {
+        return Ok((0, GdkStatus::Success));
+    }
+    if !name.contains('-') && flags & LOCALE_ALLOW_NEUTRAL_NAMES == 0 {
+        return Ok((0, GdkStatus::Success));
+    }
+    let lcid: u32 = match name.as_str() {
+        "en" | "en-us" => 0x0409,
+        "en-gb" => 0x0809,
+        "en-au" => 0x0c09,
+        "en-ca" => 0x1009,
+        "en-nz" => 0x1409,
+        "en-ie" => 0x1809,
+        "en-za" => 0x1c09,
+        "en-in" => 0x4009,
+        "en-sg" => 0x4809,
+        "fr" | "fr-fr" => 0x040c,
+        "fr-be" => 0x080c,
+        "fr-ca" => 0x0c0c,
+        "fr-ch" => 0x100c,
+        "de" | "de-de" => 0x0407,
+        "de-at" => 0x0c07,
+        "de-ch" => 0x0807,
+        "es" | "es-es" => 0x0c0a,
+        "es-mx" => 0x080a,
+        "es-ar" => 0x2c0a,
+        "es-co" => 0x240a,
+        "es-cl" => 0x340a,
+        "it" | "it-it" => 0x0410,
+        "ja" | "ja-jp" => 0x0411,
+        "ko" | "ko-kr" => 0x0412,
+        "zh" | "zh-cn" | "zh-hans" => 0x0804,
+        "zh-tw" | "zh-hant" => 0x0404,
+        "zh-hk" => 0x0c04,
+        "pt" | "pt-br" => 0x0416,
+        "pt-pt" => 0x0816,
+        "ru" | "ru-ru" => 0x0419,
+        "pl" | "pl-pl" => 0x0415,
+        "nl" | "nl-nl" => 0x0413,
+        "sv" | "sv-se" => 0x041d,
+        "da" | "da-dk" => 0x0406,
+        "fi" | "fi-fi" => 0x040b,
+        "nb" | "nb-no" => 0x0414,
+        "nn" | "nn-no" => 0x0814,
+        "tr" | "tr-tr" => 0x041f,
+        "cs" | "cs-cz" => 0x0405,
+        "hu" | "hu-hu" => 0x040e,
+        "el" | "el-gr" => 0x0408,
+        "he" | "he-il" => 0x040d,
+        "ar" | "ar-sa" => 0x0401,
+        "th" | "th-th" => 0x041e,
+        "vi" | "vi-vn" => 0x042a,
+        "id" | "id-id" => 0x0421,
+        "uk" | "uk-ua" => 0x0422,
+        "ro" | "ro-ro" => 0x0418,
+        "sk" | "sk-sk" => 0x041b,
+        "sl" | "sl-si" => 0x0424,
+        "hr" | "hr-hr" => 0x041a,
+        "bg" | "bg-bg" => 0x0402,
+        "lt" | "lt-lt" => 0x0427,
+        "lv" | "lv-lv" => 0x0426,
+        "et" | "et-ee" => 0x0425,
+        "fa" | "fa-ir" => 0x0429,
+        "hi" | "hi-in" => 0x0439,
+        "fil" | "fil-ph" => 0x0464,
+        "ms" | "ms-my" => 0x043e,
+        "ca" | "ca-es" => 0x0403,
+        "is" | "is-is" => 0x040f,
+        "af" | "af-za" => 0x0436,
+        "sq" | "sq-al" => 0x041c,
+        "hy" | "hy-am" => 0x042b,
+        "ka" | "ka-ge" => 0x0437,
+        "kk" | "kk-kz" => 0x043f,
+        "mn" | "mn-mn" => 0x0450,
+        _ => 0,
+    };
+    Ok((u64::from(lcid), GdkStatus::Success))
+}
+
 pub(crate) fn read_guest_wide_string(
     memory: &dyn Memory,
     pointer: u64,
@@ -2786,6 +2993,80 @@ fn strlen(memory: &dyn Memory, pointer: u64) -> Result<(u64, GdkStatus), GdkErro
         0,
         GdkStatus::NotSupported("string is not NUL-terminated within 1 MiB"),
     ))
+}
+
+/// C `atoi`: leading ASCII whitespace, an optional sign, then decimal digits. Parsing stops at
+/// the first non-digit, and no digits means zero. Values outside the 32-bit `int` range saturate
+/// at `INT_MIN`/`INT_MAX`, matching the UCRT's `long`-then-cast behaviour on Windows where `long`
+/// is 32 bits. The number is accumulated with saturation so a hostile string cannot overflow the
+/// host arithmetic.
+fn atoi(memory: &dyn Memory, pointer: u64) -> Result<(u64, GdkStatus), GdkError> {
+    const MAX_CHARS: u64 = 1_048_576;
+    if pointer == 0 {
+        return Ok((0, GdkStatus::InvalidParameter));
+    }
+    let mut offset = 0_u64;
+    loop {
+        if offset >= MAX_CHARS {
+            return Err(GdkError::InvalidParameter(
+                "atoi input exceeds the 1 MiB safety limit".to_owned(),
+            ));
+        }
+        let mut byte = [0_u8; 1];
+        memory
+            .read(pointer + offset, &mut byte)
+            .map_err(|_| GdkError::GuestMemory(pointer + offset, 1))?;
+        if !matches!(byte[0], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+            break;
+        }
+        offset += 1;
+    }
+    let negative = {
+        let mut byte = [0_u8; 1];
+        memory
+            .read(pointer + offset, &mut byte)
+            .map_err(|_| GdkError::GuestMemory(pointer + offset, 1))?;
+        if byte[0] == b'+' || byte[0] == b'-' {
+            offset += 1;
+            byte[0] == b'-'
+        } else {
+            false
+        }
+    };
+    let mut magnitude = 0_u64;
+    let mut digits = 0_u64;
+    loop {
+        if offset >= MAX_CHARS {
+            return Err(GdkError::InvalidParameter(
+                "atoi input exceeds the 1 MiB safety limit".to_owned(),
+            ));
+        }
+        let mut byte = [0_u8; 1];
+        memory
+            .read(pointer + offset, &mut byte)
+            .map_err(|_| GdkError::GuestMemory(pointer + offset, 1))?;
+        if !byte[0].is_ascii_digit() {
+            break;
+        }
+        magnitude = magnitude
+            .saturating_mul(10)
+            .saturating_add(u64::from(byte[0] - b'0'));
+        digits += 1;
+        offset += 1;
+    }
+    if digits == 0 {
+        return Ok((0, GdkStatus::Success));
+    }
+    let value = if negative {
+        if magnitude >= 1_u64 << 31 {
+            i64::from(i32::MIN)
+        } else {
+            -(magnitude as i64)
+        }
+    } else {
+        magnitude.min(i64::from(i32::MAX) as u64) as i64
+    };
+    Ok((value as u64, GdkStatus::Success))
 }
 
 fn strstr(memory: &dyn Memory, haystack: u64, needle: u64) -> Result<(u64, GdkStatus), GdkError> {
@@ -3434,6 +3715,141 @@ mod tests {
     }
 
     #[test]
+    fn wcscmp_compares_utf16_units_with_a_signed_result() {
+        let module = "api-ms-win-crt-string-l1-1-0.dll";
+        assert!(resolve_export(module, "wcscmp"));
+        assert_eq!(argument_count("wcscmp"), Some(2));
+        let mut memory = Buffer(vec![0_u8; 0x200]);
+        let values = [
+            "same",
+            "same",
+            "abc",
+            "abd",
+            "z",
+            "a",
+            "abc",
+            "abcd",
+            "π😀",
+            "π😁",
+        ];
+        let mut pointers = Vec::new();
+        for (index, value) in values.iter().enumerate() {
+            let pointer = 0x10 + index as u64 * 0x20;
+            let units = value.encode_utf16().collect::<Vec<_>>();
+            write_wide(&mut memory, pointer, &units);
+            pointers.push(pointer);
+        }
+        let compare = |memory: &mut Buffer, index: usize| {
+            call(
+                memory,
+                module,
+                "wcscmp",
+                &[pointers[index], pointers[index + 1]],
+            )
+            .expect("call")
+            .expect("implemented")
+            .0 as i64 as i32
+        };
+        assert_eq!(compare(&mut memory, 0), 0);
+        assert!(compare(&mut memory, 2) < 0);
+        assert!(compare(&mut memory, 4) > 0);
+        assert!(compare(&mut memory, 6) < 0, "the shorter prefix sorts first");
+        assert!(compare(&mut memory, 8) < 0, "surrogate code units are ordered");
+
+        let (result, status) = call(&mut memory, module, "wcscmp", &[0, pointers[1]])
+            .expect("null call")
+            .expect("implemented");
+        assert_eq!(result, 0);
+        assert_eq!(status, GdkStatus::InvalidParameter);
+        let error = call(&mut memory, module, "wcscmp", &[0x100, 0x300])
+            .expect_err("an unmapped wide string is a guest-memory fault");
+        assert!(matches!(error, GdkError::GuestMemory(_, 2)), "{error:?}");
+    }
+
+    #[test]
+    fn locale_name_to_lcid_maps_real_names_and_rejects_unknown_ones() {
+        let module = "api-ms-win-core-localization-l1-2-0.dll";
+        assert!(resolve_export(module, "LocaleNameToLCID"));
+        assert_eq!(argument_count("LocaleNameToLCID"), Some(2));
+        let mut memory = Buffer(vec![0_u8; 0x200]);
+        for (index, name) in ["en-US", "EN-gb", "fr-CA", "de-DE", "not-a-locale"]
+            .iter()
+            .enumerate()
+        {
+            let pointer = 0x10 + index as u64 * 0x20;
+            let units = name.encode_utf16().collect::<Vec<_>>();
+            write_wide(&mut memory, pointer, &units);
+        }
+        let lookup = |memory: &mut Buffer, pointer: u64, flags: u64| {
+            call(memory, module, "LocaleNameToLCID", &[pointer, flags])
+                .expect("call")
+                .expect("implemented")
+                .0
+        };
+        assert_eq!(lookup(&mut memory, 0x10, 0), 0x0409);
+        assert_eq!(lookup(&mut memory, 0x30, 0), 0x0809);
+        assert_eq!(lookup(&mut memory, 0x50, 0), 0x0c0c);
+        assert_eq!(lookup(&mut memory, 0x70, 0), 0x0407);
+        assert_eq!(lookup(&mut memory, 0x90, 0), 0, "unknown names fail honestly");
+        assert_eq!(
+            lookup(&mut memory, 0x90, 0x0800_0000),
+            0,
+            "allowing neutral names does not invent an unknown locale"
+        );
+        write_wide(&mut memory, 0xb0, &"en".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(lookup(&mut memory, 0xb0, 0), 0, "neutral name needs its flag");
+        assert_eq!(lookup(&mut memory, 0xb0, 0x0800_0000), 0x0409);
+        assert_eq!(lookup(&mut memory, 0, 0), 0);
+        assert_eq!(lookup(&mut memory, 0x10, 1), 0, "unknown flags fail");
+        let error = call(&mut memory, module, "LocaleNameToLCID", &[0x300, 0])
+            .expect_err("an unmapped locale name is a guest-memory fault");
+        assert!(matches!(error, GdkError::GuestMemory(_, 2)), "{error:?}");
+    }
+
+    #[test]
+    fn atoi_parses_sign_whitespace_digits_and_saturates() {
+        let module = "api-ms-win-crt-convert-l1-1-0.dll";
+        assert!(resolve_export(module, "atoi"));
+        assert_eq!(argument_count("atoi"), Some(1));
+        let mut memory = Buffer(vec![0_u8; 0x200]);
+        let values: [&[u8]; 8] = [
+            b"42\0",
+            b"-17\0",
+            b" \t\r\n+42xyz\0",
+            b"abc\0",
+            b"+0007\0",
+            b"999999999999999999999\0",
+            b"-999999999999999999999\0",
+            b"2147483648\0",
+        ];
+        for (index, value) in values.iter().enumerate() {
+            memory.write(0x10 + index as u64 * 0x20, value).expect("string");
+        }
+        let value = |memory: &mut Buffer, pointer: u64| {
+            call(memory, module, "atoi", &[pointer])
+                .expect("call")
+                .expect("implemented")
+                .0 as i64 as i32
+        };
+        assert_eq!(value(&mut memory, 0x10), 42);
+        assert_eq!(value(&mut memory, 0x30), -17);
+        assert_eq!(value(&mut memory, 0x50), 42, "leading C whitespace and sign");
+        assert_eq!(value(&mut memory, 0x70), 0, "no digits is zero");
+        assert_eq!(value(&mut memory, 0x90), 7);
+        assert_eq!(value(&mut memory, 0xb0), i32::MAX, "positive overflow saturates");
+        assert_eq!(value(&mut memory, 0xd0), i32::MIN, "negative overflow saturates");
+        assert_eq!(value(&mut memory, 0xf0), i32::MAX);
+        let (result, status) = call(&mut memory, module, "atoi", &[0])
+            .expect("null")
+            .expect("implemented");
+        assert_eq!(result, 0);
+        assert_eq!(status, GdkStatus::InvalidParameter);
+        let error = call(&mut memory, module, "atoi", &[0x300])
+            .expect_err("unmapped input is a guest-memory fault");
+        assert!(matches!(error, GdkError::GuestMemory(_, 1)), "{error:?}");
+    }
+
+    #[test]
     fn wcsrchr_finds_the_last_occurrence_and_the_terminator() {
         let mut memory = Buffer(vec![0_u8; 0x40]);
         let text: Vec<u8> = "abcabc"
@@ -3722,6 +4138,47 @@ mod tests {
             .expect("implemented");
         assert_eq!(refused, u64::from(EINVAL));
         assert_eq!(status, GdkStatus::Success);
+    }
+
+    #[test]
+    fn srand_and_rand_follow_the_msvc_ucrt_sequence() {
+        let mut memory = Buffer(vec![0_u8; 0x20]);
+        let module = "api-ms-win-crt-utility-l1-1-0.dll";
+        let (_, status) = call(&mut memory, module, "srand", &[1])
+            .expect("srand")
+            .expect("implemented");
+        assert_eq!(status, GdkStatus::Success);
+        let mut values = Vec::new();
+        for _ in 0..6 {
+            let (value, status) = call(&mut memory, module, "rand", &[])
+                .expect("rand")
+                .expect("implemented");
+            assert_eq!(status, GdkStatus::Success);
+            values.push(value);
+        }
+        assert_eq!(values, [41, 18_467, 6_334, 26_500, 19_169, 15_724]);
+
+        call(&mut memory, module, "srand", &[42]).expect("reseed").expect("implemented");
+        let (first, _) = call(&mut memory, module, "rand", &[])
+            .expect("rand")
+            .expect("implemented");
+        call(&mut memory, module, "srand", &[42]).expect("reseed").expect("implemented");
+        let (repeat, _) = call(&mut memory, module, "rand", &[])
+            .expect("rand")
+            .expect("implemented");
+        assert_eq!(first, repeat, "the generator is deterministic after srand");
+    }
+
+    #[test]
+    fn rand_state_is_per_thread() {
+        crt_srand(1);
+        assert_eq!(crt_rand(), 41);
+        let worker = std::thread::spawn(|| {
+            crt_srand(1);
+            (0..3).map(|_| crt_rand()).collect::<Vec<_>>()
+        });
+        assert_eq!(crt_rand(), 18_467, "the worker must not advance this thread");
+        assert_eq!(worker.join().expect("worker"), [41, 18_467, 6_334]);
     }
 
     fn sprintf(format: &str, arguments: &[u64]) -> String {

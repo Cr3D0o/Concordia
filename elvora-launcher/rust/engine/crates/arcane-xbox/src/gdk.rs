@@ -367,6 +367,49 @@ struct FreeRun {
     size: u64,
 }
 
+/// One section of 64 KiB physical pages. The guest sees only the page numbers; the section's
+/// memory lives in the same unified guest space and remains CPU-readable through `base`.
+#[derive(Clone, Debug)]
+struct PhysicalAllocation {
+    first_page: u64,
+    pages: u64,
+    base: u64,
+    /// One entry per 64 KiB page. A page number is only live while this is true.
+    live: Vec<bool>,
+}
+
+impl PhysicalAllocation {
+    fn contains(&self, page: u64) -> bool {
+        page >= self.first_page
+            && page < self.first_page.saturating_add(self.pages.saturating_mul(16))
+            && (page - self.first_page).is_multiple_of(16)
+            && self.live.get(((page - self.first_page) / 16) as usize) == Some(&true)
+    }
+}
+
+/// A guest-visible top-level window. The title needs a stable HWND and geometry before it can
+/// create a graphics device; native presentation is a separate implementation.
+#[derive(Clone, Debug)]
+struct VirtualWindow {
+    class: String,
+    title: String,
+    ex_style: u32,
+    style: u32,
+    width: i32,
+    height: i32,
+}
+
+/// A registered window class. The atom is what the guest passes back to `CreateWindowEx`; the
+/// window procedure is retained because `GetWindowLongPtr(GWLP_WNDPROC)` must report it.
+#[derive(Clone, Debug)]
+struct RegisteredClass {
+    atom: u64,
+    wnd_proc: u64,
+}
+
+/// `WS_VISIBLE`: `CreateWindowEx` makes a window visible from the start when this style is set.
+const WS_VISIBLE: u32 = 0x1000_0000;
+
 /// CRT `malloc` blocks carry a 16-byte header immediately before the returned pointer. The
 /// header stores the whole block size (including itself) and a magic value so `free` can reject
 /// pointers that did not come from this allocator and catch a double free.
@@ -647,6 +690,18 @@ pub struct Gdk {
     space: Option<Arc<SharedSpace>>,
     /// GPU-scale reservations made directly in the guest space, keyed by their guest base.
     virtual_allocations: Vec<(u64, u64)>,
+    /// Physical-page sections handed out by `XMemAllocatePhysicalPages`. Page numbers count
+    /// 4 KiB frames, so a 64 KiB page is 16 frames and successive pages advance by 16.
+    physical_allocations: Vec<PhysicalAllocation>,
+    next_physical_page: u64,
+    /// Window classes registered through the ANSI/Unicode `RegisterClassEx` pair. The guest
+    /// sees a stable atom; the window procedure is retained for queries and later dispatch.
+    window_classes: HashMap<String, RegisteredClass>,
+    next_window_atom: u64,
+    /// Virtual top-level windows created from registered classes. They have stable guest handles
+    /// and geometry for the title's message path, but no native AppKit window yet.
+    windows: HashMap<u64, VirtualWindow>,
+    next_window_handle: u64,
     /// The six `xgameruntime.dll` API-implementation exports. They are documented clean-room
     /// entry points, not ordinary GDK functions: the initializers record the title's requested
     /// runtime version and `QueryApiImpl` hands out COM objects for the classes this layer
@@ -771,6 +826,12 @@ impl Gdk {
             virtual_memory_config: None,
             space: None,
             virtual_allocations: Vec::new(),
+            physical_allocations: Vec::new(),
+            next_physical_page: 0x10_0000,
+            window_classes: HashMap::new(),
+            next_window_atom: 0x1000,
+            windows: HashMap::new(),
+            next_window_handle: 0x6b00_0000_0000,
             api_impl_initialized: false,
             api_impl_gdk_version: 0,
             api_impl_gs_version: 0,
@@ -1330,6 +1391,29 @@ impl Gdk {
                 ),
                 ("xmem", "XMemVirtualAlloc") => self.virtual_alloc(memory, arguments)?,
                 ("xmem", "XMemVirtualFree") => self.virtual_free(arguments),
+                ("xmem", "XMemAllocatePhysicalPages") => {
+                    self.allocate_physical_pages(memory, arguments)?
+                }
+                ("xmem", "XMemFreePhysicalPages") => self.free_physical_pages(memory, arguments)?,
+                // UCRT and the game's allocator reach the Windows virtual-memory API directly.
+                // `VirtualAlloc` has four arguments instead of XMem's five; the shared heap
+                // implementation already provides committed, zeroed, guest-addressable pages.
+                (_, "VirtualAlloc") => self.virtual_alloc(memory, arguments)?,
+                (_, "VirtualFree") => self.virtual_free(arguments),
+                (_, "RegisterClassExA") => self.register_class_ex(memory, arguments, false)?,
+                (_, "RegisterClassExW") => self.register_class_ex(memory, arguments, true)?,
+                (_, "CreateWindowExA") => self.create_window_ex(memory, arguments, false)?,
+                (_, "CreateWindowExW") => self.create_window_ex(memory, arguments, true)?,
+                (_, "ShowWindow") => self.show_window(arguments)?,
+                (_, "GetClientRect") => self.get_client_rect(memory, arguments)?,
+                (_, "GetWindowTextA") => self.get_window_text(memory, arguments, false)?,
+                (_, "GetWindowTextW") => self.get_window_text(memory, arguments, true)?,
+                (_, "GetWindowTextLengthA") => self.get_window_text_length(arguments, false),
+                (_, "GetWindowTextLengthW") => self.get_window_text_length(arguments, true),
+                (_, "GetClassNameA") => self.get_class_name(memory, arguments, false)?,
+                (_, "GetClassNameW") => self.get_class_name(memory, arguments, true)?,
+                (_, "GetWindowLongPtrA") => self.get_window_long_ptr(arguments),
+                (_, "GetWindowLongPtrW") => self.get_window_long_ptr(arguments),
                 ("xmem", "XMemAlloc") | ("xmem", "XMemAllocDefault") => {
                     self.default_xmem_alloc(memory, arguments)?
                 }
@@ -4170,6 +4254,12 @@ impl Gdk {
 
     fn virtual_free(&mut self, arguments: &[u64]) -> (u64, GdkStatus) {
         let address = arguments.first().copied().unwrap_or(0);
+        let size = arguments.get(1).copied().unwrap_or(0);
+        let free_type = arguments.get(2).copied().unwrap_or(0);
+        // Windows accepts this documented no-op form of MEM_RELEASE.
+        if address == 0 && size == 0 && free_type & 0x8000 != 0 {
+            return (1, GdkStatus::Success);
+        }
         if let Some(index) = self
             .virtual_allocations
             .iter()
@@ -4216,7 +4306,452 @@ impl Gdk {
         self.used = self.used.saturating_sub(size);
         self.release_range(offset, size);
         self.free_requests += 1;
-        (0, GdkStatus::Success)
+        (1, GdkStatus::Success)
+    }
+
+    /// `RegisterClassExA/W(const WNDCLASSEX*)`: validates the 80-byte x64 structure, reads its
+    /// class name from guest memory and returns a stable atom. No native window is created here;
+    /// that would be a separate, explicitly modelled step.
+    fn register_class_ex(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+        wide: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const WNDCLASSEX_BYTES: usize = 80;
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+        let structure = arguments.first().copied().unwrap_or(0);
+        if structure == 0 {
+            crate::windows::set_last_error(ERROR_INVALID_PARAMETER);
+            return Ok((0, GdkStatus::Success));
+        }
+        let mut bytes = [0_u8; WNDCLASSEX_BYTES];
+        if memory.read(structure, &mut bytes).is_err() {
+            crate::windows::set_last_error(ERROR_INVALID_PARAMETER);
+            return Ok((0, GdkStatus::Success));
+        }
+        let size = u32::from_le_bytes(bytes[0..4].try_into().expect("cbSize"));
+        if size != WNDCLASSEX_BYTES as u32 {
+            crate::windows::set_last_error(ERROR_INVALID_PARAMETER);
+            return Ok((0, GdkStatus::Success));
+        }
+        let name_pointer = u64::from_le_bytes(bytes[64..72].try_into().expect("class name"));
+        let wnd_proc = u64::from_le_bytes(bytes[8..16].try_into().expect("window procedure"));
+        if wnd_proc == 0 {
+            crate::windows::set_last_error(ERROR_INVALID_PARAMETER);
+            return Ok((0, GdkStatus::Success));
+        }
+        if name_pointer == 0 {
+            crate::windows::set_last_error(ERROR_INVALID_PARAMETER);
+            return Ok((0, GdkStatus::Success));
+        }
+        let name = if wide {
+            read_wide_string(memory, name_pointer)
+        } else {
+            read_latin1_string(memory, name_pointer)
+        };
+        let Ok(name) = name else {
+            crate::windows::set_last_error(ERROR_INVALID_PARAMETER);
+            return Ok((0, GdkStatus::Success));
+        };
+        if name.is_empty() {
+            crate::windows::set_last_error(ERROR_INVALID_PARAMETER);
+            return Ok((0, GdkStatus::Success));
+        }
+        if self.window_classes.contains_key(&name) {
+            crate::windows::set_last_error(ERROR_CLASS_ALREADY_EXISTS);
+            return Ok((0, GdkStatus::Success));
+        }
+        let atom = self.next_window_atom;
+        self.next_window_atom = self.next_window_atom.saturating_add(1);
+        self.window_classes
+            .insert(name, RegisteredClass { atom, wnd_proc });
+        crate::windows::set_last_error(0);
+        Ok((atom, GdkStatus::Success))
+    }
+
+    /// `CreateWindowExA/W`: creates a virtual window for a registered class. The handle is stable
+    /// guest state and can be queried by the title's window path; no native window exists yet.
+    fn create_window_ex(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+        wide: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407;
+        let ex_style = arguments.first().copied().unwrap_or(0) as u32;
+        let class_pointer = arguments.get(1).copied().unwrap_or(0);
+        let title_pointer = arguments.get(2).copied().unwrap_or(0);
+        let style = arguments.get(3).copied().unwrap_or(0) as u32;
+        // Win32 leaves the default client size to the system. With no native screen on this path,
+        // a deterministic 1280x720 client is used instead of treating CW_USEDEFAULT as a negative
+        // signed dimension.
+        const CW_USEDEFAULT: u32 = 0x8000_0000;
+        const DEFAULT_WIDTH: i32 = 1280;
+        const DEFAULT_HEIGHT: i32 = 720;
+        let width_raw = arguments.get(6).copied().unwrap_or(0) as u32;
+        let height_raw = arguments.get(7).copied().unwrap_or(0) as u32;
+        let width = if width_raw == CW_USEDEFAULT {
+            DEFAULT_WIDTH
+        } else {
+            width_raw as i32
+        };
+        let height = if height_raw == CW_USEDEFAULT {
+            DEFAULT_HEIGHT
+        } else {
+            height_raw as i32
+        };
+        let class = if class_pointer == 0 {
+            None
+        } else if let Some(atom) = class_atom(class_pointer) {
+            self.window_classes
+                .iter()
+                .find(|(_, class)| class.atom == atom)
+                .map(|(name, _)| name.clone())
+        } else if wide {
+            read_wide_string(memory, class_pointer).ok()
+        } else {
+            read_latin1_string(memory, class_pointer).ok()
+        };
+        let Some(class) = class.filter(|class| !class.is_empty()) else {
+            crate::windows::set_last_error(if class_pointer == 0 {
+                ERROR_INVALID_PARAMETER
+            } else {
+                ERROR_CANNOT_FIND_WND_CLASS
+            });
+            return Ok((0, GdkStatus::Success));
+        };
+        if !self.window_classes.contains_key(&class) {
+            crate::windows::set_last_error(ERROR_CANNOT_FIND_WND_CLASS);
+            return Ok((0, GdkStatus::Success));
+        }
+        let title = if title_pointer == 0 {
+            String::new()
+        } else {
+            let title = if wide {
+                read_wide_string(memory, title_pointer)
+            } else {
+                read_latin1_string(memory, title_pointer)
+            };
+            let Ok(title) = title else {
+                crate::windows::set_last_error(ERROR_INVALID_PARAMETER);
+                return Ok((0, GdkStatus::Success));
+            };
+            title
+        };
+        let handle = self.next_window_handle;
+        self.next_window_handle = self.next_window_handle.saturating_add(0x10);
+        self.windows.insert(
+            handle,
+            VirtualWindow {
+                class,
+                title,
+                ex_style,
+                style,
+                width,
+                height,
+            },
+        );
+        crate::windows::set_last_error(0);
+        Ok((handle, GdkStatus::Success))
+    }
+
+    /// `ShowWindow(hwnd, command)`: updates the virtual window's visibility and returns its
+    /// previous state, matching the BOOL Win32 contract. It does not create a native surface.
+    fn show_window(&mut self, arguments: &[u64]) -> Result<(u64, GdkStatus), GdkError> {
+        const SW_HIDE: u32 = 0;
+        let handle = arguments.first().copied().unwrap_or(0);
+        let command = arguments.get(1).copied().unwrap_or(0) as u32;
+        let Some(window) = self.windows.get_mut(&handle) else {
+            crate::windows::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+            return Ok((0, GdkStatus::Success));
+        };
+        let previous = u64::from(window.style & WS_VISIBLE != 0);
+        if command == SW_HIDE {
+            window.style &= !WS_VISIBLE;
+        } else {
+            window.style |= WS_VISIBLE;
+        }
+        crate::windows::set_last_error(0);
+        Ok((previous, GdkStatus::Success))
+    }
+
+    /// `GetClientRect(hwnd, RECT*)`: the virtual window's client area is its full size.
+    fn get_client_rect(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let rectangle = arguments.get(1).copied().unwrap_or(0);
+        let Some(window) = self.windows.get(&handle) else {
+            crate::windows::set_last_error(1400);
+            return Ok((0, GdkStatus::Success));
+        };
+        if rectangle == 0 {
+            crate::windows::set_last_error(87);
+            return Ok((0, GdkStatus::Success));
+        }
+        let mut bytes = [0_u8; 16];
+        bytes[8..12].copy_from_slice(&window.width.to_le_bytes());
+        bytes[12..16].copy_from_slice(&window.height.to_le_bytes());
+        memory
+            .write(rectangle, &bytes)
+            .map_err(|_| GdkError::GuestMemory(rectangle, 16))?;
+        crate::windows::set_last_error(0);
+        Ok((1, GdkStatus::Success))
+    }
+
+    /// `GetWindowTextLengthA/W`: the stored title's ANSI byte or UTF-16 unit count.
+    fn get_window_text_length(&self, arguments: &[u64], wide: bool) -> (u64, GdkStatus) {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let Some(window) = self.windows.get(&handle) else {
+            crate::windows::set_last_error(1400);
+            return (0, GdkStatus::Success);
+        };
+        let length = if wide {
+            window.title.encode_utf16().count()
+        } else {
+            ansi_bytes(&window.title).len()
+        };
+        crate::windows::set_last_error(0);
+        (length as u64, GdkStatus::Success)
+    }
+
+    /// `GetWindowTextA/W(hwnd, buffer, max_count)`: copies the title and a terminator, returning
+    /// the number of characters copied without the terminator.
+    fn get_window_text(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+        wide: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let buffer = arguments.get(1).copied().unwrap_or(0);
+        let capacity = arguments.get(2).copied().unwrap_or(0) as usize;
+        let Some(window) = self.windows.get(&handle) else {
+            crate::windows::set_last_error(1400);
+            return Ok((0, GdkStatus::Success));
+        };
+        if buffer == 0 {
+            crate::windows::set_last_error(87);
+            return Ok((0, GdkStatus::Success));
+        }
+        let copied = write_window_string(memory, buffer, capacity, &window.title, wide)?;
+        crate::windows::set_last_error(0);
+        Ok((copied as u64, GdkStatus::Success))
+    }
+
+    /// `GetClassNameA/W(hwnd, buffer, max_count)`: copies the registered class name.
+    fn get_class_name(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+        wide: bool,
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let handle = arguments.first().copied().unwrap_or(0);
+        let buffer = arguments.get(1).copied().unwrap_or(0);
+        let capacity = arguments.get(2).copied().unwrap_or(0) as usize;
+        let Some(window) = self.windows.get(&handle) else {
+            crate::windows::set_last_error(1400);
+            return Ok((0, GdkStatus::Success));
+        };
+        if buffer == 0 {
+            crate::windows::set_last_error(87);
+            return Ok((0, GdkStatus::Success));
+        }
+        let copied = write_window_string(memory, buffer, capacity, &window.class, wide)?;
+        crate::windows::set_last_error(0);
+        Ok((copied as u64, GdkStatus::Success))
+    }
+
+    /// `GetWindowLongPtrA/W` for `GWLP_WNDPROC`, `GWL_STYLE`, `GWL_EXSTYLE` and `GWLP_USERDATA`.
+    /// User data is zero until a setter is implemented; other indices report zero and
+    /// `ERROR_INVALID_INDEX` rather than inventing data.
+    fn get_window_long_ptr(&self, arguments: &[u64]) -> (u64, GdkStatus) {
+        const GWLP_WNDPROC: i32 = -4;
+        const GWL_STYLE: i32 = -16;
+        const GWL_EXSTYLE: i32 = -20;
+        const GWLP_USERDATA: i32 = -21;
+        const ERROR_INVALID_INDEX: u32 = 1413;
+        let handle = arguments.first().copied().unwrap_or(0);
+        let index = arguments.get(1).copied().unwrap_or(0) as i32;
+        let Some(window) = self.windows.get(&handle) else {
+            crate::windows::set_last_error(1400);
+            return (0, GdkStatus::Success);
+        };
+        match index {
+            GWLP_WNDPROC => {
+                let procedure = self
+                    .window_classes
+                    .get(&window.class)
+                    .map(|class| class.wnd_proc)
+                    .unwrap_or(0);
+                crate::windows::set_last_error(0);
+                (procedure, GdkStatus::Success)
+            }
+            GWL_STYLE => {
+                crate::windows::set_last_error(0);
+                (u64::from(window.style), GdkStatus::Success)
+            }
+            GWL_EXSTYLE => {
+                crate::windows::set_last_error(0);
+                (u64::from(window.ex_style), GdkStatus::Success)
+            }
+            GWLP_USERDATA => {
+                crate::windows::set_last_error(0);
+                (0, GdkStatus::Success)
+            }
+            _ => {
+                crate::windows::set_last_error(ERROR_INVALID_INDEX);
+                (0, GdkStatus::Success)
+            }
+        }
+    }
+
+    /// `XMemAllocatePhysicalPages(flags, *count, *pages)`: `count` is in/out (pages wanted,
+    /// pages given) and `pages` receives 4 KiB frame numbers. The section is backed by real
+    /// memory in the unified guest space; the backing is not touched eagerly because a large
+    /// physical-page section must not become resident before it is mapped.
+    fn allocate_physical_pages(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        const PAGE_BYTES: u64 = 0x1_0000;
+        const FRAMES_PER_PAGE: u64 = 16;
+        // The title stores `page_number >> 4` in 21 bits, so the page-number field reaches
+        // 2^25 4 KiB frames (128 GiB). A 2^21-frame cap would limit the allocator to 4 GiB and
+        // reject the title's larger physical-page sections.
+        const HIGHEST_FRAME: u64 = 1 << 25;
+        const MAX_PAGES: u64 = 1 << 20;
+        let count_pointer = arguments.get(1).copied().unwrap_or(0);
+        let pages_pointer = arguments.get(2).copied().unwrap_or(0);
+        if count_pointer == 0 || pages_pointer == 0 {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        let mut raw = [0_u8; 8];
+        memory
+            .read(count_pointer, &mut raw)
+            .map_err(|_| GdkError::GuestMemory(count_pointer, 8))?;
+        let pages = u64::from_le_bytes(raw);
+        if pages > MAX_PAGES {
+            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+            return Ok((0, GdkStatus::OutOfMemory));
+        }
+        let Some(bytes) = pages.checked_mul(PAGE_BYTES).filter(|bytes| *bytes > 0) else {
+            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+            return Ok((0, GdkStatus::InvalidParameter));
+        };
+        let frames = pages.saturating_mul(FRAMES_PER_PAGE);
+        let Some(next) = self.next_physical_page.checked_add(frames) else {
+            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+            return Ok((0, GdkStatus::OutOfMemory));
+        };
+        if next > HIGHEST_FRAME {
+            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+            return Ok((0, GdkStatus::OutOfMemory));
+        }
+        let Some(space) = self.space.clone() else {
+            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+            return Ok((0, GdkStatus::NotSupported(
+                "physical pages need the loaded image's guest space",
+            )));
+        };
+        let region = space
+            .with(|space| {
+                space.allocate(
+                    bytes,
+                    PAGE_BYTES,
+                    Protection::ReadWrite,
+                    RegionKind::Heap,
+                    "physical pages",
+                )
+            })
+            .map_err(|_| GdkError::GuestMemory(0, usize::try_from(bytes).unwrap_or(usize::MAX)))?;
+        let Ok(region) = region else {
+            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+            return Ok((0, GdkStatus::OutOfMemory));
+        };
+        let first = self.next_physical_page;
+        let mut numbers = Vec::with_capacity(usize::try_from(pages).unwrap_or(0));
+        for index in 0..pages {
+            numbers.push(first + index * FRAMES_PER_PAGE);
+        }
+        if let Err(error) = write_u64s(memory, pages_pointer, &numbers) {
+            let _ = space.with(|space| space.unmap(region.start));
+            let _ = memory.write(count_pointer, &0_u64.to_le_bytes());
+            return Err(error);
+        }
+        self.next_physical_page = next;
+        self.physical_allocations.push(PhysicalAllocation {
+            first_page: first,
+            pages,
+            base: region.start,
+            live: vec![true; usize::try_from(pages).unwrap_or(0)],
+        });
+        Ok((1, GdkStatus::Success))
+    }
+
+    /// Releases the pages named by `XMemFreePhysicalPages`. Unknown or already-freed page
+    /// numbers are ignored; a section is unmapped only after its last live page is freed, so a
+    /// caller cannot invalidate a sibling page by freeing one number.
+    fn free_physical_pages(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let count = arguments.first().copied().unwrap_or(0);
+        let pages_pointer = arguments.get(1).copied().unwrap_or(0);
+        if count == 0 {
+            return Ok((1, GdkStatus::Success));
+        }
+        if pages_pointer == 0 {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        let count = usize::try_from(count)
+            .map_err(|_| GdkError::GuestMemory(pages_pointer, usize::MAX))?;
+        if count > (1 << 24) {
+            return Ok((0, GdkStatus::InvalidParameter));
+        }
+        let Some(numbers) = read_u64s(memory, pages_pointer, count)? else {
+            return Ok((0, GdkStatus::InvalidParameter));
+        };
+        let mut sections = Vec::new();
+        for page in numbers {
+            if let Some(index) = self
+                .physical_allocations
+                .iter()
+                .position(|section| section.contains(page))
+            {
+                let section = &mut self.physical_allocations[index];
+                let page_index = ((page - section.first_page) / 16) as usize;
+                section.live[page_index] = false;
+                if section.live.iter().all(|live| !live) && !sections.contains(&index) {
+                    sections.push(index);
+                }
+            }
+        }
+        sections.sort_unstable_by(|left, right| right.cmp(left));
+        for index in sections {
+            let section = self.physical_allocations.remove(index);
+            if let Some(space) = self.space.as_ref() {
+                let unmapped = space
+                    .with(|space| space.unmap(section.base))
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some();
+                if !unmapped {
+                    self.physical_allocations.push(section);
+                    return Ok((0, GdkStatus::NotSupported(
+                        "the host refused to unmap a physical-page section",
+                    )));
+                }
+            }
+        }
+        Ok((1, GdkStatus::Success))
     }
 
     fn is_free(&self, offset: u64, size: u64) -> bool {
@@ -4396,7 +4931,9 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
         ),
         "xmem" => matches!(
             function,
-            "XMemVirtualAlloc" | "XMemVirtualFree" | "XMemGetStats"
+            "XMemVirtualAlloc"
+                | "XMemVirtualFree"
+                | "XMemGetStats"
         ),
         // A refusal is not an implementation. Only the virtual-memory policy call has real
         // behavior; device creation and root-signature serialization remain unresolved so the
@@ -4421,14 +4958,34 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
 /// not custom allocation hooks, physical pages, tools memory or working-set classes.
 pub fn partial_export(module: &str, function: &str) -> Option<&'static str> {
     let module = normalize_module(module);
-    (module == "xmem"
+    if module == "xmem"
         && matches!(
             function,
             "XMemAlloc" | "XMemAllocDefault" | "XMemFree" | "XMemFreeDefault"
-        ))
-    .then_some(
-        "default-heap zero-attribute subset only; allocation hooks, non-heap attributes and physical/tools memory are not modelled",
-    )
+        )
+    {
+        return Some(
+            "default-heap zero-attribute subset only; allocation hooks, non-heap attributes and physical/tools memory are not modelled",
+        );
+    }
+    if module == "xmem"
+        && matches!(
+            function,
+            "XMemAllocatePhysicalPages" | "XMemFreePhysicalPages"
+        )
+    {
+        return Some(
+            "real 64 KiB backing and page numbers; page mapping, scatter maps and GPU-visible aliasing are not implemented",
+        );
+    }
+    if (module == "kernel32" || module.starts_with("api-ms-win-core-memory"))
+        && matches!(function, "VirtualAlloc" | "VirtualFree")
+    {
+        return Some(
+            "commit/reserve heap subset only; protection, decommit, fixed-address and full flag semantics are not modelled",
+        );
+    }
+    None
 }
 
 /// `xmem.dll` and `D3D12_XS.DLL` name the same module; compare without case or extension.
@@ -4547,6 +5104,44 @@ fn write_pointer(memory: &mut dyn Memory, pointer: u64, value: u64) -> Result<()
         .map_err(|_| GdkError::GuestMemory(pointer, 8))
 }
 
+/// Writes a dense `u64` array into guest memory with checked size arithmetic.
+fn write_u64s(memory: &mut dyn Memory, pointer: u64, values: &[u64]) -> Result<(), GdkError> {
+    let Some(bytes) = values.len().checked_mul(8) else {
+        return Err(GdkError::GuestMemory(pointer, usize::MAX));
+    };
+    let mut encoded = Vec::with_capacity(bytes);
+    for value in values {
+        encoded.extend_from_slice(&value.to_le_bytes());
+    }
+    memory
+        .write(pointer, &encoded)
+        .map_err(|_| GdkError::GuestMemory(pointer, bytes))
+}
+
+/// Reads a dense `u64` array. An unreadable pointer is `None`, not an engine fault: the caller
+/// is a Windows API that reports an invalid parameter to the guest.
+fn read_u64s(
+    memory: &mut dyn Memory,
+    pointer: u64,
+    count: usize,
+) -> Result<Option<Vec<u64>>, GdkError> {
+    let Some(bytes) = count.checked_mul(8) else {
+        return Ok(None);
+    };
+    let mut encoded = vec![0_u8; bytes];
+    if memory.read(pointer, &mut encoded).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(
+        encoded
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| u64::from_le_bytes(*chunk))
+            .collect(),
+    ))
+}
+
 pub(crate) fn guid_text(guid: &[u8; 16]) -> String {
     format!(
         "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -4562,6 +5157,89 @@ pub(crate) fn guid_text(guid: &[u8; 16]) -> String {
         guid[14],
         guid[15]
     )
+}
+
+fn write_window_string(
+    memory: &mut dyn Memory,
+    pointer: u64,
+    capacity: usize,
+    text: &str,
+    wide: bool,
+) -> Result<usize, GdkError> {
+    if capacity == 0 {
+        return Ok(0);
+    }
+    if wide {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let count = units.len().min(capacity - 1);
+        let mut bytes = Vec::with_capacity((count + 1) * 2);
+        for unit in units.iter().take(count) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+        memory
+            .write(pointer, &bytes)
+            .map_err(|_| GdkError::GuestMemory(pointer, bytes.len()))?;
+        Ok(count)
+    } else {
+        let bytes = ansi_bytes(text);
+        let count = bytes.len().min(capacity - 1);
+        memory
+            .write(pointer, &bytes[..count])
+            .map_err(|_| GdkError::GuestMemory(pointer, count))?;
+        memory
+            .write(pointer + count as u64, &[0])
+            .map_err(|_| GdkError::GuestMemory(pointer + count as u64, 1))?;
+        Ok(count)
+    }
+}
+
+/// Encode a title or class name for the ANSI entry points. The runtime models the Latin-1
+/// codepage, so code points through U+00FF have their one-byte value and anything wider becomes
+/// `?`; UTF-8 bytes would be the wrong contract for `GetWindowTextA`.
+fn ansi_bytes(text: &str) -> Vec<u8> {
+    text.chars()
+        .map(|character| {
+            let value = character as u32;
+            if value <= 0xff {
+                value as u8
+            } else {
+                b'?'
+            }
+        })
+        .collect()
+}
+
+/// Read a window class name or title from the ANSI entry points using the same Latin-1 mapping
+/// as `ansi_bytes`, so an ANSI string round-trips through creation and a query.
+fn read_latin1_string(memory: &dyn Memory, pointer: u64) -> Result<String, GdkError> {
+    let mut text = String::new();
+    for offset in 0..32_768_u64 {
+        let mut byte = [0_u8; 1];
+        memory
+            .read(pointer + offset, &mut byte)
+            .map_err(|_| GdkError::GuestMemory(pointer + offset, 1))?;
+        if byte[0] == 0 {
+            return Ok(text);
+        }
+        text.push(byte[0] as char);
+    }
+    Err(GdkError::GuestMemory(pointer, 32_768))
+}
+
+/// Resolve a class-name argument that is an atom. `MAKEINTATOM` uses the low word; some callers
+/// also pass the `0xffff0000 | atom` form, which is accepted here because no valid guest string
+/// pointer has that shape.
+fn class_atom(pointer: u64) -> Option<u64> {
+    if pointer == 0 {
+        None
+    } else if pointer <= u64::from(u16::MAX) {
+        Some(pointer)
+    } else if pointer >> 16 == u64::from(u16::MAX) {
+        Some(pointer & u64::from(u16::MAX))
+    } else {
+        None
+    }
 }
 
 fn read_ansi_string(memory: &dyn Memory, pointer: u64) -> Result<String, GdkError> {
@@ -5042,6 +5720,390 @@ mod tests {
     }
 
     #[test]
+    fn windows_virtual_alloc_commits_zeroed_guest_pages_and_free_releases_them() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x100, 0x4_0000);
+        let call = gdk
+            .call(
+                &mut image,
+                "api-ms-win-core-memory-l1-1-0.dll",
+                "VirtualAlloc",
+                &[0, 0xf780, 0x3000, 0x04],
+            )
+            .expect("VirtualAlloc");
+        assert!(call.status.is_success());
+        assert_eq!(call.value, HEAP_GUEST_BASE);
+        assert_eq!(call.value % ALLOCATION_GRANULARITY, 0);
+        assert_eq!(gdk.heap_stats().used, ALLOCATION_GRANULARITY);
+        assert_eq!(image.heap(call.value, 0xf780), vec![0_u8; 0xf780]);
+        image.write(call.value, b"committed").expect("writable");
+        assert_eq!(image.heap(call.value, 9), b"committed");
+
+        let freed = gdk
+            .call(
+                &mut image,
+                "kernel32.dll",
+                "VirtualFree",
+                &[call.value, 0, 0x8000],
+            )
+            .expect("VirtualFree");
+        assert!(freed.status.is_success());
+        assert_eq!(freed.value, 1, "VirtualFree reports BOOL success");
+        assert_eq!(gdk.heap_stats().used, 0);
+        assert!(resolve_export("kernel32.dll", "VirtualAlloc").is_err());
+        assert!(partial_export("kernel32.dll", "VirtualAlloc").is_some());
+    }
+
+    #[test]
+    fn physical_pages_have_real_backing_and_free_returns_the_section() {
+        let space = std::sync::Arc::new(SharedSpace::new(
+            arcane_mem::GuestSpace::reserve(0x1_0000_0000, 0x10_0000).expect("space"),
+        ));
+        let mut gdk = gdk();
+        gdk.bind_guest_space(space.clone());
+        let mut memory = crate::threads::ThreadMemory(space.clone());
+        let control = space
+            .with(|space| {
+                space.allocate(
+                    0x1000,
+                    0,
+                    Protection::ReadWrite,
+                    RegionKind::Custom,
+                    "test control block",
+                )
+            })
+            .expect("space lock")
+            .expect("control region")
+            .start;
+        memory
+            .write(control, &3_u64.to_le_bytes())
+            .expect("count");
+        let call = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemAllocatePhysicalPages",
+                &[0x180, control, control + 0x100],
+            )
+            .expect("physical allocation");
+        assert!(call.status.is_success());
+        assert_eq!(call.value, 1);
+        let mut encoded = [0_u8; 24];
+        memory
+            .read(control + 0x100, &mut encoded)
+            .expect("page numbers");
+        let numbers: Vec<u64> = encoded
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| u64::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(numbers, vec![0x10_0000, 0x10_0010, 0x10_0020]);
+        let (base, len) = space
+            .with(|space| {
+                let region = space
+                    .regions()
+                    .iter()
+                    .find(|region| region.label == "physical pages")
+                    .expect("physical region");
+                (region.start, region.len)
+            })
+            .expect("space lock");
+        assert_eq!(len, 0x3_0000);
+        memory.write(base, b"page").expect("writable backing");
+        let freed = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemFreePhysicalPages",
+                &[1, control + 0x100],
+            )
+            .expect("physical free");
+        assert!(freed.status.is_success());
+        assert_eq!(
+            space.with(|space| space.regions().len()).unwrap(),
+            2,
+            "freeing one page must keep its section and the control region"
+        );
+        let mut sibling = [1_u8; 4];
+        memory
+            .read(base + 0x1_0000, &mut sibling)
+            .expect("sibling page");
+        assert_eq!(sibling, [0_u8; 4]);
+        let rest = gdk
+            .call(
+                &mut memory,
+                "xmem.dll",
+                "XMemFreePhysicalPages",
+                &[2, control + 0x108],
+            )
+            .expect("free remaining pages");
+        assert!(rest.status.is_success());
+        assert_eq!(space.with(|space| space.regions().len()).unwrap(), 1);
+    }
+
+    #[test]
+    fn register_class_ex_reads_the_guest_structure_and_returns_an_atom() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x100, 0x4000);
+        let structure = 0x100;
+        let mut bytes = [0_u8; 80];
+        bytes[..4].copy_from_slice(&80_u32.to_le_bytes());
+        bytes[8..16].copy_from_slice(&0x0001_4200_0000_u64.to_le_bytes());
+        bytes[64..72].copy_from_slice(&0x200_u64.to_le_bytes());
+        image.write(structure, &bytes).expect("class structure");
+        image.write(0x200, b"ElvoraWindow\0").expect("class name");
+        let call = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+                "RegisterClassExA",
+                &[structure],
+            )
+            .expect("RegisterClassExA");
+        assert!(call.status.is_success());
+        assert_eq!(call.value, 0x1000);
+        let duplicate = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+                "RegisterClassExA",
+                &[structure],
+            )
+            .expect("duplicate class");
+        assert_eq!(duplicate.value, 0);
+        assert!(gdk.window_classes.contains_key("ElvoraWindow"));
+        image.write(0x210, b"Elvora\0").expect("window title");
+        let window = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+                "CreateWindowExA",
+                &[0, call.value, 0x210, 0x10cf_0000, 0, 0, 1280, 720],
+            )
+            .expect("CreateWindowExA");
+        assert!(window.status.is_success());
+        assert_ne!(window.value, 0);
+        let created = gdk.windows.get(&window.value).expect("virtual window");
+        assert_eq!(created.class, "ElvoraWindow");
+        assert_eq!(created.title, "Elvora");
+        assert_eq!((created.width, created.height), (1280, 720));
+        assert_eq!((created.ex_style, created.style), (0, 0x10cf_0000));
+        let shown = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "ShowWindow",
+                &[window.value, 5],
+            )
+            .expect("ShowWindow");
+        assert_eq!(shown.value, 1, "WS_VISIBLE made the window visible at creation");
+        let again = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "ShowWindow",
+                &[window.value, 0],
+            )
+            .expect("ShowWindow hide");
+        assert_eq!(again.value, 1, "the second call reports the previous visible state");
+        let client = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "GetClientRect",
+                &[window.value, 0x220],
+            )
+            .expect("GetClientRect");
+        assert_eq!(client.value, 1);
+        let mut rectangle = [0_u8; 16];
+        image.read(0x220, &mut rectangle).expect("client rect");
+        assert_eq!(i32::from_le_bytes(rectangle[8..12].try_into().unwrap()), 1280);
+        assert_eq!(i32::from_le_bytes(rectangle[12..16].try_into().unwrap()), 720);
+        let title = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+                "GetWindowTextA",
+                &[window.value, 0x230, 32],
+            )
+            .expect("GetWindowTextA");
+        assert_eq!(title.value, 6);
+        assert_eq!(&image.0[0x230..0x237], b"Elvora\0");
+        let class = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "GetClassNameW",
+                &[window.value, 0x240, 32],
+            )
+            .expect("GetClassNameW");
+        assert_eq!(class.value, 12);
+        let style = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "GetWindowLongPtrW",
+                &[window.value, (-16_i64) as u64],
+            )
+            .expect("GetWindowLongPtrW");
+        assert_eq!(style.value, 0x00cf_0000, "hide clears WS_VISIBLE");
+        let procedure = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "GetWindowLongPtrW",
+                &[window.value, (-4_i64) as u64],
+            )
+            .expect("GetWindowLongPtrW procedure");
+        assert_eq!(procedure.value, 0x0001_4200_0000);
+        let user_data = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "GetWindowLongPtrW",
+                &[window.value, (-21_i64) as u64],
+            )
+            .expect("GetWindowLongPtrW user data");
+        assert_eq!(user_data.value, 0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "ShowWindow",
+                &[0xdead, 5],
+            )
+            .expect("invalid window")
+            .value,
+            0
+        );
+    }
+
+    #[test]
+    fn window_contracts_cover_unicode_defaults_and_rejection() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x100, 0x8000);
+        let mut class = [0_u8; 80];
+        class[..4].copy_from_slice(&80_u32.to_le_bytes());
+        class[8..16].copy_from_slice(&0x0001_4200_1000_u64.to_le_bytes());
+        class[64..72].copy_from_slice(&0x400_u64.to_le_bytes());
+        image.write(0x300, &class).expect("wide class structure");
+        image.write(0x400, &wide("WideWindow")).expect("wide class name");
+        let registration = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "RegisterClassExW",
+                &[0x300],
+            )
+            .expect("RegisterClassExW");
+        assert_eq!(registration.value, 0x1000);
+        image.write(0x500, &wide("caf\u{e9}")).expect("wide title");
+        let created = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "CreateWindowExW",
+                &[0, registration.value, 0x500, 0, 0, 0, 0x8000_0000, 0x8000_0000],
+            )
+            .expect("CreateWindowExW");
+        assert_ne!(created.value, 0);
+        let window = gdk.windows.get(&created.value).expect("wide window");
+        assert_eq!((window.width, window.height), (1280, 720));
+        let text = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+                "GetWindowTextA",
+                &[created.value, 0x700, 8],
+            )
+            .expect("GetWindowTextA");
+        assert_eq!(text.value, 4);
+        assert_eq!(&image.0[0x700..0x705], b"caf\xe9\0");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "GetWindowTextLengthA",
+                &[created.value],
+            )
+            .expect("GetWindowTextLengthA")
+            .value,
+            4
+        );
+        let unknown = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "CreateWindowExA",
+                &[0, 0xdead_beef, 0, 0, 0, 0, 10, 10],
+            )
+            .expect("unknown class");
+        assert_eq!(unknown.value, 0);
+        let bad_title = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+                "CreateWindowExA",
+                &[0, registration.value, 0x900000, 0, 0, 0, 10, 10],
+            )
+            .expect("invalid title pointer");
+        assert_eq!(bad_title.value, 0, "an unreadable title must not succeed");
+        let mut null_proc = class;
+        null_proc[8..16].fill(0);
+        null_proc[64..72].copy_from_slice(&0x420_u64.to_le_bytes());
+        image.write(0x320, &null_proc).expect("null-proc class");
+        image.write(0x420, b"NoProc\0").expect("null-proc name");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+                "RegisterClassExA",
+                &[0x320],
+            )
+            .expect("null procedure")
+            .value,
+            0,
+            "a class without a window procedure must be rejected"
+        );
+        let mut ansi_class = class;
+        ansi_class[64..72].copy_from_slice(&0x430_u64.to_le_bytes());
+        image.write(0x340, &ansi_class).expect("ansi class");
+        image.write(0x430, b"Caf\xe9\0").expect("ansi class name");
+        let ansi_registration = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+                "RegisterClassExA",
+                &[0x340],
+            )
+            .expect("ansi class registration");
+        assert_ne!(ansi_registration.value, 0);
+        let atom_class = 0xffff_0000 | ansi_registration.value;
+        let atom_window = gdk
+            .call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+                "CreateWindowExA",
+                &[0, atom_class, 0, 0, 0, 0, 10, 10],
+            )
+            .expect("MAKEINTATOM class");
+        assert_ne!(atom_window.value, 0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+                "GetClassNameA",
+                &[atom_window.value, 0x720, 16],
+            )
+            .expect("GetClassNameA")
+            .value,
+            4
+        );
+        assert_eq!(&image.0[0x720..0x725], b"Caf\xe9\0");
+    }
+
+    #[test]
     fn default_xmem_allocator_uses_existing_heap_and_refuses_unknown_attributes() {
         let mut gdk = gdk();
         let mut image = Image::new(0x100, 0x4_0000);
@@ -5107,12 +6169,27 @@ mod tests {
         for export in [
             "XMemAllocatePhysicalPages",
             "XMemFreePhysicalPages",
+        ] {
+            assert!(
+                resolve_export("xmem.dll", export).is_err(),
+                "{export} must not be counted as a complete implementation"
+            );
+            assert!(
+                partial_export("xmem.dll", export).is_some(),
+                "{export} must still have an explicitly classified partial handler"
+            );
+        }
+        for export in [
             "XMemMapPhysicalPages",
             "XMemTransferMemory",
         ] {
             assert!(
                 resolve_export("xmem.dll", export).is_err(),
                 "{export} must remain unresolved until its real semantics exist"
+            );
+            assert!(
+                partial_export("xmem.dll", export).is_none(),
+                "{export} must not claim a handler it does not have"
             );
         }
     }

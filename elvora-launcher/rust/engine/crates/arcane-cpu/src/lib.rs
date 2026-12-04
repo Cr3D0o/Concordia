@@ -1302,6 +1302,13 @@ impl Interpreter {
                     });
                 }
                 match second {
+                    // PREFETCHNTA/PREFETCHT0/PREFETCHT1/PREFETCHT2 are architectural hints.
+                    // They consume ModR/M, SIB and displacement bytes but have no register or
+                    // memory side effect, and a prefetch of an unmapped address must not fault.
+                    0x18 => {
+                        let _ = decode_modrm(memory, &mut cursor, rex, state)?;
+                        state.rip = cursor.address;
+                    }
                     // The register forms of the fence group have no ModR/M operand. LFENCE is
                     // /5, MFENCE /6 and SFENCE /7 with rm=0; other /0-/4 register forms are not
                     // valid memory fences and must not be silently treated as one.
@@ -2718,8 +2725,9 @@ fn execute_vex(
         );
     let shuffle = map == 1 && second == 0xc6 && pp == 0 && l == 0;
     let shuffle_double = map == 1 && second == 0xc6 && pp == 1 && l == 0;
-    let blend = map == 3 && second == 0x0c && pp == 1 && l == 0;
+    let blend = map == 3 && second == 0x0c && pp == 1;
     let round_float = map == 3 && second == 0x08 && pp == 1 && l == 0;
+    let round_scalar = map == 3 && matches!(second, 0x0a | 0x0b) && pp == 1 && l == 0;
     let insert_float = map == 3 && second == 0x21 && pp == 1 && l == 0;
     let broadcast128 = map == 2 && matches!(second, 0x1a | 0x5a) && pp == 1 && l != 0;
     let scalar_fma = map == 2
@@ -2730,7 +2738,7 @@ fn execute_vex(
             0x99 | 0x9b | 0x9d | 0x9f | 0xa9 | 0xab | 0xad | 0xaf | 0xb9 | 0xbb | 0xbd | 0xbf
         );
     let compare_float = map == 1 && second == 0xc2 && (pp == 2 || pp == 0) && l == 0;
-    let blendv = map == 3 && second == 0x4a && pp == 1 && l == 0;
+    let blendv = map == 3 && second == 0x4a && pp == 1;
     let bmi2_shift = map == 2 && second == 0xf7 && matches!(pp, 1..=3) && l == 0;
     let bextr = map == 2 && second == 0xf7 && pp == 0 && l == 0;
     let bzhi = map == 2 && second == 0xf5 && pp == 0 && l == 0;
@@ -2743,6 +2751,7 @@ fn execute_vex(
     let packed_compare = map == 2 && matches!(second, 0x29 | 0x37) && pp == 1;
     let insert_high_lane = map == 3 && matches!(second, 0x18 | 0x38) && pp == 1;
     let insert_word = map == 1 && second == 0xc4 && pp == 1 && l == 0;
+    let insert_byte = map == 3 && second == 0x20 && pp == 1 && l == 0 && !w;
     let vptest = map == 2 && second == 0x17 && pp == 1;
     let extract_ps = map == 3 && second == 0x17 && pp == 1;
     let packed_minmax = map == 2 && matches!(second, 0x39 | 0x3d) && pp == 1;
@@ -2778,6 +2787,7 @@ fn execute_vex(
         && !shuffle_double
         && !blend
         && !round_float
+        && !round_scalar
         && !insert_float
         && !broadcast128
         && !scalar_fma
@@ -2794,6 +2804,7 @@ fn execute_vex(
         && !packed_compare
         && !insert_high_lane
         && !insert_word
+        && !insert_byte
         && !vptest
         && !extract_ps
         && !packed_minmax
@@ -2893,6 +2904,7 @@ fn execute_vex(
         || extract_high_lane
         || insert_high_lane
         || insert_word
+        || insert_byte
         || extract_ps
         || shuffle_words
         || insert_float
@@ -2907,6 +2919,7 @@ fn execute_vex(
         || shuffle_double
         || blend
         || round_float
+        || round_scalar
     {
         1
     } else {
@@ -3105,6 +3118,21 @@ fn execute_vex(
         let mut lanes = state.xmm[source1].to_le_bytes();
         let offset = usize::from(immediate & 7) * 2;
         lanes[offset..offset + 2].copy_from_slice(&source.to_le_bytes());
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if insert_byte {
+        // VPINSRB is `xmm1 = xmm2 with one byte replaced`; the r/m operand is a GPR or memory
+        // byte, not an XMM register. VEX.vvvv carries the source vector and ModRM.reg the
+        // destination. The upper half of the destination YMM is cleared by a VEX.128 write.
+        let immediate = cursor.u8(memory)?;
+        let source = read_operand(memory, decoded.operand, 1, state, true)? as u8;
+        let mut lanes = state.xmm[source1].to_le_bytes();
+        let offset = usize::from(immediate & 15);
+        lanes[offset] = source;
         let index = usize::from(decoded.reg & 15);
         state.xmm[index] = u128::from_le_bytes(lanes);
         state.ymm_high[index] = 0;
@@ -4004,21 +4032,32 @@ fn execute_vex(
     }
     if blend {
         let immediate = cursor.u8(memory)?;
-        let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
-        let left = state.xmm[source1];
-        let mut lanes = [0_u8; 16];
-        for lane in 0..4 {
-            let source = if immediate & (1 << lane) != 0 {
-                right
-            } else {
-                left
-            };
-            let base = lane * 4;
-            lanes[base..base + 4].copy_from_slice(&source.to_le_bytes()[base..base + 4]);
+        let (right_low, right_high) =
+            read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+        let right_halves = [right_low, right_high];
+        let halves = if l != 0 { 2 } else { 1 };
+        let mut lanes = [0_u8; 32];
+        for half in 0..halves {
+            let left = left_halves[half].to_le_bytes();
+            let right = right_halves[half].to_le_bytes();
+            for lane in 0..4 {
+                let source = if immediate & (1 << lane) != 0 {
+                    right
+                } else {
+                    left
+                };
+                let base = half * 16 + lane * 4;
+                lanes[base..base + 4].copy_from_slice(&source[lane * 4..lane * 4 + 4]);
+            }
         }
         let index = usize::from(decoded.reg & 15);
-        state.xmm[index] = u128::from_le_bytes(lanes);
-        state.ymm_high[index] = 0;
+        state.xmm[index] = u128::from_le_bytes(lanes[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(lanes[16..].try_into().expect("high"))
+        } else {
+            0
+        };
         state.rip = cursor.address;
         return Ok(());
     }
@@ -4040,6 +4079,46 @@ fn execute_vex(
                 _ => value.round_ties_even(),
             };
             lanes[base..base + 4].copy_from_slice(&rounded.to_le_bytes());
+        }
+        let index = usize::from(decoded.reg & 15);
+        state.xmm[index] = u128::from_le_bytes(lanes);
+        state.ymm_high[index] = 0;
+        state.rip = cursor.address;
+        return Ok(());
+    }
+    if round_scalar {
+        // VROUNDSS/VROUNDSD: round the low scalar from the r/m operand, taking the rest of
+        // the destination from VEX.vvvv. A register r/m operand names an XMM register, not a
+        // GPR, so only its low lane is consumed.
+        let immediate = cursor.u8(memory)?;
+        let width: usize = if second == 0x0a { 4 } else { 8 };
+        let raw = match decoded.operand {
+            Operand::Register(index) => state.xmm[usize::from(index & 15)] as u64,
+            Operand::Memory(address) => {
+                let mut bytes = [0_u8; 8];
+                memory.read(address, &mut bytes[..width])?;
+                u64::from_le_bytes(bytes)
+            }
+        };
+        let mut lanes = state.xmm[source1].to_le_bytes();
+        if width == 4 {
+            let value = f32::from_bits(raw as u32);
+            let rounded = match immediate & 3 {
+                1 => value.floor(),
+                2 => value.ceil(),
+                3 => value.trunc(),
+                _ => value.round_ties_even(),
+            };
+            lanes[..4].copy_from_slice(&rounded.to_bits().to_le_bytes());
+        } else {
+            let value = f64::from_bits(raw);
+            let rounded = match immediate & 3 {
+                1 => value.floor(),
+                2 => value.ceil(),
+                3 => value.trunc(),
+                _ => value.round_ties_even(),
+            };
+            lanes[..8].copy_from_slice(&rounded.to_bits().to_le_bytes());
         }
         let index = usize::from(decoded.reg & 15);
         state.xmm[index] = u128::from_le_bytes(lanes);
@@ -4069,22 +4148,36 @@ fn execute_vex(
     if blendv {
         let immediate = cursor.u8(memory)?;
         let mask_index = usize::from((immediate >> 4) & 15);
-        let right = read_xmm_operand(memory, decoded.operand, state, false, start)?;
-        let left = state.xmm[source1];
-        let mask = state.xmm[mask_index];
-        let mut lanes = [0_u8; 16];
-        for lane in 0..4 {
-            let base = lane * 4;
-            let source = if mask.to_le_bytes()[base + 3] & 0x80 != 0 {
-                right
-            } else {
-                left
-            };
-            lanes[base..base + 4].copy_from_slice(&source.to_le_bytes()[base..base + 4]);
+        let (right_low, right_high) =
+            read_ymm_operand(memory, decoded.operand, state, false, start)?;
+        let left_halves = [state.xmm[source1], state.ymm_high[source1]];
+        let mask_halves = [state.xmm[mask_index], state.ymm_high[mask_index]];
+        let right_halves = [right_low, right_high];
+        let halves = if l != 0 { 2 } else { 1 };
+        let mut lanes = [0_u8; 32];
+        for half in 0..halves {
+            let left = left_halves[half].to_le_bytes();
+            let right = right_halves[half].to_le_bytes();
+            let mask = mask_halves[half].to_le_bytes();
+            for lane in 0..4 {
+                let base = lane * 4;
+                let source = if mask[base + 3] & 0x80 != 0 {
+                    right
+                } else {
+                    left
+                };
+                let destination = half * 16 + base;
+                lanes[destination..destination + 4]
+                    .copy_from_slice(&source[base..base + 4]);
+            }
         }
         let index = usize::from(decoded.reg & 15);
-        state.xmm[index] = u128::from_le_bytes(lanes);
-        state.ymm_high[index] = 0;
+        state.xmm[index] = u128::from_le_bytes(lanes[..16].try_into().expect("low"));
+        state.ymm_high[index] = if l != 0 {
+            u128::from_le_bytes(lanes[16..].try_into().expect("high"))
+        } else {
+            0
+        };
         state.rip = cursor.address;
         return Ok(());
     }
@@ -7531,6 +7624,111 @@ mod tests {
             0xc4, 0xe3, 0x79, 0x15, 0xc0, 0x01, 0xf4,
         ];
         assert_eq!(run(&code, &[]).state.rax() & 0xffff, 0x1234);
+    }
+
+    #[test]
+    fn vpinsrb_inserts_a_memory_byte_into_the_selected_lane() {
+        // mov eax, 0x11223344; vmovd xmm0, eax; mov rbx, 0x1100;
+        // vpinsrb xmm0, xmm0, byte ptr [rbx], 1; vpextrb eax, xmm0, 1; hlt
+        let code = [
+            0xb8, 0x44, 0x33, 0x22, 0x11, 0xc5, 0xf9, 0x6e, 0xc0, 0x48, 0xbb, 0x00, 0x11, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0xc4, 0xe3, 0x79, 0x20, 0x03, 0x01, 0xc4, 0xe3, 0x79,
+            0x14, 0xc0, 0x01, 0xf4,
+        ];
+        let run = run(&code, &[(0x1100, 0xab)]);
+        assert_eq!(run.state.rax() & 0xff, 0xab, "the inserted byte is index 1");
+        assert_eq!(
+            run.state.xmm[0] & 0xffff_ffff,
+            0x1122_ab44,
+            "the other lanes and the source-vector copy are preserved"
+        );
+    }
+
+    #[test]
+    fn prefetch_hints_do_not_read_or_fault_on_the_effective_address() {
+        // xor eax, eax; prefetchnta [rax]; prefetcht0 [rax+8]; prefetcht1 [rax+16];
+        // prefetcht2 [rax+24]; mov eax, 7; hlt
+        let code = [
+            0x31, 0xc0, 0x0f, 0x18, 0x00, 0x0f, 0x18, 0x48, 0x08, 0x0f, 0x18, 0x50, 0x10, 0x0f,
+            0x18, 0x58, 0x18, 0xb8, 0x07, 0x00, 0x00, 0x00, 0xf4,
+        ];
+        assert_eq!(run(&code, &[]).state.rax(), 7);
+    }
+
+    #[test]
+    fn vblendps_256_selects_each_128_bit_lane_with_the_same_mask() {
+        let base = [
+            0x48, 0xbb, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rbx, 0x1100
+            0x48, 0xb9, 0x20, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rcx, 0x1120
+            0xc5, 0xfe, 0x6f, 0x03, // vmovdqu ymm0, [rbx]
+            0xc5, 0xfe, 0x6f, 0x09, // vmovdqu ymm1, [rcx]
+        ];
+        let data = [
+            (0x1100, 0x1111_1111_1111_1111),
+            (0x1108, 0x1111_1111_1111_1111),
+            (0x1110, 0x1111_1111_1111_1111),
+            (0x1118, 0x1111_1111_1111_1111),
+            (0x1120, 0x2222_2222_2222_2222),
+            (0x1128, 0x2222_2222_2222_2222),
+            (0x1130, 0x2222_2222_2222_2222),
+            (0x1138, 0x2222_2222_2222_2222),
+        ];
+        for (mask, expected) in [
+            (0x0f_u8, 0x2222_2222_2222_2222_2222_2222_2222_2222_u128),
+            (0x05, 0x1111_1111_2222_2222_1111_1111_2222_2222_u128),
+        ] {
+            let mut code = base.to_vec();
+            code.extend_from_slice(&[0xc4, 0xe3, 0x7d, 0x0c, 0xc1, mask, 0xf4]);
+            let (run, _) = run_image(&code, &data);
+            assert_eq!(run.state.xmm[0], expected, "mask 0x{mask:02x} low lane");
+            assert_eq!(
+                run.state.ymm_high[0], expected,
+                "mask 0x{mask:02x} high lane"
+            );
+        }
+    }
+
+    #[test]
+    fn vroundss_rounds_the_low_scalar_and_preserves_the_selected_vector() {
+        // mov eax, 1.5; vmovd xmm2, eax; vroundss xmm1, xmm2, xmm2, 1;
+        // vmovd eax, xmm1; hlt. Immediate 1 is round toward negative infinity.
+        let code = [
+            0xb8, 0x00, 0x00, 0xc0, 0x3f, 0xc5, 0xf9, 0x6e, 0xd0, 0xc4, 0xe3, 0x69, 0x0a, 0xca,
+            0x01, 0xc5, 0xf9, 0x7e, 0xc8, 0xf4,
+        ];
+        let run = run(&code, &[]);
+        assert_eq!(run.state.rax() as u32, 1.0_f32.to_bits());
+    }
+
+    #[test]
+    fn vblendvps_256_uses_the_mask_register_in_both_lanes() {
+        let code = [
+            0x48, 0xbb, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rbx, 0x1100
+            0x48, 0xb9, 0x20, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rcx, 0x1120
+            0x48, 0xba, 0x40, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rdx, 0x1140
+            0xc5, 0xfe, 0x6f, 0x03, // vmovdqu ymm0, [rbx]
+            0xc5, 0xfe, 0x6f, 0x09, // vmovdqu ymm1, [rcx]
+            0xc5, 0xfe, 0x6f, 0x12, // vmovdqu ymm2, [rdx]
+            0xc4, 0xe3, 0x7d, 0x4a, 0xc1, 0x20, // vblendvps ymm0, ymm0, ymm1, ymm2
+            0xf4,
+        ];
+        let data = [
+            (0x1100, 0x1111_1111_1111_1111),
+            (0x1108, 0x1111_1111_1111_1111),
+            (0x1110, 0x1111_1111_1111_1111),
+            (0x1118, 0x1111_1111_1111_1111),
+            (0x1120, 0x2222_2222_2222_2222),
+            (0x1128, 0x2222_2222_2222_2222),
+            (0x1130, 0x2222_2222_2222_2222),
+            (0x1138, 0x2222_2222_2222_2222),
+            (0x1140, u64::MAX),
+            (0x1148, u64::MAX),
+            (0x1150, u64::MAX),
+            (0x1158, u64::MAX),
+        ];
+        let (run, _) = run_image(&code, &data);
+        assert_eq!(run.state.xmm[0], 0x2222_2222_2222_2222_2222_2222_2222_2222);
+        assert_eq!(run.state.ymm_high[0], 0x2222_2222_2222_2222_2222_2222_2222_2222);
     }
 
     #[test]

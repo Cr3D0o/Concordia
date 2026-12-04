@@ -1,11 +1,43 @@
-# GTA VI Xbox runtime status — 2026-12-03
+# GTA VI Xbox runtime status — 2026-12-04
 
 This is an evidence report for the read-only package at
 `/Volumes/T7 Shield/PS5/GTA6`. It records what the runtime actually did and where it stopped. It
 does not claim that GTA VI is playable, that Xbox services are emulated, or that a graphics device
 exists **on the native ARCANE path**.
 
-## Native ARCANE start — exact unresolved stop (2026-12-04)
+## Native ARCANE start — current boundary (2026-12-04)
+
+### Current boundary: graphics device creation (2026-12-04, later pass)
+
+The native run now gets through the UCRT random seed, window class registration, window
+creation and `ShowWindow`. A traced 500,000,000-instruction release run bound **363** imports,
+left **8** partial, and had **494** unresolved imports (**377** host handlers). Its worker 21 then
+stopped on the first real graphics import:
+
+```text
+[THREAD] worker 21 exits: Err("host call failed: unresolved import d3d12_xs.dll!D3D12XboxCreateDevice (probe token 0x14b0766a0, guest return 0x1424785bc) args=[0, a0fa07b40, 1461e0638]")
+```
+
+Implemented and covered by focused tests in this pass:
+
+- `srand`/`rand` use the UCRT 32-bit LCG (`state * 214013 + 2531011`, bits 16..30) in
+  per-thread state; seed 1 yields `41, 18467, 6334, 26500, 19169, 15724`.
+- `RegisterClassExA/W` validates the 80-byte x64 `WNDCLASSEX`, reads the class name from guest
+  memory, rejects duplicates with `ERROR_CLASS_ALREADY_EXISTS`, and returns a stable atom.
+- `CreateWindowExA/W` validates the class and creates a **virtual** window: a stable HWND plus
+  title, class, style, extended style and client dimensions. It creates no native window.
+- `ShowWindow`, `GetClientRect`, `GetWindowTextA/W`, `GetWindowTextLengthA/W`,
+  `GetClassNameA/W` and `GetWindowLongPtrA/W` operate on that virtual window. Invalid handles
+  report `ERROR_INVALID_WINDOW_HANDLE`; they do not fabricate success.
+
+The same run also has a worker 18 null-memory trap at guest RIP `0x142215c35`. Disassembly shows
+an intentional `mov dword ptr [0], 0` followed by `int3`, so this is a guest assertion, not a bad
+host write. Its timing is consistent with a downstream failure caused by the missing graphics
+device, but that causality has not been proven. No D3D12.X device, swap chain, frame, menu or gameplay exists on the native path; the
+status remains **H GFX: BLOCKED** and **J RENDER: BLOCKED**. The external VIctory/D3DMetal path
+described below is unchanged and remains separate.
+
+### Historical qsort stop — superseded (2026-12-04)
 
 `arcane xbox-start "/Volumes/T7 Shield/PS5/GTA6/game_scarlett_master.exe" --execute 500000000`
 maps the title, runs both TLS callbacks and reaches the first real unresolved-import trap after
@@ -20,11 +52,12 @@ guest note: RIP is the guest return address; RSP is after the host return-addres
 frame: none — this start created no graphics device and presented no frame
 ```
 
-The call is `qsort(base=0x94cf083e0, count=48, width=16, compare=0x14258e150)`. The probe is a
-diagnostic trap, not a provider: qsort has no implementation. The exact stop selects **qsort as
-the next provider milestone**, before graphics: the run has not reached a D3D12.X call, and `H GFX`
-and `J RENDER` remain blocked with zero frames. The next pass is a bounded nested guest-comparator
-call inside a qsort provider, then the same 500M start to expose the next exact import.
+At that historical stop the call was `qsort(base=0x94cf083e0, count=48, width=16,
+compare=0x14258e150)` and qsort had no implementation. That stop selected qsort as the next
+provider milestone at the time; it was subsequently implemented, and later passes advanced
+through the window path to `d3d12_xs.dll!D3D12XboxCreateDevice` (the current boundary above).
+That earlier run had not reached a D3D12.X call; the current run has, and still has no device,
+swap chain or frame. `H GFX` and `J RENDER` remain blocked.
 
 ## Verified VIctory + Game Porting Toolkit frame (2026-12-04, historical)
 
