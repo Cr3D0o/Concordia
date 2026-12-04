@@ -2,40 +2,57 @@
 
 This is an evidence report for the read-only package at
 `/Volumes/T7 Shield/PS5/GTA6`. It records what the runtime actually did and where it stopped. It
-does not claim that GTA VI is playable, that Xbox services are emulated, or that a graphics device
-exists **on the native ARCANE path**.
+does not claim that GTA VI is playable or that Xbox services are emulated. A genuine Metal-backed
+D3D12.X device now exists on the native ARCANE path; there is still no command queue, swap chain
+or presented frame.
 
 ## Native ARCANE start — current boundary (2026-12-04)
 
-### Current boundary: graphics device creation (2026-12-04, later pass)
+### Current boundary: command queue creation (2026-12-04, Part 2)
 
-The native run now gets through the UCRT random seed, window class registration, window
-creation and `ShowWindow`. A traced 500,000,000-instruction release run bound **363** imports,
-left **8** partial, and had **494** unresolved imports (**377** host handlers). Its worker 21 then
-stopped on the first real graphics import:
+The native run now creates a genuine `ID3D12Device11` backed by the one Metal device from Part 1.
+A release `arcane xbox-start` run with a **290,000,000**-instruction diagnostic budget bound
+**364** imports, left **8** partial, had **493** unresolved imports (**378** host handlers), and
+recorded this exact device sequence:
 
 ```text
-[THREAD] worker 21 exits: Err("host call failed: unresolved import d3d12_xs.dll!D3D12XboxCreateDevice (probe token 0x14b0766a0, guest return 0x1424785bc) args=[0, a0fa07b40, 1461e0638]")
+D3D12XboxCreateDevice args=[0, a0fa07b40, 1461e0638, 1475df048] -> hr=0x00000000 status=success object=0x14b1c0000
+D3D12GetCustomHeapProperties args=[a0fa07a60, 14b1c0000, 1, 1] -> value=0xa0fa07a60 status=success
+D3D12GetCustomHeapProperties args=[a0fa07a60, 14b1c0000, 1, 2] -> value=0xa0fa07a60 status=success
+D3D12GetCustomHeapProperties args=[a0fa07a60, 14b1c0000, 1, 3] -> value=0xa0fa07a60 status=success
+D3D12CreateCommandQueue args=[14b1c0000, a0fa07a60, 1461e0648, 148759ff8] -> value=0x80004001 status=success
+D3D12Release args=[14b1c0000] -> value=0x0 status=success
 ```
 
-Implemented and covered by focused tests in this pass:
+The object at `0x14b1c0000` is a guest COM object whose 160-slot vtable contains host-call tokens;
+it is not a dummy pointer. Its creation call consumed the observed `ID3D12Device11` IID
+`5405c344-d457-444e-b4dd-2366e45aee39` and the observed creation parameters. The three custom-heap
+calls returned real 20-byte `D3D12_HEAP_PROPERTIES` values through the hidden return argument.
+`CreateCommandQueue` is the Part 3 boundary and correctly returns `E_NOTIMPL` (no queue object is
+written). GTA VI then releases the device; the final `Release` drops ARCANE's strong Metal
+reference while retaining the reusable guest object block.
 
-- `srand`/`rand` use the UCRT 32-bit LCG (`state * 214013 + 2531011`, bits 16..30) in
-  per-thread state; seed 1 yields `41, 18467, 6334, 26500, 19169, 15724`.
-- `RegisterClassExA/W` validates the 80-byte x64 `WNDCLASSEX`, reads the class name from guest
-  memory, rejects duplicates with `ERROR_CLASS_ALREADY_EXISTS`, and returns a stable atom.
-- `CreateWindowExA/W` validates the class and creates a **virtual** window: a stable HWND plus
-  title, class, style, extended style and client dimensions. It creates no native window.
-- `ShowWindow`, `GetClientRect`, `GetWindowTextA/W`, `GetWindowTextLengthA/W`,
-  `GetClassNameA/W` and `GetWindowLongPtrA/W` operate on that virtual window. Invalid handles
-  report `ERROR_INVALID_WINDOW_HANDLE`; they do not fabricate success.
+Implemented and covered by focused tests in Part 2:
 
-The same run also has a worker 18 null-memory trap at guest RIP `0x142215c35`. Disassembly shows
-an intentional `mov dword ptr [0], 0` followed by `int3`, so this is a guest assertion, not a bad
-host write. Its timing is consistent with a downstream failure caused by the missing graphics
-device, but that causality has not been proven. No D3D12.X device, swap chain, frame, menu or gameplay exists on the native path; the
-status remains **H GFX: BLOCKED** and **J RENDER: BLOCKED**. The external VIctory/D3DMetal path
-described below is unchanged and remains separate.
+- `D3D12XboxCreateDevice` is resolved and bound with its verified four-argument Microsoft x64
+  signature. Null, malformed, wrong-IID and unsupported-host calls publish a null output and
+  return `E_POINTER`, `E_INVALIDARG`, `E_NOINTERFACE` or `DXGI_ERROR_UNSUPPORTED` as appropriate.
+- The guest vtable implements slots 0–2 (`QueryInterface`, `AddRef`, `Release`), 7
+  (`GetNodeCount`), 13 (`CheckFeatureSupport`), 26 (`GetCustomHeapProperties`) and 37
+  (`GetDeviceRemovedReason`). Architecture queries report Apple Silicon's unified memory; all
+  other feature queries and unimplemented slots return `E_NOTIMPL`/`E_INVALIDARG` without writing
+  a fabricated object.
+- The Metal backend is the single `Arc<MetalBackend>` created by `xbox-start`; device creation
+  never initializes a second `MTLDevice` and never introduces a second GPU manager.
+- Reference counting is real: `AddRef`/`Release` are balanced and the final release drops the
+  Metal reference and invalidates the guest object. The fixed guest vtable block is reused by a
+  later success while the process-owned backend is alive.
+
+No `CheckFeatureSupport` call was observed in this GTA VI run before the queue boundary; the
+architecture, custom-heap and invalid-argument paths are unit-tested. No queue, swap chain,
+frame, menu or gameplay exists on the native path; the status is **H GFX: PARTIAL** and
+**J RENDER: BLOCKED**. The external VIctory/D3DMetal path described below is unchanged and
+remains separate.
 
 ### Historical qsort stop — superseded (2026-12-04)
 
@@ -111,7 +128,7 @@ draws/frame`). Evidence:
 
 This is evidence of a rendered title **frame at the Account Picker**, not gameplay: no click,
 key or controller input was injected, and the world/entry path was not reached. The native
-ARCANE path still has no graphics device or frame; its measured instruction progress below is
+ARCANE path now has a genuine device but no frame; its measured instruction progress below is
 unchanged.
 
 > **Runtime bridge + locked-ALU pass (2026-12-04).** `arcane xbox-load --victory`
@@ -302,17 +319,18 @@ budget with no guest fault. It does not prove that boot would complete beyond th
 A PARSE: READY — PE32+ accepted, 11 section(s)
 B MAP: READY — base 0x140000000, image 0xb06d000, 120179340 mapped section byte(s)
 C RELOC: READY — 598282 applied (0 HIGHLOW, 598282 DIR64), delta +0, 0 unsupported
-D IAT: PARTIAL — 155 bound, 4 partial, 428 unresolved across 68 module(s)
+D IAT: PARTIAL — 364 bound (209 to shipped-DLL exports), 8 partial, 215 unresolved across 68 module(s); support: 7 image(s), 319 bound, 278 unresolved
 E TLS: PARTIAL — index 0 at 0x146e08b2c, 5248 byte template, 2 callback(s), TEB slot block 0x14b073000
 F ENTRY: BLOCKED — entry 0x1456a1ec8, executable=true, imports_resolved=false; this command does not execute
-G GDK: BLOCKED — 159 host handler(s), 428 import(s) without a provider
-H GFX: BLOCKED — 3 d3d12_xs import(s), 1 policy-only handler(s), 2 unresolved; no device exists and Metal device creation is not wired
+G GDK: BLOCKED — 378 host handler(s), 315 guest export(s), 493 import(s) without a provider
+H GFX: BLOCKED — 3 d3d12_xs import(s), 2 bound device/policy handler(s), 1 unresolved; this static command executes no guest code, so this does not report device creation
 I ASSET: PARTIAL — 22 RPF package(s), 17 PE file(s) discovered read-only; read-only package-file opens/reads are implemented and tested, but this static command opens no archive and no RPF decoder/stream exists
 J RENDER: BLOCKED — depends on H (graphics device) and a sustained guest run
 ```
 
 The sample above is the current staged result. `F ENTRY` is deliberately BLOCKED even though the
-entry is executable: 428 imports are unresolved and 4 are partial, so this command cannot claim a startable title.
+entry is executable: 493 imports across the title and its images are unresolved and 8 are partial,
+so this command cannot claim a startable title.
 The real execution trace uses diagnostic probes to get further and is not evidence that those
 imports work. The static harness prints a `G-INPUT` line: `PARTIAL` means the legacy v0
 empty-device provider is bound but this command executes no guest code; it never claims the object
@@ -490,8 +508,9 @@ title stage. The historical `0x140fc2490` stop belongs to the superseded trace.
 
 ## Honest limits
 
-- The title has not reached graphics initialization, a rendered frame, or gameplay. The current
-  real-title run is read-only and does reach the DirectStorage factory, `OpenFile`, byte-correct
+- The title has reached graphics-device initialization, but not a command queue, a rendered frame,
+  or gameplay. The current real-title run is read-only and does reach the DirectStorage factory,
+  `OpenFile`, byte-correct
   RPF header reads, `strcspn` and all top-level archive opens; it stops on the 150M instruction
   budget, not on an unresolved import or the historical null file object. RPF table contents are
   not yet decoded or indexed into game resources.
@@ -560,8 +579,8 @@ PE32+ parse
   -> [REACHED] 150M instruction budget; TOC entry decode remains BLOCKED
        -> remaining CRT startup
        -> GDK service initialization
-       -> D3D12.X device (currently structured refusal)
-       -> Metal device / command submission
+  -> [IMPLEMENTED] D3D12.X device creation (genuine Metal-backed; queue is the next boundary)
+        -> Metal device (created) / command submission (Part 3)
        -> RDNA shader decode and resource binding
        -> asset streaming (RPF9 separately usable read-only)
        -> sustained frame loop
@@ -577,8 +596,8 @@ PE32+ parse
 | x86-64 interpreter | PARTIAL | Large documented subset; explicit unsupported-instruction errors |
 | Windows CRT/API-set providers | PARTIAL | Only the exports in `docs/xbox-import-dispatch.md` and this report; startup now includes `GetStartupInfoW`, `GetModuleFileNameA/W`, `LoadLibraryExW/W/A`, SRW locks, `wcsrchr`, `RegisterAppStateChangeNotification`, `RegisterAppConstrainedChangeNotification`, `__p___argv`/`__p___argc`, `WSAStartup`/`WSACleanup`/last-error, `CreateSemaphoreW`, and the secure wide formatter `__stdio_common_vswprintf_s` |
 | Xbox GDK modules | PARTIAL | `xgameruntime` now includes the six API-impl exports, an `XThreadingImpl` object and task-queue lifecycle; `xmem` and the `d3d12_xs` virtual-memory policy remain; most title imports missing |
-| D3D12.X | BLOCKED | Device creation refused, not faked |
-| Metal | BLOCKED | No device integration yet |
+| D3D12.X | PARTIAL | Genuine Metal-backed device created and released; seven device methods implemented; command queue returns `E_NOTIMPL` |
+| Metal | READY | Part 1 backend; ARCANE initialises and owns the single `MTLDevice`; no second GPU manager |
 | RDNA2 translation | BLOCKED | No instruction decoder |
 | Input/audio devices | PARTIAL | Legacy v0 GameInput object with an empty device list; no GameController/CoreAudio device backend; callback tokens are real but cannot fire |
 | Asset reading | PARTIAL | RPF9/read-only; no BCn/BCPack/TTPF/ADAT/AWC decode |

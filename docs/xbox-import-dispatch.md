@@ -56,10 +56,10 @@ applies the Microsoft x64 calling convention.
 4. The handler reads arguments (`RCX`, `RDX`, `R8`, `R9`; later ones behind the 32-byte shadow
    space). GDK exports go to [`Gdk::call`]; kernel32 thread exports go to the dispatch-level
    `ThreadRuntime`, which can allocate guest stacks, start host threads and wait on their handles.
-5. Graphics exports with no implementation are not bound at all, so a probe call stops at the
-   unresolved IAT. `D3D12ConfigureVirtualMemoryX` is bound only as a policy check and never
-   creates a device; a direct call to an unsupported D3D12.X export is an explicit refusal, never
-   a silent success.
+5. `D3D12XboxCreateDevice` now reaches a real handler that creates the guest COM device over
+   Part 1's Metal backend. Root-signature serialization remains unbound: a probed call stops at
+   the unresolved IAT, and a direct call to an unsupported D3D12.X export is an explicit refusal,
+   never a silent success.
 
 ## Coverage matrix
 
@@ -99,15 +99,17 @@ applies the Microsoft x64 calling convention.
 | `vcruntime140` / CRT string | `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strchr`, `strtok_s` | 3/1/2/3 | `windows` | bounded/chunked guest-memory semantics; `strchr` reports the first matching byte; `strtok_s` updates the guest context and writes token terminators; explicit refusal beyond the 1 MiB scan limit | yes | unit + real-title trace |
 | `advapi32` | `RegOpenKeyW`, `RegQueryValueExW`, `RegCloseKey` | 3, 6, 1 | `GdkImport` | synthetic monotonic handles for predefined hives; HKLM OEM `ConsoleMode` is a synthetic `0x60` DWORD (the lowest value whose returned status the caller accepts; zero trips its assertion), every other value is `ERROR_FILE_NOT_FOUND`, a closed handle is invalid | yes | unit |
 | `d3d12_xs` | `D3D12ConfigureVirtualMemoryX` | 1 | `GdkImport` | policy validation only; no device | no | unit |
-| `d3d12_xs` | `D3D12XboxCreateDevice` | 3 | `GdkImport` | **unresolved**, direct call is an explicit `NotSupported`; no fake object | yes for graphics | refusal test |
+| `d3d12_xs` | `D3D12XboxCreateDevice` | 4 | `GdkImport` | genuine Metal-backed `ID3D12Device11` guest COM object; implemented device slots 0–2, 7, 13, 26, 37; queues/resources/swap chains return `E_NOTIMPL` | yes for graphics | unit + GTA VI real-title trace |
 | `d3d12_xs` | `D3D12SerializeVersionedRootSignature` | 0 (see note) | `GdkImport` | **unresolved**, direct call is an explicit `NotSupported`; no fake object | yes for graphics | refusal test |
 
 `D3D12SerializeVersionedRootSignature` is not in the `D3D12X*` prefix group in
 `argument_count`, so it currently reads 0 arguments; that is harmless only because the import is
 unresolved and cannot be called. Implementing it requires an explicit 3-argument ABI row first.
-`D3D12XboxCreateDevice` is also listed with the current generic 3-argument count, but its public
-sample signature has four arguments (adapter, creation parameters, RIID, output). That mismatch
-must be corrected before any device binding; no such binding exists today.
+`D3D12XboxCreateDevice` has the verified four-argument signature (adapter, creation parameters,
+RIID, output) and is bound. The observed GTA VI call passes a null adapter, the creation block at
+`RSP+0x1b0`, the `ID3D12Device11` IID and a stack output pointer. Device creation returns a guest
+vtable whose entries are host tokens; no guest bytes are executed as host methods and no dummy
+device pointer is returned. `D3D12CreateCommandQueue` is the current `E_NOTIMPL` boundary.
 
 Other `xgameruntime` or `xmem` exports remain `Unresolved` at load time rather than bound to a
 guess. The resolver's `XThreadingImpl` object and task-queue lifecycle are implemented; of the
@@ -167,7 +169,8 @@ stack must not decommit a neighbour that shares its 16 KiB host page.
   the RPF9 table-of-contents decryption/mount path, not another import binding. The real
   empty-device legacy-v0 `IGameInput` object is implemented and covered by unit and synthetic-guest
   tests, and the current run exercises it.
-- D3D12.X device objects behind the currently explicit refusal.
+- D3D12.X command queues, command lists, resources, descriptors, fences, root signatures and the
+  swap chain/presenter (Part 3 onward).
 - More kernel32 exports (`ExitThread`, `GetExitCodeThread`, mutexes as guest handles) and per-thread
   TEB/TLS attach callbacks for guest threads.
 - The rest of the interpreter (AVX-256 arithmetic, SSE3+, x87, exceptions) and the RDNA decoder.

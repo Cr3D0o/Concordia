@@ -10,6 +10,8 @@
 //!   indexes their export tables, so an import binds to real guest code instead of a probe.
 
 pub mod dispatch;
+#[cfg(target_os = "macos")]
+pub mod d3d12;
 pub mod exports;
 pub mod gdk;
 pub mod graphics;

@@ -930,6 +930,17 @@ final class AppModel: ObservableObject {
             await MainActor.run { self.rosettaMissing = missing }
         }
         if self.preferences.onboarded && persists { rescan() }
+        // Development-only: run the same Play path headlessly after launch for an Xbox title. It
+        // is inert unless the caller sets both the title path and the diagnostic flag.
+        if persists, let path = ProcessInfo.processInfo.environment["ELVORA_ARCANE_DIAGNOSTIC_TITLE"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, let game = GameLibrary.inspect(URL(fileURLWithPath: path)) else {
+                    FileHandle.standardError.write(Data("ARCANE diagnostic: not a game folder\n".utf8))
+                    return
+                }
+                self.playViaArcane(game)
+            }
+        }
         if persists { startControllers() }
         if persists {
             preferencesObserver = DistributedNotificationCenter.default().addObserver(forName: ElvoraPreferences.changedNotification, object: nil, queue: .main) { [weak self] _ in
@@ -4062,10 +4073,16 @@ final class AppModel: ObservableObject {
                                      output: nil, isInspecting: true)
         xboxPlayFailure = nil
         xboxPlayFailureGameID = nil
+        let diagnostic = ProcessInfo.processInfo.environment["ELVORA_ARCANE_DIAGNOSTIC"] == "1"
+        let instructions = diagnostic
+            ? ArcanePlay.diagnosticStartInstructions
+            : ArcanePlay.defaultStartInstructions
+        let timeout = diagnostic ? ArcanePlay.diagnosticStartTimeout : 180
         xboxArcaneTask = Task { [weak self] in
             let outcome = await Task.detached(priority: .userInitiated) { () -> XboxArcaneOutcome in
                 do {
-                    return .report(try ArcanePlay.start(title: title, run: run))
+                    return .report(try ArcanePlay.start(title: title, instructions: instructions,
+                                                        timeout: timeout, run: run))
                 } catch {
                     let message = (error as? ArcanePlay.Failure)?.message ?? error.localizedDescription
                     return .failure(message)
@@ -4083,6 +4100,12 @@ final class AppModel: ObservableObject {
                     self.xboxPlayFailureGameID = nil
                     self.show(T.text(.xboxArcaneReady), symbol: "checkmark.seal")
                 } else {
+                    if ProcessInfo.processInfo.environment["ELVORA_ARCANE_DIAGNOSTIC_TITLE"] != nil {
+                        FileHandle.standardError.write(Data((report.output + "\n").utf8))
+                        if ProcessInfo.processInfo.environment["ELVORA_ARCANE_DIAGNOSTIC_EXIT"] == "1" {
+                            NSApplication.shared.terminate(nil)
+                        }
+                    }
                     self.xboxPlayFailure = report.summary
                     self.xboxPlayFailureGameID = id
                     self.show(T.text(.xboxArcaneBlocked), symbol: "exclamationmark.triangle.fill")

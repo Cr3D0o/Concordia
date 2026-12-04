@@ -24,6 +24,8 @@
 
 use arcane_cpu::Memory;
 use arcane_mem::{Protection, RegionKind, SharedSpace};
+#[cfg(target_os = "macos")]
+use arcane_platform::gpu::MetalBackend;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
@@ -64,6 +66,10 @@ const E_INVALIDARG: u64 = 0x8007_0057;
 /// `E_POINTER`, the COM failure for a required output-pointer argument that is null.
 const E_POINTER: u64 = 0x8000_4003;
 const E_NOINTERFACE: u64 = 0x8000_4002;
+const E_NOTIMPL: u64 = 0x8000_4001;
+/// `DXGI_ERROR_UNSUPPORTED`: the host cannot create the requested graphics device.
+const DXGI_ERROR_UNSUPPORTED: u64 = 0x887A_0004;
+const E_OUTOFMEMORY: u64 = 0x8007_000e;
 
 /// The documented `InitializeApiImplEx2` options record. `unknown` is always 1; `is_inline` is
 /// set only for inline game configuration, and `game_config` is then the UTF-8 config pointer. A
@@ -242,6 +248,19 @@ pub(crate) fn dstorage_file_token(index: usize) -> u64 {
 
 pub(crate) fn dstorage_token(index: usize) -> u64 {
     DSTORAGE_TOKEN_BASE + (index as u64) * 0x10
+}
+
+/// Separate token range for the D3D12.X device's guest vtable. The device object stores these
+/// tokens in its slots; an indirect guest call then lands in the existing host-call dispatcher.
+pub(crate) const D3D12_TOKEN_BASE: u64 = DSTORAGE_FILE_TOKEN_BASE + 0x10_000;
+
+pub(crate) fn d3d12_token(index: usize) -> u64 {
+    D3D12_TOKEN_BASE + (index as u64) * 0x10
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn d3d12_argument_count(function: &str) -> Option<usize> {
+    crate::d3d12::argument_count(function)
 }
 
 /// Argument counts for the DirectStorage methods this layer handles, including `this`.
@@ -731,6 +750,10 @@ pub struct Gdk {
     dstorage_staging: Option<Vec<u8>>,
     /// Guest `IDStorageFileX` objects opened from real files beneath the package root.
     dstorage_files: HashMap<u64, DStorageFile>,
+    /// The D3D12.X device object, its retained Metal backend and the last creation result. It is
+    /// absent only before `xbox_start` installs the Part 1 backend.
+    #[cfg(target_os = "macos")]
+    d3d12: crate::d3d12::State,
     /// Real read-only Win32 handles opened by the title's asset path.
     host_files: HashMap<u64, HostFile>,
     next_host_file_handle: u64,
@@ -851,6 +874,8 @@ impl Gdk {
             dstorage_refs: 0,
             dstorage_staging: None,
             dstorage_files: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            d3d12: crate::d3d12::State::new(),
             host_files: HashMap::new(),
             // File handles occupy their own high namespace. Thread runtime event/semaphore handles
             // start at 0x1000, so sharing that base would let CloseHandle close the wrong object.
@@ -873,6 +898,19 @@ impl Gdk {
     /// every loaded image; the range itself is reserved by the loader.
     pub fn bind_guest_space(&mut self, space: Arc<SharedSpace>) {
         self.space = Some(space);
+    }
+
+    /// Installs the one Metal device created by `xbox-start`. The D3D12.X device object retains
+    /// this Arc; a device create call never creates a second `MTLDevice`.
+    #[cfg(target_os = "macos")]
+    pub fn set_metal_backend(&mut self, metal: Arc<MetalBackend>) {
+        self.d3d12.set_metal(metal);
+    }
+
+    /// What happened at the D3D12.X device boundary, for `xbox-start`'s H GFX line and tests.
+    #[cfg(target_os = "macos")]
+    pub fn d3d12_status(&self) -> crate::d3d12::Status {
+        self.d3d12.status()
     }
 
     /// Sets the process command line returned by `GetCommandLineA`/`GetCommandLineW`. The loader
@@ -1421,11 +1459,39 @@ impl Gdk {
                     self.default_xmem_free(arguments)
                 }
                 ("xmem", "XMemGetStats") => self.get_stats(memory, arguments)?,
+                ("d3d12_xs", "D3D12ConfigureVirtualMemoryX") => {
+                    self.configure_virtual_memory(memory, arguments)?
+                }
+                #[cfg(target_os = "macos")]
+                ("d3d12_xs", "D3D12XboxCreateDevice") => {
+                    let result = self.d3d12_create_device(memory, arguments)?;
+                    if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                        eprintln!(
+                            "[D3D12] D3D12XboxCreateDevice args={arguments:x?} -> hr=0x{:08x} status={} object=0x{:x}",
+                            result.0 as u32,
+                            result.1.label(),
+                            self.d3d12.object.unwrap_or(0)
+                        );
+                    }
+                    result
+                }
+                #[cfg(target_os = "macos")]
+                ("d3d12_xs", function) if crate::d3d12::is_device_method(function) => {
+                    let result = self.d3d12_device_call(memory, function, arguments)?;
+                    if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                        eprintln!(
+                            "[D3D12] {function} args={arguments:x?} -> value=0x{:x} status={}",
+                            result.0,
+                            result.1.label()
+                        );
+                    }
+                    result
+                }
                 ("d3d12_xs", function) if function.starts_with("D3D12X") => (
                     0,
                     GdkStatus::NotSupported(
-                        "no D3D12.X device, queue or swap chain exists; the Metal translation \
-                     backend is not implemented",
+                        "the requested D3D12.X export is not implemented; no fake device is \
+                     returned",
                     ),
                 ),
                 ("d3d12_xs", "D3D12SerializeVersionedRootSignature") => (
@@ -1442,9 +1508,6 @@ impl Gdk {
                      is returned",
                     ),
                 ),
-                ("d3d12_xs", "D3D12ConfigureVirtualMemoryX") => {
-                    self.configure_virtual_memory(memory, arguments)?
-                }
                 _ => (
                     0,
                     GdkStatus::NotImplemented("export is not in the Elvora GDK table"),
@@ -2132,6 +2195,272 @@ impl Gdk {
     /// slot and its `OpenFile` slot were recovered from the executable itself. The file object
     /// wraps a real read-only host file; unverified methods return `E_NOTIMPL` and are not named
     /// as implemented methods.
+    /// Creates the guest-visible `ID3D12Device11` over the Metal backend already owned by this
+    /// process. The call validates every guest pointer before allocating, writes a null result on
+    /// every failure, and never substitutes a device when Metal is absent.
+    #[cfg(target_os = "macos")]
+    fn d3d12_create_device(
+        &mut self,
+        memory: &mut dyn Memory,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let adapter = arguments.first().copied().unwrap_or(0);
+        let parameters = arguments.get(1).copied().unwrap_or(0);
+        let iid = arguments.get(2).copied().unwrap_or(0);
+        let out = arguments.get(3).copied().unwrap_or(0);
+        self.d3d12.create_calls = self.d3d12.create_calls.saturating_add(1);
+
+        let fail = |state: &mut crate::d3d12::State, hresult: u64| {
+            state.last_create_hresult = Some(hresult as u32);
+            state.note("D3D12XboxCreateDevice", hresult as u32);
+            (hresult, GdkStatus::Success)
+        };
+        if out == 0 {
+            return Ok(fail(&mut self.d3d12, E_POINTER));
+        }
+        // Publish the null result before validating anything else. A rejected create call must
+        // never leave the title holding an old or fabricated device pointer.
+        if write_pointer(memory, out, 0).is_err() {
+            return Ok(fail(&mut self.d3d12, E_POINTER));
+        }
+        if adapter != 0 {
+            return Ok(fail(&mut self.d3d12, E_INVALIDARG));
+        }
+        if parameters == 0 {
+            return Ok(fail(&mut self.d3d12, E_INVALIDARG));
+        }
+        if iid == 0 {
+            return Ok(fail(&mut self.d3d12, E_POINTER));
+        }
+        let mut raw_parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        if memory.read(parameters, &mut raw_parameters).is_err() {
+            return Ok(fail(&mut self.d3d12, E_INVALIDARG));
+        }
+        let parameters = crate::d3d12::CreateParameters::parse(&raw_parameters);
+        if parameters.version != crate::d3d12::SDK_VERSION {
+            return Ok(fail(&mut self.d3d12, E_INVALIDARG));
+        }
+        let Ok(interface_id) = read_guid(memory, iid) else {
+            return Ok(fail(&mut self.d3d12, E_POINTER));
+        };
+        if interface_id != crate::d3d12::ID3D12_DEVICE11
+            && interface_id != crate::d3d12::ID3D12_DEVICE
+        {
+            return Ok(fail(&mut self.d3d12, E_NOINTERFACE));
+        }
+        if self.d3d12.metal.is_none() {
+            self.d3d12.restore_metal();
+        }
+        if self.d3d12.metal.is_none() {
+            return Ok(fail(&mut self.d3d12, DXGI_ERROR_UNSUPPORTED));
+        }
+
+        if let Some(object) = self.d3d12.object {
+            write_pointer(memory, out, object)?;
+            if self.d3d12.refs == 0 {
+                self.d3d12.adopt(object);
+            } else {
+                self.d3d12.add_ref();
+            }
+            self.d3d12.last_create_hresult = Some(0);
+            self.d3d12.note("D3D12XboxCreateDevice", 0);
+            return Ok((0, GdkStatus::Success));
+        }
+
+        let vtable_bytes = (crate::d3d12::DEVICE_SLOT_COUNT as u64) * 8;
+        let (storage, status) = self.virtual_alloc(memory, &[0, 16 + vtable_bytes])?;
+        if !status.is_success() {
+            return Ok(fail(&mut self.d3d12, E_OUTOFMEMORY));
+        }
+        let vtable = storage + 16;
+        for index in 0..crate::d3d12::DEVICE_SLOT_COUNT {
+            let slot = vtable + (index as u64) * 8;
+            memory
+                .write(slot, &d3d12_token(index).to_le_bytes())
+                .map_err(|_| GdkError::GuestMemory(slot, 8))?;
+        }
+        memory
+            .write(storage, &vtable.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage, 8))?;
+        memory
+            .write(storage + 8, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 8, 4))?;
+        memory
+            .write(storage + 12, &0_u32.to_le_bytes())
+            .map_err(|_| GdkError::GuestMemory(storage + 12, 4))?;
+        let page = (16 + vtable_bytes).saturating_add(ALLOCATION_GRANULARITY - 1)
+            & !(ALLOCATION_GRANULARITY - 1);
+        self.internal_allocations.push((storage, page));
+        write_pointer(memory, out, storage)?;
+        self.d3d12.adopt(storage);
+        self.d3d12.last_create_hresult = Some(0);
+        self.d3d12.note("D3D12XboxCreateDevice", 0);
+        Ok((0, GdkStatus::Success))
+    }
+
+    /// Dispatches one guest indirect call through the D3D12.X device vtable. The only guest
+    /// object accepted is the one this `Gdk` created; methods beyond this milestone return
+    /// `E_NOTIMPL` and do not write an output object.
+    #[cfg(target_os = "macos")]
+    fn d3d12_device_call(
+        &mut self,
+        memory: &mut dyn Memory,
+        function: &str,
+        arguments: &[u64],
+    ) -> Result<(u64, GdkStatus), GdkError> {
+        let this = if function == "D3D12GetCustomHeapProperties" {
+            arguments.get(1).copied().unwrap_or(0)
+        } else {
+            arguments.first().copied().unwrap_or(0)
+        };
+        if !self.d3d12.valid(this) {
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        match function {
+            "D3D12QueryInterface" => {
+                let iid = arguments.get(1).copied().unwrap_or(0);
+                let out = arguments.get(2).copied().unwrap_or(0);
+                if out == 0 || iid == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let Ok(interface_id) = read_guid(memory, iid) else {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                };
+                if interface_id == crate::d3d12::ID3D12_DEVICE11
+                    || interface_id == crate::d3d12::ID3D12_DEVICE
+                    || interface_id == crate::d3d12::IID_IUNKNOWN
+                {
+                    if write_pointer(memory, out, this).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.add_ref();
+                    self.d3d12.note(function, 0);
+                    Ok((0, GdkStatus::Success))
+                } else {
+                    if write_pointer(memory, out, 0).is_err() {
+                        return Ok((E_POINTER, GdkStatus::Success));
+                    }
+                    self.d3d12.note(function, E_NOINTERFACE as u32);
+                    Ok((E_NOINTERFACE, GdkStatus::Success))
+                }
+            }
+            "D3D12AddRef" => {
+                let refs = self.d3d12.add_ref();
+                self.d3d12.note(function, 0);
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12Release" => {
+                let refs = self.d3d12.release();
+                if refs != 0 {
+                    self.d3d12.note(function, 0);
+                }
+                Ok((u64::from(refs), GdkStatus::Success))
+            }
+            "D3D12GetNodeCount" => {
+                self.d3d12.note(function, 0);
+                Ok((1, GdkStatus::Success))
+            }
+            "D3D12GetDeviceRemovedReason" => {
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12GetCustomHeapProperties" => {
+                let out = arguments.first().copied().unwrap_or(0);
+                let node = arguments.get(2).copied().unwrap_or(0) as u32;
+                let kind = arguments.get(3).copied().unwrap_or(0) as u32;
+                if out == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                if !(1..=3).contains(&kind) {
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let cpu_pages = if kind == 1 { 1_u32 } else { 3_u32 };
+                // `D3D12_HEAP_PROPERTIES` is five dwords (DirectX-Headers). The measured
+                // D3D12.X table identifies slot 26 as desktop `GetCustomHeapProperties`; the
+                // caller's hidden buffer is its `rsp+0xd0` scratch and it does not consume RAX.
+                // Keeping the Win64 sret pointer in RAX is therefore harmless.
+                let mut properties = [0_u8; 20];
+                for (offset, value) in [4_u32, cpu_pages, 1_u32, node, node]
+                    .into_iter()
+                    .enumerate()
+                {
+                    properties[offset * 4..offset * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                }
+                if memory.write(out, &properties).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                self.d3d12.note(function, 0);
+                // The console returns this aggregate through the hidden first argument.
+                Ok((out, GdkStatus::Success))
+            }
+            "D3D12CheckFeatureSupport" => {
+                let feature = arguments.get(1).copied().unwrap_or(u64::MAX) as u32;
+                let data = arguments.get(2).copied().unwrap_or(0);
+                let size = arguments.get(3).copied().unwrap_or(0) as u32;
+                if data == 0 {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                // `NodeIndex` is an input field of D3D12_FEATURE_DATA_ARCHITECTURE; unlike the
+                // other fields it must be preserved, not invented.
+                let mut node_index = [0_u8; 4];
+                if memory.read(data, &mut node_index).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                let node_index = u32::from_le_bytes(node_index);
+                let Some(info) = self
+                    .d3d12
+                    .info
+                    .clone()
+                    .or_else(|| self.d3d12.metal.as_ref().map(|metal| metal.info()))
+                else {
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                };
+                let (expected, values): (u32, [u32; 5]) = match feature {
+                    1 => (
+                        16,
+                        [node_index, 1, u32::from(info.unified_memory), u32::from(info.unified_memory), 0],
+                    ),
+                    16 => (
+                        20,
+                        [node_index, 1, u32::from(info.unified_memory), u32::from(info.unified_memory), 0],
+                    ),
+                    _ => {
+                        self.d3d12.note(function, E_INVALIDARG as u32);
+                        return Ok((E_INVALIDARG, GdkStatus::Success));
+                    }
+                };
+                if size != expected {
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
+                let mut bytes = [0_u8; 20];
+                for (offset, value) in values.into_iter().take((expected / 4) as usize).enumerate() {
+                    bytes[offset * 4..offset * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                }
+                if memory.write(data, &bytes[..expected as usize]).is_err() {
+                    return Ok((E_POINTER, GdkStatus::Success));
+                }
+                self.d3d12.note(function, 0);
+                Ok((0, GdkStatus::Success))
+            }
+            "D3D12CreateCommandQueue" => {
+                self.d3d12.note_unsupported(8, E_NOTIMPL as u32);
+                // This is a method result, not a host failure. Returning NotSupported here would
+                // abort the guest thread that called it; the title must receive E_NOTIMPL and get
+                // to report the next unsupported feature itself.
+                Ok((E_NOTIMPL, GdkStatus::Success))
+            }
+            "D3D12DeviceSlot49" => {
+                self.d3d12.note_unsupported(49, E_NOTIMPL as u32);
+                Ok((E_NOTIMPL, GdkStatus::Success))
+            }
+            _ => {
+                self.d3d12.note(function, E_NOTIMPL as u32);
+                Ok((E_NOTIMPL, GdkStatus::Success))
+            }
+        }
+    }
+
     fn dstorage_call(
         &mut self,
         memory: &mut dyn Memory,
@@ -4935,10 +5264,12 @@ pub fn resolve_export(module: &str, function: &str) -> Result<(), String> {
                 | "XMemVirtualFree"
                 | "XMemGetStats"
         ),
-        // A refusal is not an implementation. Only the virtual-memory policy call has real
-        // behavior; device creation and root-signature serialization remain unresolved so the
-        // loader cannot report them as bound and `startable()` cannot count them as ready.
-        "d3d12_xs" => function == "D3D12ConfigureVirtualMemoryX",
+        // Device creation and the virtual-memory policy have real handlers. Root-signature
+        // serialization remains unresolved: those exports are not bound to a refusal or a
+        // guessed object, so the loader cannot count them as ready.
+        "d3d12_xs" => {
+            function == "D3D12ConfigureVirtualMemoryX" || function == "D3D12XboxCreateDevice"
+        }
         // The verified export and its observed first vtable slot. Unknown factory slots are not
         // exports; they are vtable entries answered explicitly with E_NOTIMPL.
         "xcrdapi" => function == "DStorageGetFactory",
@@ -6402,7 +6733,7 @@ mod tests {
             .expect("call");
         assert_eq!(call.value, 0);
         assert!(matches!(call.status, GdkStatus::NotSupported(_)));
-        assert!(call.status.reason().unwrap().contains("Metal"));
+        assert!(call.status.reason().unwrap().contains("not implemented"));
         assert_eq!(gdk.unsupported(), 1);
         assert_eq!(gdk.calls().len(), 1);
         assert_eq!(gdk.calls()[0].module, "d3d12_xs");
@@ -6411,8 +6742,8 @@ mod tests {
     #[test]
     fn d3d12_binding_only_claims_the_implemented_policy_export() {
         assert!(resolve_export("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX").is_ok());
+        assert!(resolve_export("d3d12_xs.dll", "D3D12XboxCreateDevice").is_ok());
         for unimplemented in [
-            "D3D12XboxCreateDevice",
             "D3D12SerializeVersionedRootSignature",
             "D3D12CreateRootSignatureDeserializer",
         ] {
@@ -6423,9 +6754,13 @@ mod tests {
         }
 
         let mut gdk = gdk();
-        let mut image = Image::new(0x10, 0x4_0000);
+        let mut image = Image::new(0x400, 0x4_0000);
+        let explicit = gdk
+            .call(&mut image, "d3d12_xs", "D3D12XboxCreateDevice", &[0, 0, 0, 0])
+            .expect("device refusal");
+        assert_eq!(explicit.value, E_POINTER);
+        assert!(explicit.status.is_success());
         for function in [
-            "D3D12XboxCreateDevice",
             "D3D12SerializeVersionedRootSignature",
             "D3D12CreateRootSignatureDeserializer",
         ] {
@@ -7106,6 +7441,323 @@ mod tests {
                 .expect("addref after fresh create")
                 .value,
             2
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn d3d12_device_creation_returns_a_real_metal_backed_com_object() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping D3D12 device test: this Mac has no Metal device");
+            return;
+        };
+        let metal = Arc::new(metal);
+        let mut gdk = gdk();
+        gdk.set_metal_backend(Arc::clone(&metal));
+        let mut image = Image::new(0x400, 0x8_0000);
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+
+        let create = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100],
+            )
+            .expect("device creation");
+        assert_eq!(create.value, 0);
+        assert!(create.status.is_success());
+        let object = read_u64(&image, 0x100);
+        assert_ne!(object, 0);
+        let vtable = read_u64(&image, object);
+        assert_eq!(
+            read_u64(&image, vtable),
+            d3d12_token(0),
+            "slot 0 is QueryInterface"
+        );
+        assert_eq!(
+            read_u64(&image, vtable + 26 * 8),
+            d3d12_token(26),
+            "slot 26 is GetCustomHeapProperties"
+        );
+        let status = gdk.d3d12_status();
+        assert!(status.created);
+        assert_eq!(status.last_create_hresult, Some(0));
+        assert!(status.device.as_deref().is_some_and(|name| !name.is_empty()));
+
+        image
+            .write(0x140, &crate::d3d12::IID_IUNKNOWN)
+            .expect("iunknown");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12QueryInterface",
+                &[object, 0x140, 0x108]
+            )
+            .expect("query interface")
+            .value,
+            0
+        );
+        assert_eq!(read_u64(&image, 0x108), object);
+
+        image.write(0x140, &[0xff; 16]).expect("unsupported iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12QueryInterface",
+                &[object, 0x140, 0x108]
+            )
+            .expect("unsupported interface")
+            .value,
+            E_NOINTERFACE
+        );
+        assert_eq!(read_u64(&image, 0x108), 0, "failed query clears output");
+
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CheckFeatureSupport",
+                &[object, 1, 0x1A0, 12]
+            )
+            .expect("wrong feature size")
+            .value,
+            E_INVALIDARG
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CheckFeatureSupport",
+                &[object, 0x7fff, 0x1A0, 16]
+            )
+            .expect("unsupported feature")
+            .value,
+            E_INVALIDARG
+        );
+
+        image
+            .write(0x1A0, &7_u32.to_le_bytes())
+            .expect("architecture node");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CheckFeatureSupport",
+                &[object, 1, 0x1A0, 16]
+            )
+            .expect("architecture")
+            .value,
+            0
+        );
+        let node = u32::from_le_bytes(image.0[0x1A0..0x1A4].try_into().expect("node"));
+        assert_eq!(node, 7, "the input NodeIndex is preserved");
+        let uma = u32::from_le_bytes(image.0[0x1AC..0x1B0].try_into().expect("uma"));
+        assert_eq!(uma, 1, "Apple Silicon has unified memory");
+
+        image
+            .write(0x2A0, &3_u32.to_le_bytes())
+            .expect("architecture1 node");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CheckFeatureSupport",
+                &[object, 16, 0x2A0, 20]
+            )
+            .expect("architecture1")
+            .value,
+            0
+        );
+        let architecture1_node = u32::from_le_bytes(image.0[0x2A0..0x2A4].try_into().expect("node"));
+        assert_eq!(architecture1_node, 3);
+        let isolated_mmu = u32::from_le_bytes(image.0[0x2B0..0x2B4].try_into().expect("mmu"));
+        assert_eq!(isolated_mmu, 0);
+
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12GetCustomHeapProperties",
+                &[0x1C0, object, 1, 1]
+            )
+            .expect("custom heap")
+            .value,
+            0x1C0,
+            "the hidden return is the result storage"
+        );
+        let heap_type = u32::from_le_bytes(image.0[0x1C0..0x1C4].try_into().expect("heap type"));
+        assert_eq!(heap_type, 4, "D3D12_HEAP_TYPE_CUSTOM");
+
+        image
+            .write(0x1D0, &0xdead_beef_u64.to_le_bytes())
+            .expect("queue sentinel");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommandQueue",
+                &[object, 0x1E0, 0x1F0, 0x1D0]
+            )
+            .expect("unsupported queue")
+            .value,
+            E_NOTIMPL
+        );
+        assert_eq!(read_u64(&image, 0x1D0), 0xdead_beef, "no queue is fabricated");
+
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12AddRef", &[object])
+                .expect("addref")
+                .value,
+            3
+        );
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12Release", &[object])
+                .expect("release")
+                .value,
+            2
+        );
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12Release", &[object])
+                .expect("release")
+                .value,
+            1
+        );
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12Release", &[object])
+                .expect("final release")
+                .value,
+            0
+        );
+        assert!(gdk.d3d12.metal.is_none(), "the final release drops the backend");
+        assert!(gdk.d3d12_status().created_any);
+        assert!(!gdk.d3d12_status().created);
+
+        // The process-owned Part 1 backend is still alive (`metal` here), so a fresh create
+        // upgrades the weak reference and reuses the same guest object instead of a second one.
+        let recreate = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100],
+            )
+            .expect("recreate");
+        assert_eq!(recreate.value, 0);
+        assert_eq!(read_u64(&image, 0x100), object);
+        assert!(gdk.d3d12_status().created);
+    }
+
+    #[test]
+    fn d3d12_create_without_metal_is_a_structured_refusal() {
+        let mut gdk = gdk();
+        let mut image = Image::new(0x400, 0x8_0000);
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("device iid");
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        image
+            .write(0x100, &0xdead_beef_u64.to_le_bytes())
+            .expect("sentinel");
+        let create = gdk
+            .call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100],
+            )
+            .expect("creation");
+        assert_eq!(create.value, DXGI_ERROR_UNSUPPORTED);
+        assert_eq!(read_u64(&image, 0x100), 0, "failure publishes a null device");
+        assert_eq!(
+            gdk.d3d12_status().last_create_hresult,
+            Some(DXGI_ERROR_UNSUPPORTED as u32)
+        );
+
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0x1, 0x180, 0x120, 0x100]
+            )
+            .expect("invalid adapter")
+            .value,
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn d3d12_create_validates_guest_arguments_and_iids() {
+        let Ok(metal) = MetalBackend::initialize() else {
+            eprintln!("skipping D3D12 validation test: this Mac has no Metal device");
+            return;
+        };
+        let mut gdk = gdk();
+        gdk.set_metal_backend(Arc::new(metal));
+        let mut image = Image::new(0x400, 0x8_0000);
+        let mut parameters = [0_u8; crate::d3d12::CREATE_PARAMETERS_BYTES as usize];
+        parameters[0..4].copy_from_slice(&crate::d3d12::SDK_VERSION.to_le_bytes());
+        image.write(0x180, &parameters).expect("parameters");
+        image
+            .write(0x120, &[0xff; 16])
+            .expect("unsupported iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100]
+            )
+            .expect("unsupported iid")
+            .value,
+            E_NOINTERFACE
+        );
+        assert_eq!(read_u64(&image, 0x100), 0);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0]
+            )
+            .expect("null output")
+            .value,
+            E_POINTER
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0, 0x120, 0x100]
+            )
+            .expect("null parameters")
+            .value,
+            E_INVALIDARG
+        );
+        image
+            .write(0x120, &crate::d3d12::ID3D12_DEVICE11)
+            .expect("restore device iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12XboxCreateDevice",
+                &[0, 0x180, 0x120, 0x100]
+            )
+            .expect("valid after failures")
+            .value,
+            0
         );
     }
 

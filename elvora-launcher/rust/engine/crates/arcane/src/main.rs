@@ -20,6 +20,7 @@ use std::env;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -709,9 +710,9 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         arcane_xbox::clean(&image_path.display().to_string())
     );
 
-    // The real Metal device is created here, once, and kept alive for the duration of the start.
-    // D3D12.X objects are not created yet; this is the backend Part 2 will build on.
-    let metal = arcane_platform::gpu::MetalBackend::initialize();
+    // The real Metal device is created here, once, and retained by the D3D12.X device object when
+    // the title asks for one. There is never a second Metal device or GPU manager.
+    let metal = arcane_platform::gpu::MetalBackend::initialize().map(Arc::new);
     let metal_info = match &metal {
         Ok(backend) => {
             let info = backend.info();
@@ -730,10 +731,9 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             None
         }
     };
-    let _metal = metal;
-    let gfx_line = match &metal_info {
+    let mut gfx_line = match &metal_info {
         Some(info) => format!(
-            "H GFX: BLOCKED — Metal device \"{}\" initialized; D3D12.X device not implemented; 0 frame(s)",
+            "H GFX: BLOCKED — Metal device \"{}\" initialized; the guest did not reach D3D12XboxCreateDevice; 0 frame(s)",
             info.name
         ),
         None => "H GFX: BLOCKED — Metal device unavailable; 0 frame(s)".to_owned(),
@@ -779,6 +779,9 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     gdk.set_image_path(image_path.display().to_string());
     if let Some(root) = locate_package_root(&image_path) {
         gdk.set_game_root(root);
+    }
+    if let Ok(backend) = &metal {
+        gdk.set_metal_backend(Arc::clone(backend));
     }
     let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
     let entry = loaded.entry;
@@ -828,6 +831,46 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         Some(interpreter.execute(&mut loaded, entry))
     };
     let executed = interpreter.last_instructions();
+    let d3d12_status = dispatch
+        .gdk()
+        .lock()
+        .ok()
+        .map(|gdk| gdk.d3d12_status());
+    if let Some(status) = &d3d12_status {
+        let unsupported = if status.unsupported_slots.is_empty() {
+            "none".to_owned()
+        } else {
+            format!("{:?}", status.unsupported_slots)
+        };
+        gfx_line = match (status.create_calls, status.created, status.last_create_hresult) {
+            (0, _, _) => match &metal_info {
+                Some(info) => format!(
+                    "H GFX: BLOCKED — Metal device \"{}\" initialized; guest did not reach D3D12XboxCreateDevice; 0 frame(s)",
+                    info.name
+                ),
+                None => "H GFX: BLOCKED — Metal device unavailable; 0 frame(s)".to_owned(),
+            },
+            (_, true, Some(0)) => format!(
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}; command queues and a presented frame are not implemented",
+                status.create_calls,
+                status.object.unwrap_or(0),
+                status.device.as_deref().unwrap_or("unknown"),
+                status.last_method.as_deref().unwrap_or("none"),
+                status.last_method_hresult.unwrap_or(0)
+            ),
+            (_, false, Some(0)) if status.created_any => format!(
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}; no frame is presented",
+                status.create_calls,
+                status.last_method.as_deref().unwrap_or("none"),
+                status.last_method_hresult.unwrap_or(0)
+            ),
+            (_, _, Some(hresult)) => format!(
+                "H GFX: BLOCKED — D3D12XboxCreateDevice failed with hr=0x{hresult:08x} after {} call(s); no device object was published; 0 frame(s)",
+                status.create_calls
+            ),
+            _ => "H GFX: BLOCKED — D3D12.X device status is unavailable; 0 frame(s)".to_owned(),
+        };
+    }
     let mut stop_line = None;
     let (entry_state, start_state, detail) = match result {
         None => {
@@ -1445,7 +1488,7 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
         .filter(|symbol| symbol.status == arcane_xbox::imports::ImportStatus::Bound)
         .count();
     println!(
-        "H GFX: BLOCKED — {} d3d12_xs import(s), {d3d_bound} policy-only handler(s), {} unresolved; Metal device creation is available, D3D12.X is not wired",
+        "H GFX: BLOCKED — {} d3d12_xs import(s), {d3d_bound} bound device/policy handler(s), {} unresolved; this static command executes no guest code, so this does not report device creation",
         d3d_symbols.len(),
         d3d_symbols.len().saturating_sub(d3d_bound)
     );

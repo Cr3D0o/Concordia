@@ -17,6 +17,12 @@ public enum ArcanePlay {
     /// The first native-start milestone runs the real entry for this many guest instructions.
     public static let defaultStartInstructions = 10_000_000
 
+    /// Diagnostic-only budget for reaching GTA VI's D3D12.X device call through the app. The
+    /// normal Play path keeps `defaultStartInstructions`; only an explicit environment opt-in
+    /// runs this longer budget.
+    public static let diagnosticStartInstructions = 290_000_000
+    public static let diagnosticStartTimeout: TimeInterval = 300
+
     public struct Stage: Equatable, Sendable {
         public let code: String
         public let name: String

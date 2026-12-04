@@ -1112,6 +1112,18 @@ impl XboxDispatch {
                 probe: false,
             });
         }
+        // The D3D12.X device's guest vtable stores host tokens exactly like the GameInput and
+        // DirectStorage objects. Every slot is registered so an unsupported call reaches an
+        // explicit E_NOTIMPL handler instead of executing guest bytes or a fabricated pointer.
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::DEVICE_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "d3d12_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::d3d12_token(index),
+                probe: false,
+            });
+        }
         if let Ok(mut gdk) = self.gdk.lock() {
             gdk.set_dynamic_exports(dynamic_exports);
         }
@@ -2660,6 +2672,12 @@ pub fn argument_count(module: &str, function: &str) -> usize {
             return count;
         }
     }
+    #[cfg(target_os = "macos")]
+    if gdk::normalize_module(module) == "d3d12_xs" {
+        if let Some(count) = gdk::d3d12_argument_count(function) {
+            return count;
+        }
+    }
     if is_thread_export(module, function) {
         return match function {
             "CreateThread" => 6,
@@ -3697,7 +3715,7 @@ mod tests {
             .call_with_memory(0, &mut state, &mut memory)
             .unwrap_err();
         assert!(error.to_string().contains("not implemented"), "{error}");
-        assert!(error.to_string().contains("Metal"), "{error}");
+        assert!(error.to_string().contains("no fake device"), "{error}");
     }
 
     #[test]

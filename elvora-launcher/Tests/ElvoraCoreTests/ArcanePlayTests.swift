@@ -154,6 +154,28 @@ final class ArcanePlayTests: XCTestCase {
         }
     }
 
+    /// Opt-in integration test: the real Elvora `ArcanePlay` path, the release ARCANE engine and
+    /// the user's GTA VI image. It is skipped unless the caller explicitly asks for it because it
+    /// runs 290M guest instructions and reads a multi-gigabyte title.
+    func testGTAVIDeviceCreationThroughElvora() throws {
+        guard ProcessInfo.processInfo.environment["ELVORA_GTA_INTEGRATION"] == "1" else {
+            throw XCTSkip("set ELVORA_GTA_INTEGRATION=1 to run against the real GTA VI image")
+        }
+        let title = URL(fileURLWithPath: "/Volumes/T7 Shield/PS5/GTA6/game_scarlett_master.exe")
+        let engine = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("rust/target/release/arcane")
+        let report = try ArcanePlay.start(title: title, engine: engine,
+                                          instructions: ArcanePlay.diagnosticStartInstructions,
+                                          timeout: ArcanePlay.diagnosticStartTimeout)
+        XCTAssertEqual(report.stage("H")?.state, "PARTIAL")
+        XCTAssertTrue(report.stage("H")?.detail.contains("genuine Metal-backed D3D12.X device") == true)
+        XCTAssertTrue(report.output.contains("D3D12.X"))
+        XCTAssertEqual(report.stage("J")?.state, "BLOCKED")
+    }
+
     func testMissingEngineThrows() throws {
         let root = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }
