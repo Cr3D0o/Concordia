@@ -530,6 +530,7 @@ extension AppModel {
             PanelCategory(id: "power", title: TPow.text(.title), symbol: "battery.75percent", rows: powerRows(), group: groupSystem),
             PanelCategory(id: "shortcuts", title: TH.text(.shortcuts), symbol: "command", rows: shortcutRows(), group: groupSystem),
             PanelCategory(id: "engine", title: TE.text(.engineTitle), symbol: "gearshape.2", rows: engineRows(), group: groupSystem),
+            PanelCategory(id: "astrix", title: "ASTRIX Vision", symbol: "sparkles", rows: astrixVisionRows(), group: groupSystem),
             PanelCategory(id: "advanced", title: T.text(.advanced), symbol: "wrench.and.screwdriver", rows: advanced, group: groupSystem),
             PanelCategory(id: "about", title: T.text(.about), symbol: "info.circle", rows: about),
         ]

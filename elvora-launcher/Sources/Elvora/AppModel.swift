@@ -1,3 +1,4 @@
+import AstrixVision
 import ElvoraCore
 import ElvoraMediaServer
 import ElvoraOnline
@@ -779,6 +780,10 @@ final class AppModel: ObservableObject {
     private var exitWatch: DispatchSourceProcess?
     /// The Mac's power and the battery and heat profiles in force (PowerWatch.swift).
     let power = PowerWatch()
+    /// ASTRIX Vision is host-side frame generation. It is deliberately independent of ARCANE's
+    /// guest CPU and graphics backend, and it only runs from a real captured game window.
+    let astrixVision = AstrixVisionController()
+    private var astrixVisionSink: AnyCancellable?
 
     /// `vault` stands in for the file the secrets are kept in, in the tests.
     init(preferences: Preferences? = nil, vault: SecretVault? = nil) {
@@ -836,6 +841,9 @@ final class AppModel: ObservableObject {
         }
         apply()
         changeSink = objectWillChange.sink { [weak self] _ in MainActor.assumeIsolated { self?.changeCount &+= 1 } }
+        astrixVisionSink = astrixVision.objectWillChange.sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.objectWillChange.send() }
+        }
         startPowerWatch()
         if persists { loadEngines(); loadProfilePicture(); watchFullScreen(); watchLauncher() }
         if persists {

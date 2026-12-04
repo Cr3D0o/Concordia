@@ -28,6 +28,10 @@ let package = Package(
         .systemLibrary(name: "CArchive", path: "Sources/CArchive"),
         // Game folders, SELF unwrapping, patches and the conversion into a Mac bundle: no UI.
         .target(name: "ElvoraCore", dependencies: ["CAtrac9", "CArchive"], path: "Sources/ElvoraCore"),
+        // ASTRIX Vision: an independent, host-side Metal frame-generation engine. It consumes
+        // real captured frames and has no dependency on ARCANE's guest CPU or graphics backend.
+        .target(name: "AstrixVision", dependencies: ["ElvoraCore"], path: "Sources/AstrixVision",
+                linkerSettings: [.linkedFramework("Metal"), .linkedFramework("MetalKit"), .linkedFramework("ScreenCaptureKit")]),
         // Share play's audio device for WebRTC: the game's sound in, the received sound out.
         .target(name: "CShareAudio", dependencies: [.product(name: "WebRTC", package: "WebRTC")], path: "Sources/CShareAudio"),
         // Share play over WebRTC: the host's stream to each viewer and a viewer's side of it.
@@ -38,11 +42,14 @@ let package = Package(
         // Online play's game packets between players over WebRTC data channels.
         .target(name: "ElvoraOnline", dependencies: ["ElvoraCore", "CShareAudio", .product(name: "WebRTC", package: "WebRTC")], path: "Sources/ElvoraOnline"),
         // The PS5-style launcher.
-        .executableTarget(name: "Elvora", dependencies: ["ElvoraCore", "ElvoraSharePlay", "ElvoraOnline", "ElvoraMediaServer", .product(name: "WebRTC", package: "WebRTC")], path: "Sources/Elvora"),
+        .executableTarget(name: "Elvora", dependencies: ["ElvoraCore", "AstrixVision", "ElvoraSharePlay", "ElvoraOnline", "ElvoraMediaServer", .product(name: "WebRTC", package: "WebRTC")], path: "Sources/Elvora"),
         // The shared, versioned command surface used by both command-line entry points.
         .target(name: "ElvoraCLI", dependencies: ["ElvoraCore"], path: "Sources/ElvoraCLI"),
         // The public `elvora` command.
         .executableTarget(name: "ElvoraCommand", dependencies: ["ElvoraCLI"], path: "Sources/ElvoraCommand"),
+        // A reproducible live-window probe for ASTRIX Vision, with measured counters and
+        // source/generated frame exports. It uses the same target as the launcher.
+        .executableTarget(name: "AstrixVisionProbe", dependencies: ["AstrixVision"], path: "Sources/AstrixVisionProbe"),
         // The same pipeline from the command line, for scripted checks. Its older commands stay.
         .executableTarget(name: "elvora-tool", dependencies: ["ElvoraCore", "ElvoraCLI"], path: "Sources/elvora-tool"),
         // Unit tests of the core, run with `swift test`.
@@ -55,6 +62,8 @@ let package = Package(
         .testTarget(name: "ElvoraOnlineTests", dependencies: ["ElvoraOnline"], path: "Tests/ElvoraOnlineTests"),
         // The launcher's English texts against l10n/en.json.
         .testTarget(name: "ElvoraTests", dependencies: ["Elvora"], path: "Tests/ElvoraTests"),
+        // ASTRIX Vision's Metal correctness and bounded-memory checks.
+        .testTarget(name: "AstrixVisionTests", dependencies: ["AstrixVision"], path: "Tests/AstrixVisionTests"),
         // The command surface: parsing, schema matching and JSON-safe encoding (no GUI needed).
         .testTarget(name: "ElvoraCLITests", dependencies: ["ElvoraCLI", "ElvoraCore"], path: "Tests/ElvoraCLITests"),
     ]
