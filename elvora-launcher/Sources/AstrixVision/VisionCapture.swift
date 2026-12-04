@@ -28,9 +28,11 @@ public final class VisionCapture: NSObject, VisionFrameSource, SCStreamOutput, S
 
     private let quality: VisionQuality
     private let queue = DispatchQueue(label: "org.elvora.astrix-vision.capture", qos: .userInitiated)
-    private var stream: SCStream?
+    let lifecycle = VisionCaptureLifecycle()
     private var output: Output?
-    private var running = false
+    /// Serializes state publication with teardown so a running callback cannot be delivered after
+    /// stop has cleared the handler.
+    private let stateLock = NSLock()
     private var stateHandler: (@Sendable (VisionState, String) -> Void)?
 
     public init(quality: VisionQuality) {
@@ -39,113 +41,181 @@ public final class VisionCapture: NSObject, VisionFrameSource, SCStreamOutput, S
     }
 
     public func start() async throws {
-        guard !running else { return }
+        guard let token = lifecycle.begin() else { return }
 
+        stateLock.lock()
+        if lifecycle.isCurrent(token) { stateHandler = onState }
+        stateLock.unlock()
+        publishStateIfCurrent(token, .starting, "Checking Screen Recording permission…")
+
+        do {
+            // Asking only when the permission is absent avoids a prompt on every toggle.
+            let permitted = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+            guard permitted else { throw VisionSourceError.permissionDenied }
+
+            let content: SCShareableContent
+            do {
+                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            } catch {
+                throw VisionSourceError.capture(error.localizedDescription)
+            }
+            guard lifecycle.isCurrent(token) else { throw CancellationError() }
+
+            guard let window = Self.pickWindow(in: content),
+                  let app = window.owningApplication else {
+                throw VisionSourceError.noWindow
+            }
+            guard let display = content.displays.first(where: { $0.frame.intersects(window.frame) }) ?? content.displays.first else {
+                throw VisionSourceError.noWindow
+            }
+            guard lifecycle.isCurrent(token) else { throw CancellationError() }
+
+            // Capture the game's application through the display filter, not a window-only filter:
+            // window-only capture can be throttled when the Metal preview covers the game. The
+            // sourceRect crops the game area and the filter excludes this process's preview.
+            let area = GameWindowArea.capture(window: window.frame, display: display.frame, titleBar: Self.titleBar)
+            let filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
+            let size = GameWindowArea.outputSize(
+                area: area.size,
+                scale: CGFloat(filter.pointPixelScale),
+                maxWidth: quality.maxWidth,
+                maxHeight: quality.maxHeight
+            )
+
+            let configuration = SCStreamConfiguration()
+            configuration.sourceRect = area
+            configuration.width = size.width
+            configuration.height = size.height
+            configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+            configuration.pixelFormat = kCVPixelFormatType_32BGRA
+            configuration.colorSpaceName = CGColorSpace.sRGB
+            configuration.queueDepth = 3
+            configuration.showsCursor = false
+            configuration.capturesAudio = false
+
+            let output = Output(onFrame: onFrame, onState: onState)
+            let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+            guard lifecycle.isCurrent(token) else {
+                output.cancel()
+                throw CancellationError()
+            }
+
+            do {
+                try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
+            } catch {
+                output.cancel()
+                let wrapped = VisionSourceError.capture(error.localizedDescription)
+                publishStateIfCurrent(token, .failed(wrapped.localizedDescription), "")
+                _ = lifecycle.cancel(token)
+                throw wrapped
+            }
+
+            let owner = window.owningApplication?.applicationName ?? "unknown process"
+            let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let description = title.isEmpty ? owner : "\(owner) — \(title)"
+            let capturedArea = CGRect(x: display.frame.minX + area.minX,
+                                      y: display.frame.minY + area.minY,
+                                      width: area.width, height: area.height)
+            _ = try await startPrepared(token: token, stream: stream, output: output,
+                                        description: description, area: capturedArea,
+                                        displayFrame: display.frame,
+                                        displayID: display.displayID,
+                                        size: CGSize(width: size.width, height: size.height))
+        } catch is CancellationError {
+            // A cancelled task has no stream to publish. A concurrent stop already invalidated
+            // the token; this also releases a token cancelled for another reason.
+            _ = lifecycle.cancel(token)
+            return
+        } catch let error as VisionSourceError {
+            switch error {
+            case .noWindow:
+                publishStateIfCurrent(token, .noSource(error.localizedDescription), "")
+            default:
+                publishStateIfCurrent(token, .failed(error.localizedDescription), "")
+            }
+            _ = lifecycle.cancel(token)
+            throw error
+        } catch {
+            let wrapped = VisionSourceError.capture(error.localizedDescription)
+            publishStateIfCurrent(token, .failed(wrapped.localizedDescription), "")
+            _ = lifecycle.cancel(token)
+            throw wrapped
+        }
+    }
+
+    /// The shared post-preparation start path. Production calls it after it has found the real
+    /// window and built the stream; the regression test calls it with a gated stream. Keeping
+    /// the lifecycle and commit here means the test exercises the same ordering as the app.
+    func startPrepared(token: UInt64,
+                       stream: any VisionCaptureStream,
+                       output: Output,
+                       description: String,
+                       area: CGRect,
+                       displayFrame: CGRect,
+                       displayID: CGDirectDisplayID,
+                       size: CGSize) async throws -> Bool {
         let state = onState
-        stateHandler = state
-        state?(.starting, "Checking Screen Recording permission…")
-
-        // Asking only when the permission is absent avoids a prompt on every toggle.
-        let permitted = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
-        guard permitted else {
-            let error = VisionSourceError.permissionDenied
-            state?(.failed(error.localizedDescription), "")
-            throw error
-        }
-
-        let content: SCShareableContent
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let didStart = try await lifecycle.start(stream, token: token,
+                                                     cancelOutput: { output.cancel() })
+            guard didStart else { return false }
+
+            let committed = lifecycle.commitIfRunning(token) {
+                self.output = output
+                self.sourceArea = area
+                self.sourceDisplayFrame = displayFrame
+                self.sourceDisplayID = displayID
+                self.sourceDescription = description
+            }
+            guard committed else {
+                output.cancel()
+                return false
+            }
+            publishStateIfCurrent(token, .running,
+                                  "\(description) · \(Int(size.width))×\(Int(size.height)) source",
+                                  handler: state)
+            return true
         } catch {
             let wrapped = VisionSourceError.capture(error.localizedDescription)
-            state?(.failed(wrapped.localizedDescription), "")
+            publishStateIfCurrent(token, .failed(wrapped.localizedDescription), "", handler: state)
+            _ = lifecycle.cancel(token)
             throw wrapped
         }
-
-        guard let window = Self.pickWindow(in: content),
-              let app = window.owningApplication else {
-            let error = VisionSourceError.noWindow
-            state?(.noSource(error.localizedDescription), "")
-            throw error
-        }
-        guard let display = content.displays.first(where: { $0.frame.intersects(window.frame) }) ?? content.displays.first else {
-            let error = VisionSourceError.noWindow
-            state?(.noSource(error.localizedDescription), "")
-            throw error
-        }
-
-        // Capture the game's application through the display filter, not a window-only filter:
-        // window-only capture can be throttled when the Metal preview covers the game. The
-        // sourceRect crops the game area and the filter excludes this process's preview.
-        let area = GameWindowArea.capture(window: window.frame, display: display.frame, titleBar: Self.titleBar)
-        let filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
-        let size = GameWindowArea.outputSize(
-            area: area.size,
-            scale: CGFloat(filter.pointPixelScale),
-            maxWidth: quality.maxWidth,
-            maxHeight: quality.maxHeight
-        )
-
-        let configuration = SCStreamConfiguration()
-        configuration.sourceRect = area
-        configuration.width = size.width
-        configuration.height = size.height
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-        configuration.pixelFormat = kCVPixelFormatType_32BGRA
-        configuration.colorSpaceName = CGColorSpace.sRGB
-        configuration.queueDepth = 3
-        configuration.showsCursor = false
-        configuration.capturesAudio = false
-
-        let output = Output(onFrame: onFrame, onState: state)
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        do {
-            try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
-            try await stream.startCapture()
-        } catch {
-            let wrapped = VisionSourceError.capture(error.localizedDescription)
-            state?(.failed(wrapped.localizedDescription), "")
-            throw wrapped
-        }
-
-        self.stream = stream
-        self.output = output
-        sourceArea = CGRect(x: display.frame.minX + area.minX,
-                            y: display.frame.minY + area.minY,
-                            width: area.width, height: area.height)
-        sourceDisplayFrame = display.frame
-        sourceDisplayID = display.displayID
-        let owner = window.owningApplication?.applicationName ?? "unknown process"
-        let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        sourceDescription = title.isEmpty ? owner : "\(owner) — \(title)"
-        running = true
-        state?(.running, "\(sourceDescription) · \(size.width)×\(size.height) source")
     }
 
     public func stop() {
-        let stream = self.stream
-        self.stream = nil
+        stateLock.lock()
+        _ = lifecycle.stop()
         output?.cancel()
-        self.output = nil
-        running = false
-        sourceDescription = "No source"
-        sourceArea = nil
-        sourceDisplayFrame = nil
-        sourceDisplayID = nil
+        output = nil
+        clearSourceState()
         // Drop the callbacks before the asynchronous stopCapture. A late sample or failure from
         // this stream must not reach a new run.
         stateHandler = nil
         onFrame = nil
         onState = nil
-        guard let stream else { return }
-        Task {
-            try? await stream.stopCapture()
-        }
+        stateLock.unlock()
     }
 
     deinit {
-        // `deinit` cannot await; hand the stream to a detached cleanup task.
-        if let stream { Task { try? await stream.stopCapture() } }
+        // `deinit` cannot await; the lifecycle hands the stream to its detached cleanup task.
+        _ = lifecycle.stop()
+        output?.cancel()
+    }
+
+    private func publishStateIfCurrent(_ token: UInt64, _ state: VisionState, _ detail: String,
+                                       handler: (@Sendable (VisionState, String) -> Void)? = nil) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard lifecycle.isCurrent(token), let handler = handler ?? stateHandler else { return }
+        handler(state, detail)
+    }
+
+    private func clearSourceState() {
+        sourceDescription = "No source"
+        sourceArea = nil
+        sourceDisplayFrame = nil
+        sourceDisplayID = nil
     }
 
     /// A titled window's title bar height in points, as the existing clip recorder computes it.
@@ -182,18 +252,21 @@ public final class VisionCapture: NSObject, VisionFrameSource, SCStreamOutput, S
     // MARK: - SCStreamDelegate
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        guard self.stream === stream else { return }
-        self.stream = nil
+        stateLock.lock()
+        guard lifecycle.isCurrentStream(stream) else {
+            stateLock.unlock()
+            return
+        }
+        _ = lifecycle.stop()
         output?.cancel()
         output = nil
-        running = false
-        sourceDescription = "No source"
-        sourceArea = nil
-        sourceDisplayFrame = nil
-        sourceDisplayID = nil
+        clearSourceState()
         let handler = stateHandler
         stateHandler = nil
+        onFrame = nil
+        onState = nil
         handler?(.failed(error.localizedDescription), "")
+        stateLock.unlock()
     }
 
     /// A bounded 32×18 luma comparison. Internal rather than private so the transition
@@ -226,7 +299,7 @@ public final class VisionCapture: NSObject, VisionFrameSource, SCStreamOutput, S
 
     /// Receives complete screen frames on the capture queue, keeps their PTS and sequence, and
     /// flags a genuine scene cut from a 32×18 luma sample.
-    private final class Output: NSObject, SCStreamOutput, @unchecked Sendable {
+    final class Output: NSObject, SCStreamOutput, @unchecked Sendable {
         private let onFrame: (@Sendable (VisionFrame) -> Void)?
         private let onState: (@Sendable (VisionState, String) -> Void)?
         private var sequence: UInt64 = 0
@@ -244,6 +317,12 @@ public final class VisionCapture: NSObject, VisionFrameSource, SCStreamOutput, S
             activeLock.lock()
             active = false
             activeLock.unlock()
+        }
+
+        var isActive: Bool {
+            activeLock.lock()
+            defer { activeLock.unlock() }
+            return active
         }
 
         func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer,
