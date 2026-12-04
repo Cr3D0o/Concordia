@@ -24,7 +24,7 @@ body:
     attributes:
       label: Elvora version
       description: From the app's About screen or the release tag.
-      placeholder: "0.1.5"
+      placeholder: "0.2.0"
     validations:
       required: true
   - type: input

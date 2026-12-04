@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes are made on the latest release (`0.1.x`). Older builds are not maintained.
+Security fixes are made on the latest release (`0.2.x`). Older builds are not maintained.
 
 ## Reporting a vulnerability
 
