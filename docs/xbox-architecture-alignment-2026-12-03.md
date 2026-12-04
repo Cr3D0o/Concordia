@@ -162,7 +162,9 @@ conditions holds today. This decision is recorded, not assumed.
 The native-execution decision above still governs ARCANE: no VIctory code is linked, no Wine is
 used for ARCANE's loader/CPU, and the Metal/D3D12 device remains unfinished. The user then asked for
 an actual playable path, accepting the Wine/VIctory branch if native rendering was out of scope. The
-launcher now offers exactly that as a separately labelled action, `Play via VIctory (Wine)`.
+launcher briefly offered that as a separately labelled action, `Play via VIctory (Wine)`. On
+2026-12-04 the Xbox action moved to ARCANE's read-only `xbox-stages` gate; this addendum records
+the earlier decision, not the current Play path.
 
 It starts the user's `/Users/kanishk/Documents/VIctory-macOS/tools/macos/victory.sh` (or the vendored
 checkout) as a child process; it does not bundle VIctory into `Elvora.app`, does not link it, and

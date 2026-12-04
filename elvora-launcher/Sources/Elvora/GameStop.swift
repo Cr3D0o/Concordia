@@ -27,11 +27,10 @@ extension AppModel {
     /// (closeGameOnQuit) and a call is left, three seconds at most. ChildProcesses ends the rest
     /// once they are done, as the app terminates.
     func quitSteps() -> [Task<Void, Never>] {
-        var steps = [closeGameOnQuit(), leaveTogetherOnQuit().map { QuitWait.bounded($0) }].compactMap { $0 }
-        if let victory = stopVictoryOnQuit() {
-            steps.append(QuitWait.bounded(victory))
-        }
-        return steps
+        // The native check is read-only, but it must not outlive the launcher. Cancelling the run
+        // terminates `xbox-stages`; cancelling the task only stops the wait.
+        cancelArcaneInspection()
+        return [closeGameOnQuit(), leaveTogetherOnQuit().map { QuitWait.bounded($0) }].compactMap { $0 }
     }
 
     /// The launcher is quitting: the game playing is asked to close exactly as Close Game does,

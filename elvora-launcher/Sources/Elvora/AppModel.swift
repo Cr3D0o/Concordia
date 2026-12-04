@@ -209,19 +209,23 @@ struct XboxReportState: Equatable {
     var isReading: Bool { text == nil && failure == nil }
 }
 
-/// A live VIctory/Wine run: the runtime's own markers, the log, and whether it is still alive.
-struct XboxVictoryState: Equatable {
+/// One ARCANE inspection of an Xbox title: the native stages it reported, or why it could not.
+struct XboxArcaneState: Equatable {
     let gameID: String
     var status: String
-    let log: URL
-    var running: Bool
-    var tail: [String] = []
-    var crashLog: URL?
+    var output: String?
+    var isInspecting: Bool
 }
 
 /// What the detached preflight came back with; an error's words cross the actor boundary, not the error.
 private enum XboxPreflightOutcome: Sendable {
     case report(String)
+    case failure(String)
+}
+
+/// What an ARCANE inspection came back with; the report is Sendable, and a failure crosses as words.
+private enum XboxArcaneOutcome: Sendable {
+    case report(ArcanePlay.Report)
     case failure(String)
 }
 
@@ -616,18 +620,15 @@ final class AppModel: ObservableObject {
     @Published var toast: Toast?
     /// The Xbox title's preflight report, while its panel is open.
     @Published var xboxReport: XboxReportState?
-    /// Why the last Wine/VIctory launch did not start, shown in that panel.
+    /// Why the last ARCANE inspection could not start the title, shown in that panel.
     @Published var xboxPlayFailure: String?
     var xboxPlayFailureGameID: String?
     private var xboxReportTask: Task<Void, Never>?
     private var xboxReportRun: XboxPreflight.Run?
-    /// The separate VIctory/Wine run, while it runs. It is not an Elvora game process.
-    @Published var xboxVictory: XboxVictoryState?
-    /// The complete installation/game checklist for the selected Xbox title.
-    @Published var xboxVictoryReadiness: VictoryPlay.Readiness?
-    private var xboxVictoryReadinessGameID: String?
-    private var xboxVictorySession: VictoryPlay.Session?
-    private var xboxVictoryTask: Task<Void, Never>?
+    /// The ARCANE inspection of the selected Xbox title, while its panel is open.
+    @Published var xboxArcane: XboxArcaneState?
+    private var xboxArcaneTask: Task<Void, Never>?
+    private var xboxArcaneRun: ArcanePlay.Run?
     /// Settings → Steam (SteamPanel.swift).
     @Published var steam = SteamState()
     /// How this launch came from Steam (set before the app starts, from the arguments).
@@ -2560,7 +2561,7 @@ final class AppModel: ObservableObject {
         // The rebuild of a copy that is still there failed: try again, or play it as it is.
         case .failed where installedRecords[game.id] != nil: open(.updateChoice)
         case .locked, .failed: unlock(game)
-        case .xbox: xboxVictoryIsRunning(game) ? stopVictory() : playViaVictory(game)
+        case .xbox: playViaArcane(game)
         case .installing where isPreparing(game): promotePreparation(game)
         // An unlock asked for stops without being lost: Pause, then Resume (the small Cancel
         // button beside it drops it); while it is being cancelled, nothing to press.
@@ -4024,195 +4025,91 @@ final class AppModel: ObservableObject {
 
     // MARK: Xbox preflight
 
-    /// Starts an Xbox title through VIctory under Wine, the one play path this build has. The
-    /// title does not run on the Elvora engine, and the action says so. A missing prerequisite
-    /// opens the read-only panel, where the same reason and the preflight are shown.
-    /// Whether the live VIctory run belongs to this title, so another Xbox tile never shows
-    /// Stop for, or stops, a run it did not start.
-    func xboxVictoryIsRunning(_ game: Game) -> Bool {
-        guard let session = xboxVictorySession, let image = game.xbox else { return false }
-        return session.plan.game.resolvingSymlinksInPath().standardizedFileURL
-            == image.path.resolvingSymlinksInPath().standardizedFileURL
-    }
-
-    /// Recomputes the checklist without starting anything. Called when the panel opens and by
-    /// the explicit Recheck row after setup or after the user stages/installs something.
-    func refreshVictoryReadiness(_ game: Game) {
+    /// Inspects an Xbox title with the bundled ARCANE engine. The Xbox action runs the read-only
+    /// native capability check; it never starts a game, stages game files, or falls back to VIctory.
+    func playViaArcane(_ game: Game) {
         guard let image = game.xbox else {
-            xboxVictoryReadiness = nil
-            xboxVictoryReadinessGameID = nil
-            return
-        }
-        xboxVictoryReadiness = VictoryPlay.readiness(executable: image.path)
-        xboxVictoryReadinessGameID = game.id
-    }
-
-    /// The checklist only for the game it was computed for; selecting another tile must not show
-    /// the previous title's readiness.
-    func victoryReadiness(for game: Game) -> VictoryPlay.Readiness? {
-        guard xboxVictoryReadinessGameID == game.id else { return nil }
-        return xboxVictoryReadiness
-    }
-
-    func recheckVictory(_ game: Game) {
-        refreshVictoryReadiness(game)
-        let ready = xboxVictoryReadiness?.isReady == true
-        show(ready ? T.text(.xboxVictoryReady) : T.text(.xboxVictoryNotReady),
-             symbol: ready ? "checkmark.seal" : "exclamationmark.triangle.fill")
-    }
-
-    func stageVictoryGame(_ game: Game) {
-        guard let image = game.xbox else { return }
-        do {
-            _ = try VictoryPlay.stageGameFiles(for: image.path)
-            refreshVictoryReadiness(game)
-            show(T.text(.xboxVictoryStaged), symbol: "link")
-        } catch {
-            xboxPlayFailure = (error as? VictoryPlay.Failure)?.message ?? error.localizedDescription
+            xboxPlayFailure = "The image has no readable executable for ARCANE to inspect."
             xboxPlayFailureGameID = game.id
-            show(T.text(.xboxVictoryFailed), symbol: "exclamationmark.triangle.fill")
-            openXboxReport(game)
-        }
-    }
-
-    func playViaVictory(_ game: Game) {
-        if xboxVictorySession != nil {
-            show(T.text(.xboxVictoryAlreadyRunning), symbol: "exclamationmark.triangle.fill")
+            show(T.text(.xboxArcaneFailed), symbol: "exclamationmark.triangle.fill")
             openXboxReport(game)
             return
         }
-        guard let image = game.xbox else {
-            xboxPlayFailure = VictoryPlay.Failure("The Xbox title cannot be read",
-                                                  "The image has no readable executable for VIctory to start.").message
-            xboxPlayFailureGameID = game.id
-            show(T.text(.xboxVictoryFailed), symbol: "exclamationmark.triangle.fill")
-            openXboxReport(game)
-            return
-        }
-        do {
-            // A nested dump is exposed through the APFS symlink stage; the original dump is never
-            // copied or modified. A flat layout is used as-is.
-            let launch = try VictoryPlay.stageGameFiles(for: image.path)
-            let readiness = VictoryPlay.readiness(executable: launch)
-            xboxVictoryReadiness = readiness
-            xboxVictoryReadinessGameID = game.id
-            guard readiness.isReady else {
-                xboxPlayFailure = readiness.summary
-                xboxPlayFailureGameID = game.id
-                show(T.text(.xboxVictoryNotReady), symbol: "exclamationmark.triangle.fill")
-                openXboxReport(game)
-                return
-            }
-            let plan = try VictoryPlay.plan(executable: launch)
-            let session = try VictoryPlay.start(plan)
-            xboxPlayFailure = nil
-            xboxPlayFailureGameID = nil
-            xboxVictorySession = session
-            xboxVictory = XboxVictoryState(gameID: game.id, status: T.text(.xboxVictoryStarting),
-                                           log: plan.log, running: true)
-            if overlay == .xboxReport { closeOverlay() }
-            show(T.text(.xboxVictoryStarted), symbol: "play.rectangle")
-            monitorVictory(session, game: game)
-        } catch {
-            let failure = error as? VictoryPlay.Failure
-            xboxPlayFailure = failure?.message ?? error.localizedDescription
-            xboxPlayFailureGameID = game.id
-            show(failure?.title ?? T.text(.xboxVictoryFailed), symbol: "exclamationmark.triangle.fill")
-            openXboxReport(game)
-        }
-    }
-
-    /// Reads what the runtime wrote once a second; on exit, keeps the last lines and the crash
-    /// log, and turns a nonzero status into the panel's failure message.
-    private func monitorVictory(_ session: VictoryPlay.Session, game: Game) {
-        xboxVictoryTask?.cancel()
-        xboxVictoryTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self, self.xboxVictorySession?.plan == session.plan else { return }
-                let status = VictoryPlay.status(for: session)
-                self.xboxVictory?.status = status.summary
-                self.xboxVictory?.tail = status.tail
-                if !session.process.isRunning {
-                    let code = session.process.terminationStatus
-                    self.xboxVictory?.running = false
-                    self.xboxVictory?.crashLog = VictoryPlay.crashLog(prefix: session.plan.environment["WINEPREFIX"]
-                        .map(URL.init(fileURLWithPath:)) ?? session.plan.root.appendingPathComponent("target/wineprefix-play"))
-                    self.xboxVictorySession = nil
-                    if code == 0 {
-                        self.show(T.text(.xboxVictoryEnded), symbol: "checkmark.circle")
-                    } else {
-                        let crash = self.xboxVictory?.crashLog.map { "\nCrash log: \($0.path)" } ?? ""
-                        let tail = status.tail.suffix(40).joined(separator: "\n")
-                        self.xboxPlayFailure = T.format(.xboxVictoryExited, Int(code))
-                            + " " + T.text(.xboxVictoryLogTail) + ":\n" + tail + crash
-                        self.xboxPlayFailureGameID = game.id
-                        self.show(T.format(.xboxVictoryExited, Int(code)), symbol: "exclamationmark.triangle.fill")
-                        self.openXboxReport(game)
-                    }
-                    return
+        let id = game.id
+        // A second press while the same title is being read must not start a second engine.
+        guard xboxArcane?.isInspecting != true || xboxArcane?.gameID != id else { return }
+        let title = image.path
+        xboxArcaneTask?.cancel()
+        xboxArcaneRun?.cancel()
+        let run = ArcanePlay.Run()
+        xboxArcaneRun = run
+        xboxArcane = XboxArcaneState(gameID: id, status: T.text(.xboxArcaneChecking),
+                                     output: nil, isInspecting: true)
+        xboxPlayFailure = nil
+        xboxPlayFailureGameID = nil
+        xboxArcaneTask = Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) { () -> XboxArcaneOutcome in
+                do {
+                    return .report(try ArcanePlay.inspect(title: title, run: run))
+                } catch {
+                    let message = (error as? ArcanePlay.Failure)?.message ?? error.localizedDescription
+                    return .failure(message)
                 }
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
-    }
-
-    /// The explicit setup path: a button opens the checkout's own setup.sh in Terminal, so the
-    /// one-hour build is visible and is never run silently by the launcher.
-    func openVictorySetup() {
-        guard let script = VictoryPlay.setupScript() else {
-            show(T.text(.xboxVictoryFailed), symbol: "exclamationmark.triangle.fill")
-            return
-        }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", "Terminal", script.path]
-        do {
-            try process.run()
-        } catch {
-            show(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
-        }
-    }
-
-    /// A quit-time graceful stop for the separate VIctory process, if one is live.
-    func stopVictoryOnQuit() -> Task<Void, Never>? {
-        guard let session = xboxVictorySession else { return nil }
-        return Task.detached { _ = VictoryPlay.stop(session, timeout: 8) }
-    }
-
-    /// Ends the run through `VICTORY_QUIT_FILE`; the forced `wineserver -k` is only the fallback.
-    func stopVictory() {
-        guard let session = xboxVictorySession else { return }
-        xboxVictoryTask?.cancel()
-        xboxVictory?.status = T.text(.xboxVictoryStopping)
-        Task.detached { [weak self] in
-            let outcome = VictoryPlay.stop(session)
-            await MainActor.run {
-                guard let self else { return }
-                if outcome.exited {
-                    self.xboxVictorySession = nil
-                    self.xboxVictory?.running = false
-                    let message = !outcome.quitWritten ? T.text(.xboxVictoryQuitFailed)
-                        : outcome.forced ? T.text(.xboxVictoryForcedStop) : T.text(.xboxVictoryStopped)
-                    self.xboxVictory?.status = message
-                    self.show(message, symbol: outcome.forced || !outcome.quitWritten
-                              ? "exclamationmark.triangle.fill" : "stop.circle")
+            }.value
+            guard !Task.isCancelled, let self, self.xboxArcane?.gameID == id,
+                  self.xboxArcaneRun === run else { return }
+            self.xboxArcaneRun = nil
+            switch outcome {
+            case .report(let report):
+                self.xboxArcane = XboxArcaneState(gameID: id, status: report.summary,
+                                                 output: report.output, isInspecting: false)
+                if report.isPlayable {
+                    self.xboxPlayFailure = nil
+                    self.xboxPlayFailureGameID = nil
+                    self.show(T.text(.xboxArcaneReady), symbol: "checkmark.seal")
                 } else {
-                    // The old run still owns the lock: keep the session and the Stop row, so a
-                    // second Play cannot start and run wineserver -k against it.
-                    self.xboxVictory?.running = true
-                    self.xboxVictory?.status = T.text(.xboxVictoryStopFailed)
-                    self.show(T.text(.xboxVictoryStopFailed), symbol: "exclamationmark.triangle.fill")
-                    if let game = self.games.first(where: { $0.id == self.xboxVictory?.gameID }) {
-                        self.monitorVictory(session, game: game)
-                    }
+                    self.xboxPlayFailure = report.summary
+                    self.xboxPlayFailureGameID = id
+                    self.show(T.text(.xboxArcaneBlocked), symbol: "exclamationmark.triangle.fill")
+                    self.openXboxReport(game)
                 }
+            case .failure(let message):
+                self.xboxArcane = XboxArcaneState(gameID: id, status: message,
+                                                 output: nil, isInspecting: false)
+                self.xboxPlayFailure = message
+                self.xboxPlayFailureGameID = id
+                self.show(T.text(.xboxArcaneFailed), symbol: "exclamationmark.triangle.fill")
+                self.openXboxReport(game)
             }
         }
+    }
+
+    func recheckArcane(_ game: Game) {
+        playViaArcane(game)
+    }
+
+    /// Stops the read-only check, including its `xbox-stages` child, when the launcher quits.
+    func cancelArcaneInspection() {
+        xboxArcaneRun?.cancel()
+        xboxArcaneRun = nil
+        xboxArcaneTask?.cancel()
+        xboxArcaneTask = nil
+    }
+
+    /// Stops the visible check and leaves a result the panel can show, rather than an endless
+    /// "Checking…" row after the child is gone.
+    func cancelArcane(_ game: Game) {
+        guard xboxArcane?.gameID == game.id else { return }
+        cancelArcaneInspection()
+        xboxArcane = XboxArcaneState(gameID: game.id, status: T.text(.xboxArcaneCancelled),
+                                     output: nil, isInspecting: false)
+        xboxPlayFailure = T.text(.xboxArcaneCancelled)
+        xboxPlayFailureGameID = game.id
+        show(T.text(.xboxArcaneCancelled), symbol: "stop.circle")
     }
 
     /// Opens an Xbox title's panel and runs the preflight built into the app on it.
     func openXboxReport(_ game: Game) {
-        refreshVictoryReadiness(game)
         xboxReport = XboxReportState(gameID: game.id)
         open(.xboxReport)
         readXboxReport(game)

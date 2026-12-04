@@ -131,8 +131,8 @@ final class DesktopParityTests: XCTestCase {
         model.selected = 0
         model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
         let rows = model.xboxReportRows()
-        XCTAssertEqual(rows.map(\.id), ["xbox-victory", "xbox-report", "xbox-retry", "xbox-copy", "xbox-victory-setup"])
-        XCTAssertEqual(rows.first?.title, T.text(.xboxPlayVictory))
+        XCTAssertEqual(rows.map(\.id), ["xbox-arcane", "xbox-report", "xbox-retry", "xbox-copy"])
+        XCTAssertEqual(rows.first?.title, T.text(.xboxCheckArcane))
         XCTAssertEqual(rows[1].title, T.text(.xboxTitle))
         XCTAssertTrue(try XCTUnwrap(rows[1].detail).hasPrefix(T.text(.xboxNotSupported)))
         guard case .action = rows[0].kind else { return XCTFail("Play is an action") }
@@ -140,18 +140,39 @@ final class DesktopParityTests: XCTestCase {
         guard case .action = rows[3].kind else { return XCTFail("Copy is an action") }
     }
 
-    func testTheXboxPanelOffersStopAndTheLogWhileVictoryRuns() throws {
+    func testTheXboxPanelShowsTheArcaneBlocker() throws {
         let model = try LauncherFixture.model()
         let game = try XCTUnwrap(model.games.first)
         model.selected = 0
         model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
-        model.xboxVictory = XboxVictoryState(gameID: game.id, status: "build Series 1.0.2.1 · series-s",
-                                             log: URL(fileURLWithPath: "/tmp/victory.log"), running: true)
+        model.xboxArcane = XboxArcaneState(gameID: game.id,
+                                           status: "ARCANE cannot start this title yet.",
+                                           output: "F ENTRY: BLOCKED — unresolved=507\nH GFX: BLOCKED — no device\nJ RENDER: BLOCKED",
+                                           isInspecting: false)
         let rows = model.xboxReportRows()
-        XCTAssertEqual(rows.map(\.id), ["xbox-stop", "xbox-victory-status", "xbox-victory-log", "xbox-report", "xbox-retry", "xbox-copy"])
-        guard case .action = rows[0].kind else { return XCTFail("Stop is an action") }
-        XCTAssertEqual(rows[1].title, T.text(.xboxVictoryRunning))
-        XCTAssertTrue(try XCTUnwrap(rows[1].detail).contains("build Series 1.0.2.1"))
-        guard case .action = rows[2].kind else { return XCTFail("Log is an action") }
+        XCTAssertEqual(rows.map(\.id), ["xbox-arcane", "xbox-arcane-status", "xbox-arcane-recheck",
+                                        "xbox-report", "xbox-retry", "xbox-copy"])
+        XCTAssertEqual(rows[0].title, T.text(.xboxCheckArcane))
+        XCTAssertEqual(rows[1].title, T.text(.xboxArcaneStages))
+        XCTAssertTrue(try XCTUnwrap(rows[1].detail).contains("F ENTRY: BLOCKED"))
+        XCTAssertTrue(try XCTUnwrap(rows[1].detail).contains("J RENDER: BLOCKED"))
+        guard case .action = rows[0].kind else { return XCTFail("Play is an action") }
+        guard case .action = rows[2].kind else { return XCTFail("Recheck is an action") }
+    }
+
+    func testTheXboxPanelShowsOnlyTheArcaneStatusWhileInspecting() throws {
+        let model = try LauncherFixture.model()
+        let game = try XCTUnwrap(model.games.first)
+        model.selected = 0
+        model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
+        model.xboxArcane = XboxArcaneState(gameID: game.id, status: T.text(.xboxArcaneChecking),
+                                           output: nil, isInspecting: true)
+        let rows = model.xboxReportRows()
+        XCTAssertEqual(rows.map(\.id), ["xbox-arcane-status", "xbox-arcane-cancel",
+                                        "xbox-report", "xbox-retry", "xbox-copy"])
+        XCTAssertEqual(rows[0].title, T.text(.xboxArcaneStages))
+        XCTAssertEqual(rows[0].detail, T.text(.xboxArcaneChecking))
+        XCTAssertEqual(rows[1].title, T.text(.xboxArcaneCancel))
+        guard case .action = rows[1].kind else { return XCTFail("Cancel is an action") }
     }
 }

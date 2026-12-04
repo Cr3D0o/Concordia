@@ -1,0 +1,336 @@
+import Darwin
+import Foundation
+
+/// The native Xbox path: ARCANE's read-only `xbox-stages` report. It loads and maps the title,
+/// binds what it can and names the first stages that stop a real run. It executes no guest code,
+/// writes no game file and never starts VIctory.
+public enum ArcanePlay {
+    /// A report is text on a pipe: anything past this is not a report, and is cut rather than
+    /// held in memory whole.
+    public static let largestReport = 8 << 20
+
+    /// The three stages that decide whether this title can start. The other stages are useful
+    /// context but do not make a blocked entry, graphics device or renderer playable.
+    public static let playableStages = ["F", "H", "J"]
+
+    public struct Stage: Equatable, Sendable {
+        public let code: String
+        public let name: String
+        public let state: String
+        public let detail: String
+
+        public init(code: String, name: String, state: String, detail: String) {
+            self.code = code
+            self.name = name
+            self.state = state
+            self.detail = detail
+        }
+
+        /// The line as ARCANE printed it, with the detail after the em dash.
+        public var line: String {
+            detail.isEmpty ? "\(code) \(name): \(state)" : "\(code) \(name): \(state) — \(detail)"
+        }
+
+        public var isReady: Bool { state == "READY" }
+    }
+
+    public struct Report: Equatable, Sendable {
+        public let output: String
+        public let stages: [String: Stage]
+
+        public init(output: String, stages: [String: Stage]) {
+            self.output = output
+            self.stages = stages
+        }
+
+        public func stage(_ code: String) -> Stage? { stages[code] }
+
+        /// F ENTRY, H GFX and J RENDER all have to pass. A missing stage is not a pass.
+        public var isPlayable: Bool {
+            ArcanePlay.playableStages.allSatisfy { stages[$0]?.isReady == true }
+        }
+
+        /// The F/H/J stages that stop this title, in the order ARCANE reports them. A stage the
+        /// report omitted is shown as not run rather than silently treated as ready.
+        public var blockers: [Stage] {
+            ArcanePlay.playableStages.compactMap { code in
+                if let stage = stages[code] { return stage.isReady ? nil : stage }
+                return Stage(code: code,
+                             name: ArcanePlay.stageName(code),
+                             state: "NOT RUN",
+                             detail: "the check did not report this stage")
+            }
+        }
+
+        /// The exact blocked stages, plus ARCANE's own verdict when it printed one.
+        public var summary: String {
+            if isPlayable { return "ARCANE passed its Xbox checks." }
+            var lines = ["ARCANE cannot start this title yet."]
+            lines.append(contentsOf: blockers.map(\.line))
+            if let verdict = output
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                .first(where: { $0.hasPrefix("verdict:") }) {
+                lines.append(verdict)
+            }
+            return lines.joined(separator: "\n")
+        }
+    }
+
+    public struct Failure: LocalizedError, Equatable, Sendable {
+        public let title: String
+        public let message: String
+
+        public init(_ title: String, _ message: String) {
+            self.title = title
+            self.message = message
+        }
+
+        public var errorDescription: String? { "\(title). \(message)" }
+    }
+
+    /// One bounded `xbox-stages` run the caller can stop. Cancelling terminates the engine, not only
+    /// the waiting Swift task, so a recheck or quit cannot leave a 120-second check behind.
+    public final class Run: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+        private var timedOut = false
+        private var overflow = false
+        private var readFailed = false
+
+        public init() {}
+
+        public func cancel() {
+            lock.lock()
+            cancelled = true
+            let process = self.process
+            self.process = nil
+            lock.unlock()
+            if let process { ArcanePlay.stop(process) }
+        }
+
+        /// False when the run was cancelled while the process was starting.
+        fileprivate func attach(_ process: Process) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !cancelled else { return false }
+            self.process = process
+            return true
+        }
+
+        fileprivate func detach() {
+            lock.lock()
+            process = nil
+            lock.unlock()
+        }
+
+        fileprivate func timeOut() {
+            lock.lock()
+            let running = process?.isRunning == true
+            if running { timedOut = true }
+            let process = running ? self.process : nil
+            self.process = nil
+            lock.unlock()
+            if let process { ArcanePlay.stop(process) }
+        }
+
+        fileprivate func reachedLimit() {
+            lock.lock()
+            let process = self.process
+            overflow = true
+            self.process = nil
+            lock.unlock()
+            if let process { ArcanePlay.stop(process) }
+        }
+
+        fileprivate func failedToRead() {
+            lock.lock()
+            let process = self.process
+            readFailed = true
+            self.process = nil
+            lock.unlock()
+            if let process { ArcanePlay.stop(process) }
+        }
+
+        fileprivate var wasCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        fileprivate var didTimeOut: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return timedOut
+        }
+
+        fileprivate var didOverflow: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return overflow
+        }
+
+        fileprivate var didReadFail: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return readFailed
+        }
+    }
+
+    /// Runs `arcane xbox-stages <title>` with both streams captured. The title is only read by
+    /// ARCANE's loader; this method does not stage it, run it or write beside it.
+    public static func inspect(title: URL, engine: URL? = nil, timeout: TimeInterval = 120,
+                               run: Run? = nil) throws -> Report {
+        let manager = FileManager.default
+        guard let tool = engine ?? ArcaneEngine.locate() else {
+            throw Failure("ARCANE is missing",
+                          "Build the engine with scripts/build-rust.sh or set ELVORA_ENGINE.")
+        }
+        guard manager.fileExists(atPath: tool.path) else {
+            throw Failure("ARCANE is missing",
+                          "No engine was found at \(tool.path).")
+        }
+        guard manager.isExecutableFile(atPath: tool.path) else {
+            throw Failure("ARCANE is not executable",
+                          "The engine at \(tool.path) is not executable.")
+        }
+        guard manager.fileExists(atPath: title.path) else {
+            throw Failure("The Xbox title cannot be read",
+                          "The image at \(title.path) is no longer there.")
+        }
+        guard manager.isReadableFile(atPath: title.path) else {
+            throw Failure("The Xbox title cannot be read",
+                          "The image at \(title.path) is not readable.")
+        }
+
+        let process = Process()
+        process.executableURL = tool
+        process.arguments = ["xbox-stages", title.path]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+
+        do {
+            try process.run()
+        } catch {
+            throw Failure("ARCANE could not start",
+                          "\(tool.path): \(error.localizedDescription)")
+        }
+
+        let state = run ?? Run()
+        guard state.attach(process) else {
+            state.detach()
+            stop(process)
+            process.waitUntilExit()
+            throw Failure("ARCANE check was stopped", "The Xbox check was cancelled before it could read the title.")
+        }
+        let watchdog = DispatchWorkItem { state.timeOut() }
+        DispatchQueue.global(qos: .utility)
+            .asyncAfter(deadline: .now() + max(0.1, timeout), execute: watchdog)
+        defer {
+            watchdog.cancel()
+            state.detach()
+        }
+
+        var data = Data()
+        let handle = output.fileHandleForReading
+        while !state.didTimeOut, !state.didOverflow, !state.wasCancelled {
+            let chunk: Data
+            do {
+                guard let read = try handle.read(upToCount: 64 * 1024), !read.isEmpty else { break }
+                chunk = read
+            } catch {
+                state.failedToRead()
+                break
+            }
+            data.append(chunk)
+            if data.count > largestReport {
+                data = Data(data.prefix(largestReport))
+                state.reachedLimit()
+                break
+            }
+        }
+        process.waitUntilExit()
+
+        let text = String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if state.didReadFail {
+            throw Failure("ARCANE output could not be read", "The engine's report pipe failed before it finished.")
+        }
+        if state.wasCancelled {
+            throw Failure("ARCANE check was stopped", "The Xbox check was cancelled.")
+        }
+        if state.didTimeOut {
+            let seconds = max(1, Int(timeout.rounded()))
+            throw Failure("ARCANE took too long",
+                          "The Xbox check took longer than \(seconds) seconds and was stopped"
+                          + (text.isEmpty ? "." : ":\n\n\(text)"))
+        }
+        if state.didOverflow {
+            throw Failure("ARCANE printed too much",
+                          "The Xbox check's report was larger than \(largestReport / (1 << 20)) MB and was stopped.")
+        }
+        guard process.terminationStatus == 0 else {
+            throw Failure("ARCANE could not read this title",
+                          text.isEmpty ? "ARCANE stopped with status \(process.terminationStatus)." : text)
+        }
+        guard !text.isEmpty else {
+            throw Failure("ARCANE said nothing",
+                          "The Xbox check exited without a report.")
+        }
+        return parse(text)
+    }
+
+    /// Parses the stage lines and ignores `image:`, `verdict:` and other free-form lines.
+    public static func parse(_ output: String) -> Report {
+        var stages: [String: Stage] = [:]
+        for raw in output.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let head = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let rest = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            let fields = head.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard fields.count >= 2 else { continue }
+            let code = String(fields[0])
+            guard code.first?.isUppercase == true,
+                  code.allSatisfy({ $0.isUppercase || $0.isNumber || $0 == "-" }) else { continue }
+            let name = fields.dropFirst().joined(separator: " ")
+            guard !name.isEmpty else { continue }
+
+            let split = splitStateAndDetail(rest)
+            guard !split.state.isEmpty else { continue }
+            stages[code] = Stage(code: code, name: name, state: split.state, detail: split.detail)
+        }
+        return Report(output: output.trimmingCharacters(in: .whitespacesAndNewlines), stages: stages)
+    }
+
+    private static func splitStateAndDetail(_ text: String) -> (state: String, detail: String) {
+        for separator in [" — ", " – ", " - "] {
+            if let range = text.range(of: separator) {
+                return (String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespaces),
+                        String(text[range.upperBound...]).trimmingCharacters(in: .whitespaces))
+            }
+        }
+        return (text.trimmingCharacters(in: .whitespaces), "")
+    }
+
+    private static func stageName(_ code: String) -> String {
+        switch code {
+        case "F": return "ENTRY"
+        case "H": return "GFX"
+        case "J": return "RENDER"
+        default: return "STAGE"
+        }
+    }
+
+    /// SIGTERM first, then SIGKILL for a child that ignores it, so the deadline is absolute.
+    private static func stop(_ process: Process) {
+        guard process.isRunning else { return }
+        process.terminate()
+        let pid = process.processIdentifier
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+            if process.isRunning { kill(pid, SIGKILL) }
+        }
+    }
+}

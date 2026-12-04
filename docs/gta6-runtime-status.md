@@ -5,10 +5,11 @@ This is an evidence report for the read-only package at
 does not claim that GTA VI is playable, that Xbox services are emulated, or that a graphics device
 exists **on the native ARCANE path**.
 
-## Verified VIctory + Game Porting Toolkit frame (2026-12-04)
+## Verified VIctory + Game Porting Toolkit frame (2026-12-04, historical)
 
-VIctory is a separate Wine/D3DMetal runtime, not ARCANE; this run does not change the native
-engine status below. The toolkit was verified before installation:
+VIctory is a separate Wine/D3DMetal runtime, not ARCANE, and it is no longer the launcher's Xbox
+Play path. The frame below is historical external evidence; it does not change the native engine
+status. The toolkit was verified before installation:
 
 - DMG: `~/Downloads/Game_Porting_Toolkit_4.0_beta_3.dmg`, 104,666,842 bytes,
   SHA-256 `32ce206597e392267574a6c423ef80b9eab8b3c710d8957f011d2b106393b87b`.
@@ -22,11 +23,12 @@ The exFAT dump at `/Volumes/T7 Shield/PS5/GTA6` has its executable at the root a
 under `Game/`. It was never copied or changed. An APFS cache stage at
 `~/Library/Caches/Elvora/Victory/GTA6-stage` exposes the nested files with 44 absolute symlinks
 (including `appdata0.rpf` and the `data/` and `pack/` directories), so VIctory sees the flat
-layout it requires without duplicating the 161 GB package set. That legacy path is recognized
-only after its symlinks are verified to point at this dump. New stages use a stable
-source-path hash (`<folder>-<hash>-stage`) so same-named dumps cannot share one. The launcher
-now creates and reuses a verified stage automatically for a nested dump, and the panel offers an
-explicit **Stage game files** row plus **Recheck**. The stage is a symlink view, not a copy; it
+layout it requires without duplicating the 161 GB package set. That legacy path was recognized
+only after its symlinks were verified to point at this dump. New stages used a stable
+source-path hash (`<folder>-<hash>-stage`) so same-named dumps could not share one. The former
+VIctory path created and reused a verified stage automatically for a nested dump, and its panel
+offered an explicit **Stage game files** row plus **Recheck**. The current ARCANE Play gate does
+not stage files. The stage is a symlink view, not a copy; it
 does not itself enforce read-only access, so the no-write guarantee is a property of the run
 observed here, not of the filesystem links.
 
@@ -73,20 +75,16 @@ unchanged.
 > run. This is execution progress, not a playability claim: no graphics device,
 > frame or gameplay exists **on the ARCANE path**.
 >
-> **Labelled Wine/VIctory play action (2026-12-04).** The launcher's Xbox Play
-> button no longer only opens the report: it attempts the one play path this
-> build has, `Play via VIctory (Wine)`. That action starts VIctory's own
-> `tools/macos/victory.sh run <Z:\…\game_scarlett_master.exe> --console series-s
-> --execute` as a separate process under CrossOver Wine and Apple's D3DMetal. It
-> **does not run the title on ARCANE**, and the button, row and toast say so. It
-> checks the script, Wine and D3DMetal, then uses a lock, a per-run log and a
-> unique `VICTORY_QUIT_FILE`; Stop waits, then falls back to `wineserver -k`.
-> A nested dump is now exposed through the APFS symlink stage (the earlier build
-> left it for the runtime to reject). The earlier "D3DMetal is missing" state is
-> historical: on 2026-12-04 GPTK 4.0b3, `victory.exe` and the prefix were
-> installed and the happy path rendered a frame; see the verified section above.
-> The native engine still has no device, frame or gameplay;
-> its measured 250M/263M-instruction progress is unchanged.
+> **ARCANE launcher gate (2026-12-04).** The launcher's Xbox action now invokes
+> the bundled ARCANE native runtime, not VIctory: it runs `arcane xbox-stages
+> <title>`. The command is read-only. It loads and inspects
+> the image without executing guest code, writes no game file, and creates no
+> APFS stage. The launcher parses `F ENTRY`, `H GFX` and `J RENDER`, then shows
+> the exact blocker. It starts no game process and never falls back to VIctory.
+> On the real dump, `H GFX` and `J RENDER` are `BLOCKED`, and `F ENTRY` is also
+> `BLOCKED` by unresolved imports; there is no ARCANE frame or gameplay. VIctory
+> remains only the prior external runtime whose verified Account Picker frame is
+> recorded above, not the launcher's play path.
 >
 > **Support-DLL pass (2026-12-03) — supersedes the import counts below.** The loader now maps the
 > package's own DLLs into the guest space and binds imports to their real export addresses. Live

@@ -6,6 +6,11 @@ two programs talk, what the licence boundary is, and what was actually
 measured. It is not legal advice; the specific licensing questions are flagged
 for counsel at the end.
 
+> **Historical note (2026-12-04):** the launcher's Xbox action has since moved to
+> the bundled ARCANE `xbox-stages` gate. `VictoryPlay` remains as legacy core for
+> the separate checkout and its tests; it is no longer called by the launcher.
+> The record below describes the removed launcher wiring and its measurements.
+
 ## 1. What was integrated
 
 | Piece | Location | Licence | Relationship to Elvora |
@@ -15,7 +20,7 @@ for counsel at the end.
 | `arcane-victory`, the client and protocol types | `elvora-launcher/rust/engine/crates/arcane-victory/` | Elvora licence | Links no VIctory code; spawns the bridge |
 | `arcane victory ...`, the CLI | `elvora-launcher/rust/engine/crates/arcane/src/victory.rs` | Elvora licence | Calls the client; cross-checks imports against Elvora's tables |
 | `arcane xbox-load --victory`, the runtime applier | `arcane/src/main.rs`, `arcane/src/victory.rs` | Elvora licence | Queries the bridge, verifies each build patch against guest memory and applies it; no file is written |
-| `VictoryPlay`, the launcher's labelled Wine play action | `Sources/ElvoraCore/VictoryPlay.swift`, `AppModel.swift`, `Panels.swift` | Elvora licence | Starts the user's `tools/macos/victory.sh` as a separate process; it does not link or bundle VIctory |
+| `VictoryPlay`, the former labelled Wine play action | `Sources/ElvoraCore/VictoryPlay.swift` | Elvora licence | Legacy core retained for the separate checkout and tests; the launcher no longer calls it |
 
 Four capabilities are now available to ARCANE from VIctory's parsers:
 
@@ -377,13 +382,14 @@ used by the test suite.
   on 2026-12-04; that is not an ARCANE frame.
 - **No Metal/D3D12 device, swapchain, PSO or frame on the ARCANE path.**
 
-### 6.1 The Wine/VIctory play action
+### 6.1 The former Wine/VIctory play action (historical)
 
-The launcher's Xbox Play button now has one real play path: it starts the
-user's VIctory checkout through `tools/macos/victory.sh` as a separate process.
-This is deliberately **not** the Elvora engine. The button, the row and the
-toast all say "Play via VIctory (Wine)", and the panel says that it uses
-CrossOver Wine and Apple's D3DMetal.
+The launcher's Xbox action was moved off this path on 2026-12-04. It now runs
+the bundled ARCANE `xbox-stages` gate; `VictoryPlay` is legacy core and is not
+called by the launcher. The former path started the user's VIctory checkout
+through `tools/macos/victory.sh` as a separate process. It was deliberately
+**not** the Elvora engine; the button, row and toast all said "Play via VIctory
+(Wine)", and the panel said that it used CrossOver Wine and Apple's D3DMetal.
 
 The plan follows the runtime's contract, not a reimplementation:
 

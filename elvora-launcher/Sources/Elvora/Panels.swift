@@ -184,9 +184,9 @@ extension AppModel {
         }
     }
 
-    /// The bundled `xbox-compat`'s report on the selected Xbox title, the clearly labelled
-    /// Wine/VIctory play action, a copy button and a retry. The preflight itself never maps,
-    /// patches or starts the image; the play action starts a separate VIctory process.
+    /// The bundled `xbox-compat`'s report on the selected Xbox title, the native ARCANE
+    /// capability check, a copy button and a retry. Nothing here maps, patches, stages or starts
+    /// the image; Play only runs ARCANE's read-only stages report.
     func xboxReportRows() -> [PanelRow] {
         guard let report = xboxReport else { return [] }
         let body: String
@@ -199,43 +199,31 @@ extension AppModel {
         }
         var rows: [PanelRow] = []
         if let game = selectedGame {
-            let victory = xboxVictory?.gameID == game.id ? xboxVictory : nil
+            let arcane = xboxArcane?.gameID == game.id ? xboxArcane : nil
             let failure = xboxPlayFailureGameID == game.id ? (xboxPlayFailure.map { "\n\n" + $0 } ?? "") : ""
-            if victory?.running == true {
-                rows.append(PanelRow(id: "xbox-stop", title: T.text(.xboxVictoryStop), symbol: "stop.fill",
-                                     kind: .action(destructive: false) { [weak self] in self?.stopVictory() }))
-            } else {
-                rows.append(PanelRow(id: "xbox-victory", title: T.text(.xboxPlayVictory),
-                                     detail: T.text(.xboxPlayVictoryDetail) + failure,
-                                     symbol: "play.rectangle", kind: .action(destructive: false) { [weak self] in
-                                         self?.playViaVictory(game)
-                                     }))
-            }
-            if victory?.running != true, let readiness = victoryReadiness(for: game) {
-                let lines = readiness.items.map { item in
-                    "\(item.ready ? "✓" : "✗") \(item.requirement.title): \(item.detail)"
-                }.joined(separator: "\n")
-                rows.append(PanelRow(id: "xbox-victory-readiness",
-                                     title: readiness.isReady ? T.text(.xboxVictoryReady) : T.text(.xboxVictoryNotReady),
-                                     detail: lines, symbol: readiness.isReady ? "checkmark.seal" : "exclamationmark.triangle",
+            if arcane?.isInspecting == true {
+                rows.append(PanelRow(id: "xbox-arcane-status", title: T.text(.xboxArcaneStages),
+                                     detail: T.text(.xboxArcaneChecking), symbol: "hourglass",
                                      kind: .info(""), wraps: true, monospaced: true))
-                if let image = game.xbox, VictoryPlay.needsStaging(for: image.path) {
-                    rows.append(PanelRow(id: "xbox-victory-stage", title: T.text(.xboxVictoryStage),
-                                         detail: T.text(.xboxVictoryStageDetail), symbol: "link",
-                                         kind: .action(destructive: false) { [weak self] in self?.stageVictoryGame(game) }))
+                rows.append(PanelRow(id: "xbox-arcane-cancel", title: T.text(.xboxArcaneCancel),
+                                     symbol: "stop.fill", kind: .action(destructive: false) { [weak self] in
+                                         self?.cancelArcane(game)
+                                     }))
+            } else {
+                rows.append(PanelRow(id: "xbox-arcane", title: T.text(.xboxCheckArcane),
+                                     detail: T.text(.xboxCheckArcaneDetail) + failure,
+                                     symbol: "terminal", kind: .action(destructive: false) { [weak self] in
+                                         self?.playViaArcane(game)
+                                     }))
+                if let arcane {
+                    let output = arcane.output.map { "\n\n" + $0 } ?? ""
+                    rows.append(PanelRow(id: "xbox-arcane-status", title: T.text(.xboxArcaneStages),
+                                         detail: arcane.status + output, symbol: "terminal",
+                                         kind: .info(""), wraps: true, monospaced: true))
+                    rows.append(PanelRow(id: "xbox-arcane-recheck", title: T.text(.xboxArcaneRecheck),
+                                         detail: T.text(.xboxArcaneRecheckDetail), symbol: "arrow.clockwise",
+                                         kind: .action(destructive: false) { [weak self] in self?.recheckArcane(game) }))
                 }
-                rows.append(PanelRow(id: "xbox-victory-recheck", title: T.text(.xboxVictoryRecheck),
-                                     detail: T.text(.xboxVictoryRecheckDetail), symbol: "arrow.clockwise",
-                                     kind: .action(destructive: false) { [weak self] in self?.recheckVictory(game) }))
-            }
-            if let victory {
-                let tail = victory.tail.isEmpty ? "" : "\n\n" + victory.tail.suffix(20).joined(separator: "\n")
-                rows.append(PanelRow(id: "xbox-victory-status", title: victory.running ? T.text(.xboxVictoryRunning) : T.text(.xboxVictoryStatus),
-                                     detail: victory.status + "\n" + victory.log.path + tail,
-                                     symbol: victory.running ? "hourglass" : "doc.text", kind: .info(""),
-                                     wraps: true, monospaced: true))
-                rows.append(PanelRow(id: "xbox-victory-log", title: T.text(.xboxVictoryLog), symbol: "doc.text.magnifyingglass",
-                                     kind: .action(destructive: false) { NSWorkspace.shared.open(victory.log) }))
             }
         }
         rows.append(PanelRow(id: "xbox-report", title: T.text(.xboxTitle),
@@ -250,11 +238,6 @@ extension AppModel {
         if report.text != nil {
             rows.append(PanelRow(id: "xbox-copy", title: TC.text(.reportCopy), symbol: "doc.on.doc",
                                  kind: .action(destructive: false) { [weak self] in self?.copyXboxReport() }))
-        }
-        if xboxVictory?.running != true {
-            rows.append(PanelRow(id: "xbox-victory-setup", title: T.text(.xboxVictorySetup),
-                                 detail: T.text(.xboxVictorySetupDetail), symbol: "wrench.and.screwdriver",
-                                 kind: .action(destructive: false) { [weak self] in self?.openVictorySetup() }))
         }
         return rows
     }
