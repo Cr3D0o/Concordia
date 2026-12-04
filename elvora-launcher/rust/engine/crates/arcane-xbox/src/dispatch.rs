@@ -2368,6 +2368,11 @@ pub fn argument_count(module: &str, function: &str) -> usize {
         if let Some(count) = crate::windows::argument_count(function) {
             return count;
         }
+        // qsort is not a provider yet, but its probe must still show the UCRT arguments:
+        // base, count, element width and comparator.
+        if function == "qsort" {
+            return 4;
+        }
     }
     match (gdk::normalize_module(module).as_str(), function) {
         (_, "malloc") | (_, "_malloc_base") | (_, "free") | (_, "_free_base") => 1,
@@ -2620,6 +2625,10 @@ mod tests {
         assert_eq!(gdk::GAMEINPUT_METHODS.len(), 22);
         assert_eq!(gdk::GAMEINPUT_METHODS[9], "RegisterDeviceCallback");
         assert!(!gdk::GAMEINPUT_METHODS.contains(&"RegisterSystemButtonCallback"));
+        assert_eq!(
+            argument_count("api-ms-win-crt-utility-l1-1-0.dll", "qsort"),
+            4
+        );
         assert_eq!(argument_count("GameInput.dll", "GameInputCreate"), 1);
         assert_eq!(argument_count("GameInput.dll", "GetCurrentReading"), 4);
         assert_eq!(argument_count("GameInput.dll", "GetNextReading"), 5);
@@ -2675,6 +2684,27 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("guest return 0x141d8e4f5"), "{text}");
+    }
+
+    #[test]
+    fn unresolved_qsort_probe_captures_four_ucrt_arguments() {
+        let mut memory = Bytes(vec![0_u8; 0x1000]);
+        let mut state = GuestState::at(0x14227b245);
+        state.registers[1] = 0x100; // RCX: base
+        state.registers[2] = 0x30; // RDX: count
+        state.registers[8] = 0x10; // R8: element width
+        state.registers[9] = 0x14258e150; // R9: comparator
+        let mut probe = ProbeImport {
+            module: "api-ms-win-crt-utility-l1-1-0.dll".to_owned(),
+            function: "qsort".to_owned(),
+        };
+        let error = probe
+            .call_with_memory(0x14b077720, &mut state, &mut memory)
+            .expect_err("a probe must never return a value");
+        let text = error.to_string();
+        assert!(text.contains("args=[100, 30, 10, 14258e150]"), "{text}");
+        assert!(text.contains("guest return 0x14227b245"), "{text}");
+        assert!(text.contains("probe token 0x14b077720"), "{text}");
     }
 
     #[test]

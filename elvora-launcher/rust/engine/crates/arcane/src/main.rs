@@ -7,7 +7,7 @@
 mod metrics;
 mod victory;
 
-use arcane_cpu::{CpuError, Interpreter};
+use arcane_cpu::{CpuError, GuestState, Interpreter};
 use arcane_elf::ElfInfo;
 use arcane_hle::Hle;
 use arcane_protocol::{
@@ -746,15 +746,17 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         Some(interpreter.execute(&mut loaded, entry))
     };
     let executed = interpreter.last_instructions();
+    let mut stop_line = None;
     let (entry_state, start_state, detail) = match result {
-        None => (
-            "BLOCKED",
-            "BLOCKED",
-            format!(
-                "TLS callback failed before the entry: {}",
-                tls_failure.as_deref().unwrap_or("unknown TLS failure")
-            ),
-        ),
+        None => {
+            let failure = tls_failure.as_deref().unwrap_or("unknown TLS failure");
+            stop_line = Some(format!("stop: kind=tls detail={failure}"));
+            (
+                "BLOCKED",
+                "BLOCKED",
+                format!("TLS callback failed before the entry: {failure}"),
+            )
+        }
         Some(Ok(run)) => (
             if run.instructions > 0 { "PARTIAL" } else { "BLOCKED" },
             "STOPPED",
@@ -770,10 +772,19 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 "instruction budget {budget} reached after {executed} instruction(s); no sustained startup"
             ),
         ),
-        Some(Err(CpuError::Host(message))) if message.contains("unresolved import") => {
-            ("PARTIAL", "BLOCKED", format!("unresolved import trap: {message}"))
+        Some(Err(error)) => {
+            stop_line = Some(start_stop_line(&error));
+            if matches!(&error, CpuError::Host(message) if message.contains("unresolved import"))
+            {
+                (
+                    "PARTIAL",
+                    "BLOCKED",
+                    format!("unresolved import trap: {error}"),
+                )
+            } else {
+                ("BLOCKED", "BLOCKED", error.to_string())
+            }
         }
-        Some(Err(error)) => ("BLOCKED", "BLOCKED", error.to_string()),
     };
 
     println!(
@@ -785,6 +796,12 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     println!("H GFX: BLOCKED — no D3D12.X device or Metal presenter; 0 frame(s)");
     println!("J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)");
     println!("K START: {start_state} — {detail}; 0 frame(s)");
+    if let Some(stop) = stop_line {
+        println!("{stop}");
+        if let Some(state) = interpreter.last_state() {
+            print_start_guest_state(state);
+        }
+    }
     println!("frame: none — this start created no graphics device and presented no frame");
     println!("verdict: native start attempted; {detail}; no frame presented");
 
@@ -794,7 +811,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         .filter(|call| call.status.reason().is_some())
         .count();
     println!(
-        "gdk: {} retained call(s), {} unsupported/not-implemented call(s); {} record(s) dropped",
+        "gdk dispatch: {} retained record(s), {} unsupported/not-implemented; {} dropped; unresolved imports are probe stops, not GDK records",
         dispatch.calls().len(),
         unsupported,
         dispatch
@@ -804,6 +821,61 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             .unwrap_or(0)
     );
     ExitCode::SUCCESS
+}
+
+/// The exact identity of a non-budget stop. An unresolved import keeps its `module!function`
+/// symbol; every other failure keeps its CPU error text. This is diagnostic output, never a
+/// provider or a success claim.
+fn start_stop_line(error: &CpuError) -> String {
+    let kind = match error {
+        CpuError::Memory { .. } => "memory",
+        CpuError::Unsupported { .. } => "unsupported-opcode",
+        CpuError::Breakpoint { .. } => "breakpoint",
+        CpuError::AddressOverflow { .. } => "address-overflow",
+        CpuError::InstructionLimit(_) => "instruction-limit",
+        CpuError::DivisionByZero { .. } => "division-by-zero",
+        CpuError::DivisionOverflow { .. } => "division-overflow",
+        CpuError::Misaligned { .. } => "misaligned",
+        CpuError::Host(_) => "host",
+    };
+    if let CpuError::Host(message) = error {
+        if let Some(rest) = message.strip_prefix("unresolved import ") {
+            let symbol = rest.split(" (probe token").next().unwrap_or(rest);
+            return format!("stop: kind=unresolved-import symbol={symbol} detail={message}");
+        }
+        return format!("stop: kind={kind} detail={message}");
+    }
+    format!("stop: kind={kind} detail={error}")
+}
+
+/// The actual register file at the stop, in one compact line. `last_state()` is only printed when
+/// the interpreter captured a real guest stop; a budget stop never invents one.
+fn print_start_guest_state(state: &GuestState) {
+    let r = &state.registers;
+    println!(
+        "guest: post-return rip=0x{:x} rsp=0x{:x} rbp=0x{:x} rflags=0x{:x} rax=0x{:x} rbx=0x{:x} rcx=0x{:x} rdx=0x{:x} rsi=0x{:x} rdi=0x{:x} r8=0x{:x} r9=0x{:x} r10=0x{:x} r11=0x{:x} r12=0x{:x} r13=0x{:x} r14=0x{:x} r15=0x{:x}",
+        state.rip,
+        r[GuestState::RSP],
+        r[GuestState::RBP],
+        state.rflags,
+        r[GuestState::RAX],
+        r[GuestState::RBX],
+        r[GuestState::RCX],
+        r[GuestState::RDX],
+        r[GuestState::RSI],
+        r[GuestState::RDI],
+        r[GuestState::R8],
+        r[GuestState::R9],
+        r[GuestState::R10],
+        r[GuestState::R11],
+        r[GuestState::R12],
+        r[GuestState::R13],
+        r[GuestState::R14],
+        r[GuestState::R15],
+    );
+    println!(
+        "guest note: RIP is the guest return address; RSP is after the host return-address pop; this is general-purpose state, not XMM/YMM or segment bases"
+    );
 }
 
 fn locate_title_image(path: &Path) -> Result<PathBuf, String> {

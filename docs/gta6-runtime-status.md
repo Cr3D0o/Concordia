@@ -5,6 +5,27 @@ This is an evidence report for the read-only package at
 does not claim that GTA VI is playable, that Xbox services are emulated, or that a graphics device
 exists **on the native ARCANE path**.
 
+## Native ARCANE start — exact unresolved stop (2026-12-04)
+
+`arcane xbox-start "/Volumes/T7 Shield/PS5/GTA6/game_scarlett_master.exe" --execute 500000000`
+maps the title, runs both TLS callbacks and reaches the first real unresolved-import trap after
+**263,206,811 completed instructions** (22.1 s on this Mac; the count varies slightly with thread
+interleaving):
+
+```text
+K START: BLOCKED — unresolved import trap: host call failed: unresolved import api-ms-win-crt-utility-l1-1-0.dll!qsort (probe token 0x14b077720, guest return 0x14227b245) args=[94cf083e0, 30, 10, 14258e150]; 0 frame(s)
+stop: kind=unresolved-import symbol=api-ms-win-crt-utility-l1-1-0.dll!qsort detail=unresolved import api-ms-win-crt-utility-l1-1-0.dll!qsort (probe token 0x14b077720, guest return 0x14227b245) args=[94cf083e0, 30, 10, 14258e150]
+guest: post-return rip=0x14227b245 rsp=0x14b88fce0 rbp=0x0 rflags=0x6 rax=0x94ced0540 rbx=0x0 rcx=0x94cf083e0 rdx=0x30 rsi=0x14b88fe50 rdi=0x94cdca9a0 r8=0x10 r9=0x14258e150 r10=0x14edd4 r11=0x94cf083e0 r12=0x0 r13=0x0 r14=0x1453ec0f0 r15=0x0
+guest note: RIP is the guest return address; RSP is after the host return-address pop; this is general-purpose state, not XMM/YMM or segment bases
+frame: none — this start created no graphics device and presented no frame
+```
+
+The call is `qsort(base=0x94cf083e0, count=48, width=16, compare=0x14258e150)`. The probe is a
+diagnostic trap, not a provider: qsort has no implementation. The exact stop selects **qsort as
+the next provider milestone**, before graphics: the run has not reached a D3D12.X call, and `H GFX`
+and `J RENDER` remain blocked with zero frames. The next pass is a bounded nested guest-comparator
+call inside a qsort provider, then the same 500M start to expose the next exact import.
+
 ## Verified VIctory + Game Porting Toolkit frame (2026-12-04, historical)
 
 VIctory is a separate Wine/D3DMetal runtime, not ARCANE, and it is no longer the launcher's Xbox

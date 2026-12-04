@@ -222,6 +222,9 @@ pub struct Interpreter {
     /// or host call that faulted, so it is the number of completed steps, not a count that
     /// includes the failing step. This is diagnostic state only; it never changes guest execution.
     last_instructions: u64,
+    /// The guest state at the last successful return or at the instruction/host failure. It is
+    /// captured only at those boundaries, never once per instruction, and is reset for each run.
+    last_state: Option<GuestState>,
 }
 
 /// A monotonic virtual timestamp counter shared by every interpreter in the process, so guest
@@ -287,6 +290,7 @@ impl Interpreter {
             trace_range: default_trace.map(|(start, end, _)| (start, end)),
             trace_budget: default_trace.map_or(0, |(_, _, budget)| budget),
             last_instructions: 0,
+            last_state: None,
         }
     }
 
@@ -371,12 +375,14 @@ impl Interpreter {
     ) -> Result<RunResult, CpuError> {
         let mut executed = 0_u64;
         self.last_instructions = 0;
+        self.last_state = None;
         state.gs_base = self.gs_base;
         state.fs_base = self.fs_base;
         loop {
             self.last_instructions = executed;
             if let Some(limit) = self.max_instructions {
                 if executed >= limit {
+                    self.last_state = Some(state.clone());
                     return Err(CpuError::InstructionLimit(limit));
                 }
             }
@@ -417,14 +423,30 @@ impl Interpreter {
             let may_be_host = self
                 .host_range
                 .is_none_or(|(low, high)| (low..=high).contains(&state.rip));
-            if may_be_host {
-                if let Some(host) = self.hosts.get_mut(&state.rip) {
-                    let token = state.rip;
-                    state.rip = pop_u64(memory, &mut state)?;
-                    host.call_with_memory(token, &mut state, memory)?;
-                    executed += 1;
-                    continue;
+            let host_result = if may_be_host {
+                match self.hosts.get_mut(&state.rip) {
+                    Some(host) => {
+                        let token = state.rip;
+                        Some(match pop_u64(memory, &mut state) {
+                            Ok(return_address) => {
+                                state.rip = return_address;
+                                host.call_with_memory(token, &mut state, memory)
+                            }
+                            Err(error) => Err(error),
+                        })
+                    }
+                    None => None,
                 }
+            } else {
+                None
+            };
+            if let Some(host_result) = host_result {
+                if let Err(error) = host_result {
+                    self.last_state = Some(state.clone());
+                    return Err(error);
+                }
+                executed += 1;
+                continue;
             }
 
             let previous_rip = state.rip;
@@ -455,6 +477,7 @@ impl Interpreter {
                             state.registers[GuestState::R15],
                         );
                     }
+                    self.last_state = Some(state.clone());
                     return Err(error);
                 }
             };
@@ -467,6 +490,7 @@ impl Interpreter {
                     // Keep bases written by WRFSBASE/WRGSBASE across a resumed run.
                     self.gs_base = state.gs_base;
                     self.fs_base = state.fs_base;
+                    self.last_state = Some(state.clone());
                     return Ok(RunResult {
                         state,
                         instructions: executed,
@@ -480,6 +504,12 @@ impl Interpreter {
     /// This is how the driver reports an exact completed-step count instead of only a RIP.
     pub fn last_instructions(&self) -> u64 {
         self.last_instructions
+    }
+
+    /// The guest state at the last completed return or at the failing instruction/host call.
+    /// A fresh `execute_state` clears it before running.
+    pub fn last_state(&self) -> Option<&GuestState> {
+        self.last_state.as_ref()
     }
 
     fn step(&mut self, memory: &mut dyn Memory, state: &mut GuestState) -> Result<Step, CpuError> {
@@ -6062,6 +6092,14 @@ mod tests {
         }
     }
 
+    struct FailHost;
+
+    impl HostCall for FailHost {
+        fn call(&mut self, _token: u64, _state: &mut GuestState) -> Result<(), CpuError> {
+            Err(CpuError::Host("provider refused".to_owned()))
+        }
+    }
+
     fn run(code: &[u8], data: &[(usize, u64)]) -> RunResult {
         try_run(code, data).expect("run")
     }
@@ -6971,6 +7009,38 @@ mod tests {
         let result = interpreter.run(&mut image).expect("run");
         assert_eq!(result.state.rax(), 42);
         assert_eq!(result.state.rip, 0x1010);
+        assert_eq!(interpreter.last_state().expect("snapshot").rip, 0x1010);
+    }
+
+    #[test]
+    fn last_state_is_captured_at_the_instruction_limit() {
+        let code = [0x90, 0x90, 0x90, 0xf4];
+        let mut image = arcane_loader::load(&synthetic(&code, &[])).expect("load");
+        let mut interpreter = Interpreter::new().with_instruction_limit(2);
+        assert_eq!(
+            interpreter.run(&mut image).unwrap_err(),
+            CpuError::InstructionLimit(2)
+        );
+        let state = interpreter.last_state().expect("state at the limit");
+        assert_eq!(state.rip, 0x1002, "the next unexecuted instruction");
+        assert_eq!(interpreter.last_instructions(), 2);
+    }
+
+    #[test]
+    fn last_state_is_captured_after_a_host_failure() {
+        // mov rsp, 0x11f0; call qword ptr [rip+0xf0]
+        let mut code = vec![0x48, 0xbc];
+        code.extend_from_slice(&0x11f0_u64.to_le_bytes());
+        code.extend_from_slice(&[0xff, 0x15, 0xf0, 0x00, 0x00, 0x00, 0xf4]);
+        let token = 0xe1fa_0000_0000_0002;
+        let mut image = arcane_loader::load(&synthetic(&code, &[(0x200, token)])).expect("load");
+        let mut interpreter = Interpreter::new().with_stack_top(0x11f0);
+        interpreter.register_host(token, Box::new(FailHost));
+        let error = interpreter.run(&mut image).unwrap_err();
+        assert!(matches!(error, CpuError::Host(message) if message == "provider refused"));
+        let state = interpreter.last_state().expect("state at the host failure");
+        assert_eq!(state.rip, 0x1010, "the call's return address");
+        assert_eq!(state.rsp(), 0x11f0, "the return address was popped");
     }
 
     #[test]
