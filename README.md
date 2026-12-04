@@ -8,7 +8,7 @@
 
 One native macOS launcher, with its clean-room Rust engine and read-only Xbox tools built in.
 
-[![Release](https://img.shields.io/badge/release-0.2.0-6D28D9?style=flat-square)](https://github.com/Cr3D0o/Elvora/releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/Cr3D0o/Elvora?style=flat-square&label=release&color=6D28D9)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![License](https://img.shields.io/badge/license-source--available-2563EB?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-111111?style=flat-square&logo=apple)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square)](https://github.com/Cr3D0o/Elvora/releases/latest)
