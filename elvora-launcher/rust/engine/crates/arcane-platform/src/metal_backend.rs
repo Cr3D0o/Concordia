@@ -1,8 +1,8 @@
 //! The native Metal device boundary.
 //!
 //! This owns the one `MTLDevice` the engine will use. Part 2 builds the D3D12.X device on top of
-//! it; Part 3 adds real buffers and textures. Nothing here creates a second device, a command
-//! queue, a shader library or a drawable.
+//! it; Part 3 adds real buffers and textures; Part 4 adds a real command queue and command-buffer
+//! submission. Nothing here creates a second device, a shader library or a drawable.
 
 use crate::gpu::GpuError;
 
@@ -127,6 +127,114 @@ impl MetalTexture {
     }
 }
 
+/// The result state of one submitted `MTLCommandBuffer`. This is a small, stable platform type so
+/// the D3D12 layer does not depend on the Objective-C enum directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalCommandStatus {
+    NotEnqueued,
+    Enqueued,
+    Committed,
+    Scheduled,
+    Completed,
+    Error,
+}
+
+impl MetalCommandStatus {
+    pub fn is_completed(self) -> bool {
+        self == Self::Completed
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NotEnqueued => "NotEnqueued",
+            Self::Enqueued => "Enqueued",
+            Self::Committed => "Committed",
+            Self::Scheduled => "Scheduled",
+            Self::Completed => "Completed",
+            Self::Error => "Error",
+        }
+    }
+}
+
+impl From<metal::MTLCommandBufferStatus> for MetalCommandStatus {
+    fn from(status: metal::MTLCommandBufferStatus) -> Self {
+        match status {
+            metal::MTLCommandBufferStatus::NotEnqueued => Self::NotEnqueued,
+            metal::MTLCommandBufferStatus::Enqueued => Self::Enqueued,
+            metal::MTLCommandBufferStatus::Committed => Self::Committed,
+            metal::MTLCommandBufferStatus::Scheduled => Self::Scheduled,
+            metal::MTLCommandBufferStatus::Completed => Self::Completed,
+            metal::MTLCommandBufferStatus::Error => Self::Error,
+        }
+    }
+}
+
+/// A real command-buffer submission result. The status is read back from Metal after
+/// `wait_until_completed`; a caller must check `status.is_completed()` before claiming success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalSubmission {
+    pub status: MetalCommandStatus,
+}
+
+impl MetalSubmission {
+    pub fn is_completed(self) -> bool {
+        self.status.is_completed()
+    }
+
+    pub fn label(self) -> &'static str {
+        self.status.label()
+    }
+}
+
+/// A genuine `MTLCommandQueue` created from the backend's one system device. D3D12 queue types
+/// are guest metadata: Metal has one queue object regardless of DIRECT/COMPUTE/COPY.
+pub struct MetalCommandQueue {
+    queue: metal::CommandQueue,
+}
+
+impl MetalCommandQueue {
+    /// Submit an empty command buffer and wait for completion. This is a real Metal submission,
+    /// not a synthetic success; callers must inspect the returned status.
+    pub fn submit_empty(&self) -> Result<MetalSubmission, GpuError> {
+        let command_buffer = self.queue.new_command_buffer();
+        command_buffer.commit();
+        command_buffer.wait_until_completed();
+        Ok(MetalSubmission {
+            status: command_buffer.status().into(),
+        })
+    }
+
+    /// Submit a real Metal blit fill over `range` in a caller-owned shared or private buffer.
+    /// The command buffer is committed and waited on before its actual status is returned.
+    pub fn submit_fill(
+        &self,
+        buffer: &MetalBuffer,
+        range: std::ops::Range<u64>,
+        value: u8,
+    ) -> Result<MetalSubmission, GpuError> {
+        let length = buffer.len();
+        if range.start > range.end || range.end > length || range.start == range.end {
+            return Err(GpuError::Submission(format!(
+                "blit range {}..{} is outside a {length}-byte buffer",
+                range.start, range.end
+            )));
+        }
+        let command_buffer = self.queue.new_command_buffer();
+        let encoder = command_buffer.new_blit_command_encoder();
+        encoder.fill_buffer(
+            &buffer.buffer,
+            metal::NSRange::new(range.start, range.end - range.start),
+            value,
+        );
+        encoder.end_encoding();
+        command_buffer.commit();
+        command_buffer.wait_until_completed();
+        Ok(MetalSubmission {
+            status: command_buffer.status().into(),
+        })
+    }
+}
+
 /// The engine's genuine Metal device. It is created once through [`MetalBackend::initialize`] and
 /// retained for the lifetime of the process that uses it.
 pub struct MetalBackend {
@@ -168,6 +276,14 @@ impl MetalBackend {
             max_buffer_length: self.device.max_buffer_length(),
             recommended_max_working_set_size: self.device.recommended_max_working_set_size(),
         }
+    }
+
+    /// Create a real `MTLCommandQueue` from this backend's existing system device. There is no
+    /// second `MTLDevice`; each D3D12 queue maps to one native queue and preserves Metal's
+    /// command-buffer ordering within that queue.
+    pub fn create_command_queue(&self) -> Result<MetalCommandQueue, GpuError> {
+        let queue = self.device.new_command_queue();
+        Ok(MetalCommandQueue { queue })
     }
 
     /// Allocate a real Metal buffer. A zero or over-device-size request is refused before Metal is
@@ -520,6 +636,53 @@ mod tests {
         assert!(matches!(
             backend.allocate_texture(&spec),
             Err(GpuError::Resource(_))
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn creates_a_real_command_queue_and_completes_an_empty_submission() {
+        let backend = backend();
+        let queue = backend
+            .create_command_queue()
+            .expect("real Metal command queue");
+        let submission = queue.submit_empty().expect("empty command buffer");
+        assert_eq!(submission.status, MetalCommandStatus::Completed);
+        assert!(submission.is_completed());
+        assert_eq!(submission.label(), "Completed");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn submits_a_real_blit_fill_and_preserves_queue_order() {
+        let backend = backend();
+        let queue = backend
+            .create_command_queue()
+            .expect("real Metal command queue");
+        let buffer = backend
+            .allocate_buffer(64, MetalResourceStorage::Shared)
+            .expect("shared Metal buffer");
+        let first = queue
+            .submit_fill(&buffer, 0..16, 0x11)
+            .expect("first blit fill");
+        assert!(first.is_completed(), "first status: {:?}", first.status);
+        let second = queue
+            .submit_fill(&buffer, 0..8, 0x22)
+            .expect("second blit fill");
+        assert!(second.is_completed(), "second status: {:?}", second.status);
+
+        let contents = buffer.contents().expect("shared buffer contents");
+        let bytes = unsafe { std::slice::from_raw_parts(contents.cast::<u8>(), 16) };
+        assert_eq!(&bytes[..8], &[0x22; 8], "later command won the overlapping range");
+        assert_eq!(&bytes[8..16], &[0x11; 8], "earlier command remained in order");
+
+        assert!(matches!(
+            queue.submit_fill(&buffer, 0..65, 0x33),
+            Err(GpuError::Submission(_))
+        ));
+        assert!(matches!(
+            queue.submit_fill(&buffer, 8..8, 0x33),
+            Err(GpuError::Submission(_))
         ));
     }
 }

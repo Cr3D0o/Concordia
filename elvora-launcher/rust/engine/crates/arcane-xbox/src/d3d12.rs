@@ -3,12 +3,14 @@
 //! The guest sees a real COM interface: a guest-allocated vtable whose entries are host-call
 //! tokens interpreted by the existing ARCADE interpreter. The object owns the genuine Metal
 //! device created by Part 1; it is not a dummy pointer and it creates no second GPU manager.
-//! Command queues, swap chains, resources and shader execution are deliberately outside this
-//! milestone. Their vtable slots report `E_NOTIMPL` without writing a fabricated object.
+//! Part 4 adds genuine `ID3D12CommandQueue` objects over Metal command queues. Fences, swap
+//! chains, command lists and shader execution remain explicit refusals rather than fabricated
+//! success.
 
 use arcane_platform::gpu::{MetalBackend, MetalInfo};
 pub(crate) use arcane_platform::gpu::{
-    MetalBuffer, MetalResourceStorage, MetalTexture, MetalTextureSpec, MetalTextureType,
+    MetalBuffer, MetalCommandQueue, MetalResourceStorage, MetalSubmission, MetalTexture,
+    MetalTextureSpec, MetalTextureType,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -38,6 +40,143 @@ pub(crate) const DEVICE_SLOT_COUNT: usize = 160;
 pub(crate) const ID3D12_RESOURCE: [u8; 16] = [
     0xbe, 0x42, 0x64, 0x69, 0x2e, 0xa7, 0x59, 0x40, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad,
 ];
+
+/// `ID3D12CommandQueue`, the interface returned by committed command-queue creation.
+pub(crate) const ID3D12_COMMAND_QUEUE: [u8; 16] = [
+    0xa6, 0x70, 0xc8, 0x0e, 0x7e, 0x5d, 0x22, 0x4c, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed,
+];
+
+/// The desktop `ID3D12CommandQueue` table has nineteen entries through `GetDesc`.
+pub(crate) const QUEUE_SLOT_COUNT: usize = 19;
+pub(crate) const QUEUE_METHODS: [&str; QUEUE_SLOT_COUNT] = [
+    "D3D12CommandQueueQueryInterface",
+    "D3D12CommandQueueAddRef",
+    "D3D12CommandQueueRelease",
+    "D3D12CommandQueueSetPrivateData",
+    "D3D12CommandQueueSetPrivateDataInterface",
+    "D3D12CommandQueueGetPrivateData",
+    "D3D12CommandQueueSetName",
+    "D3D12CommandQueueGetDevice",
+    "D3D12CommandQueueUpdateTileMappings",
+    "D3D12CommandQueueCopyTileMappings",
+    "D3D12CommandQueueExecuteCommandLists",
+    "D3D12CommandQueueSetMarker",
+    "D3D12CommandQueueBeginEvent",
+    "D3D12CommandQueueEndEvent",
+    "D3D12CommandQueueSignal",
+    "D3D12CommandQueueWait",
+    "D3D12CommandQueueGetTimestampFrequency",
+    "D3D12CommandQueueGetClockCalibration",
+    "D3D12CommandQueueGetDesc",
+];
+
+pub(crate) fn queue_argument_count(function: &str) -> Option<usize> {
+    Some(match function {
+        "D3D12CommandQueueQueryInterface" => 3,
+        "D3D12CommandQueueAddRef" | "D3D12CommandQueueRelease" => 1,
+        "D3D12CommandQueueSetPrivateData" | "D3D12CommandQueueGetPrivateData" => 4,
+        "D3D12CommandQueueSetPrivateDataInterface" => 3,
+        "D3D12CommandQueueSetName" | "D3D12CommandQueueGetDesc"
+        | "D3D12CommandQueueGetTimestampFrequency" => 2,
+        "D3D12CommandQueueGetDevice" => 3,
+        "D3D12CommandQueueExecuteCommandLists" => 3,
+        "D3D12CommandQueueUpdateTileMappings" => 9,
+        "D3D12CommandQueueCopyTileMappings" => 7,
+        "D3D12CommandQueueSetMarker" | "D3D12CommandQueueBeginEvent"
+        | "D3D12CommandQueueSignal" | "D3D12CommandQueueWait"
+        | "D3D12CommandQueueGetClockCalibration" => 3,
+        "D3D12CommandQueueEndEvent" => 1,
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_queue_method(function: &str) -> bool {
+    QUEUE_METHODS.contains(&function)
+}
+
+pub(crate) const QUEUE_DESC_BYTES: usize = 16;
+
+/// The only queue flag with guest-visible meaning here. Metal does not expose a GPU-timeout
+/// policy, so the flag is retained as validated metadata rather than translated to native state.
+pub(crate) const COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT: u32 = 0x1;
+
+/// The published `D3D12_COMMAND_QUEUE_DESC`. Queue priority and flags are metadata: Metal has a
+/// single command-queue object and does not expose the D3D12 priority classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueueDesc {
+    pub list_type: u32,
+    pub priority: i32,
+    pub flags: u32,
+    pub node_mask: u32,
+}
+
+impl QueueDesc {
+    pub(crate) fn parse(bytes: &[u8; QUEUE_DESC_BYTES]) -> Self {
+        Self {
+            list_type: u32::from_le_bytes(bytes[0..4].try_into().expect("queue type")),
+            priority: i32::from_le_bytes(bytes[4..8].try_into().expect("queue priority")),
+            flags: u32::from_le_bytes(bytes[8..12].try_into().expect("queue flags")),
+            node_mask: u32::from_le_bytes(bytes[12..16].try_into().expect("queue node mask")),
+        }
+    }
+
+    pub(crate) fn to_bytes(self) -> [u8; QUEUE_DESC_BYTES] {
+        let mut bytes = [0_u8; QUEUE_DESC_BYTES];
+        bytes[0..4].copy_from_slice(&self.list_type.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.priority.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.node_mask.to_le_bytes());
+        bytes
+    }
+
+    pub(crate) fn type_name(self) -> &'static str {
+        match self.list_type {
+            0 => "DIRECT",
+            1 => "BUNDLE",
+            2 => "COMPUTE",
+            3 => "COPY",
+            _ => "UNKNOWN",
+        }
+    }
+
+    pub(crate) fn validate(self) -> Result<(), &'static str> {
+        if !matches!(self.list_type, 0 | 2 | 3) {
+            return Err("D3D12_COMMAND_LIST_TYPE must be DIRECT, COMPUTE or COPY (BUNDLE is not a queue type)");
+        }
+        if !matches!(self.priority, 0 | 100 | 10_000) {
+            return Err("queue priority must be NORMAL, HIGH or GLOBAL_REALTIME");
+        }
+        if self.flags & !COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT != 0 {
+            return Err("queue flags contain an unsupported bit");
+        }
+        if self.node_mask > 1 {
+            return Err("queue node mask must address node 0 or 1");
+        }
+        Ok(())
+    }
+
+    /// The console's slot-48 descriptor is 32 bytes: the desktop fields followed by four
+    /// console words. The documented console mapping keeps the DISABLE_GPU_TIMEOUT bit, maps
+    /// type `0x10` to COPY, normalizes an unknown priority and uses the first node. The extra
+    /// words are retained by the caller for diagnostics, not given invented meanings.
+    pub(crate) fn parse_console(bytes: &[u8; 32]) -> Self {
+        let mut base = [0_u8; QUEUE_DESC_BYTES];
+        base.copy_from_slice(&bytes[..QUEUE_DESC_BYTES]);
+        let mut desc = Self::parse(&base);
+        if desc.list_type == 0x10 {
+            desc.list_type = 3;
+        }
+        // Console descriptors use the same bit 0 for the timeout policy as the canonical
+        // D3D12 value. Drop every other bit without inventing native state.
+        let timeout = desc.flags & COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT != 0;
+        desc.flags = if timeout { COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT } else { 0 };
+        if !matches!(desc.priority, 0 | 100 | 10_000) {
+            desc.priority = 0;
+        }
+        desc.node_mask = 0;
+        desc
+    }
+}
 
 /// The resource object table. The desktop `ID3D12Resource` table has fifteen entries through
 /// `GetHeapProperties`; the console object keeps the same prefix.
@@ -230,6 +369,17 @@ pub(crate) struct ResourceRecord {
     pub bytes: u64,
 }
 
+/// One guest-visible command queue. It owns one real `MTLCommandQueue` and one device
+/// reference; a final `Release` destroys both. A submission status is recorded only after Metal
+/// has returned from `wait_until_completed`.
+pub(crate) struct QueueRecord {
+    pub refs: u32,
+    pub desc: QueueDesc,
+    pub native: MetalCommandQueue,
+    pub submissions: u64,
+    pub last_submission: Option<MetalSubmission>,
+}
+
 impl ResourceRecord {
     pub(crate) fn buffer(&self) -> Option<&MetalBuffer> {
         match &self.native {
@@ -316,7 +466,9 @@ pub(crate) const DEVICE_METHODS: [&str; DEVICE_SLOT_COUNT] = {
     methods[13] = "D3D12CheckFeatureSupport";
     methods[26] = "D3D12GetCustomHeapProperties";
     methods[27] = "D3D12CreateCommittedResource";
+    methods[36] = "D3D12CreateFence";
     methods[37] = "D3D12GetDeviceRemovedReason";
+    methods[48] = "D3D12CreateCommandQueueX";
     methods[49] = "D3D12DeviceSlot49";
     methods
 };
@@ -332,7 +484,9 @@ pub(crate) fn argument_count(function: &str) -> Option<usize> {
         "D3D12CheckFeatureSupport" => 4,
         "D3D12GetCustomHeapProperties" => 4,
         "D3D12CreateCommandQueue" => 4,
+        "D3D12CreateCommandQueueX" => 4,
         "D3D12CreateCommittedResource" => 8,
+        "D3D12CreateFence" => 5,
         "D3D12DeviceSlot49" => 8,
         "D3D12DeviceUnsupported" => 8,
         _ => return None,
@@ -386,6 +540,14 @@ pub(crate) struct State {
     pub(crate) texture_creates: u64,
     pub(crate) live_native_bytes: u64,
     pub(crate) last_resource_error: Option<String>,
+    pub(crate) queues: HashMap<u64, QueueRecord>,
+    pub(crate) free_queue_objects: Vec<u64>,
+    pub(crate) queue_creates: u64,
+    pub(crate) queue_releases: u64,
+    pub(crate) queue_submissions: u64,
+    pub(crate) last_queue_type: Option<u32>,
+    pub(crate) last_queue_submission: Option<String>,
+    pub(crate) last_queue_error: Option<String>,
 }
 
 impl State {
@@ -411,6 +573,14 @@ impl State {
             texture_creates: 0,
             live_native_bytes: 0,
             last_resource_error: None,
+            queues: HashMap::new(),
+            free_queue_objects: Vec::new(),
+            queue_creates: 0,
+            queue_releases: 0,
+            queue_submissions: 0,
+            last_queue_type: None,
+            last_queue_submission: None,
+            last_queue_error: None,
         }
     }
 
@@ -503,6 +673,26 @@ impl State {
         Some(record)
     }
 
+    pub(crate) fn queue(&self, storage: u64) -> Option<&QueueRecord> {
+        self.queues.get(&storage)
+    }
+
+    pub(crate) fn queue_mut(&mut self, storage: u64) -> Option<&mut QueueRecord> {
+        self.queues.get_mut(&storage)
+    }
+
+    pub(crate) fn add_queue(&mut self, storage: u64, record: QueueRecord) {
+        self.queue_creates = self.queue_creates.saturating_add(1);
+        self.queues.insert(storage, record);
+    }
+
+    pub(crate) fn take_queue(&mut self, storage: u64) -> Option<QueueRecord> {
+        let record = self.queues.remove(&storage)?;
+        self.queue_releases = self.queue_releases.saturating_add(1);
+        self.free_queue_objects.push(storage);
+        Some(record)
+    }
+
     pub(crate) fn status(&self) -> Status {
         Status {
             create_calls: self.create_calls,
@@ -529,6 +719,13 @@ impl State {
                 .count() as u64,
             live_native_bytes: self.live_native_bytes,
             last_resource_error: self.last_resource_error.clone(),
+            queues_created: self.queue_creates,
+            queues_live: self.queues.len() as u64,
+            queue_releases: self.queue_releases,
+            queue_submissions: self.queue_submissions,
+            last_queue_type: self.last_queue_type,
+            last_queue_submission: self.last_queue_submission.clone(),
+            last_queue_error: self.last_queue_error.clone(),
         }
     }
 }
@@ -552,6 +749,13 @@ pub struct Status {
     pub textures_live: u64,
     pub live_native_bytes: u64,
     pub last_resource_error: Option<String>,
+    pub queues_created: u64,
+    pub queues_live: u64,
+    pub queue_releases: u64,
+    pub queue_submissions: u64,
+    pub last_queue_type: Option<u32>,
+    pub last_queue_submission: Option<String>,
+    pub last_queue_error: Option<String>,
 }
 
 #[cfg(test)]
@@ -585,5 +789,35 @@ mod tests {
             CreateParameters::parse(&bytes),
             CreateParameters { version: SDK_VERSION }
         );
+    }
+
+    #[test]
+    fn queue_flags_use_the_canonical_timeout_bit_and_console_types_normalize() {
+        let mut desktop = [0_u8; QUEUE_DESC_BYTES];
+        desktop[8..12].copy_from_slice(&COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT.to_le_bytes());
+        let desc = QueueDesc::parse(&desktop);
+        assert_eq!(desc.flags, COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT);
+        assert!(desc.validate().is_ok());
+
+        desktop[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(QueueDesc::parse(&desktop).validate().is_err());
+
+        desktop[8..12].copy_from_slice(&0_u32.to_le_bytes());
+        desktop[4..8].copy_from_slice(&100_i32.to_le_bytes());
+        assert!(QueueDesc::parse(&desktop).validate().is_ok());
+        desktop[4..8].copy_from_slice(&1_i32.to_le_bytes());
+        assert!(QueueDesc::parse(&desktop).validate().is_err());
+
+        let mut console = [0_u8; 32];
+        console[0..4].copy_from_slice(&0x10_u32.to_le_bytes());
+        console[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        console[12..16].copy_from_slice(&7_u32.to_le_bytes());
+        let desc = QueueDesc::parse_console(&console);
+        assert_eq!(desc.list_type, 3);
+        assert_eq!(desc.flags, COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT);
+        assert_eq!(desc.node_mask, 0);
+
+        console[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(QueueDesc::parse_console(&console).list_type, 2);
     }
 }

@@ -100,7 +100,7 @@ applies the Microsoft x64 calling convention.
 | `vcruntime140` / CRT string | `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strchr`, `strtok_s` | 3/1/2/3 | `windows` | bounded/chunked guest-memory semantics; `strchr` reports the first matching byte; `strtok_s` updates the guest context and writes token terminators; explicit refusal beyond the 1 MiB scan limit | yes | unit + real-title trace |
 | `advapi32` | `RegOpenKeyW`, `RegQueryValueExW`, `RegCloseKey` | 3, 6, 1 | `GdkImport` | synthetic monotonic handles for predefined hives; HKLM OEM `ConsoleMode` is a synthetic `0x60` DWORD (the lowest value whose returned status the caller accepts; zero trips its assertion), every other value is `ERROR_FILE_NOT_FOUND`, a closed handle is invalid | yes | unit |
 | `d3d12_xs` | `D3D12ConfigureVirtualMemoryX` | 1 | `GdkImport` | policy validation only; no device | no | unit |
-| `d3d12_xs` | `D3D12XboxCreateDevice` | 4 | `GdkImport` | genuine Metal-backed `ID3D12Device11` guest COM object; implemented device slots 0–2, 7, 13, 26, 27, 37; slot 27 creates real Metal buffer/texture `ID3D12Resource` objects; queues and swap chains return `E_NOTIMPL` | yes for graphics | unit + GTA VI real-title trace + app resource probe |
+| `d3d12_xs` | `D3D12XboxCreateDevice` | 4 | `GdkImport` | genuine Metal-backed `ID3D12Device11` guest COM object; implemented device slots 0–2, 7, 13, 26, 27, 37 and queue slots 8/48; slot 27 creates real Metal buffer/texture `ID3D12Resource` objects; slot 8 and console slot 48 create real DIRECT/COMPUTE/COPY `MTLCommandQueue` objects; slot 36 (`CreateFence`) is an explicit `E_NOTIMPL` refusal; swap chains remain unimplemented | yes for graphics | unit + GTA VI real-title trace + app resource/queue probes |
 | `d3d12_xs` | `D3D12SerializeVersionedRootSignature` | 0 (see note) | `GdkImport` | **unresolved**, direct call is an explicit `NotSupported`; no fake object | yes for graphics | refusal test |
 
 `D3D12SerializeVersionedRootSignature` is not in the `D3D12X*` prefix group in
@@ -111,8 +111,11 @@ RIID, output) and is bound. The observed GTA VI call passes a null adapter, the 
 `RSP+0x1b0`, the `ID3D12Device11` IID and a stack output pointer. Device creation returns a guest
 vtable whose entries are host tokens; no guest bytes are executed as host methods and no dummy
 device pointer is returned. Device slot 27 (`D3D12CreateCommittedResource`) validates and
-dispatches to the real Metal buffer/texture backend. `D3D12CreateCommandQueue` remains the
-current `E_NOTIMPL` boundary, so GTA VI still stops before its first resource request.
+dispatches to the real Metal buffer/texture backend. Device slot 8 creates a desktop
+`ID3D12CommandQueue`; console slot 48 creates its 32-byte-description queue variant (type `0x10`
+maps to COPY `3`). A non-empty `ExecuteCommandLists` is still an explicit refusal until command lists
+exist. The title's current out-of-scope boundary is device slot 36 (`CreateFence`), not queue
+creation.
 
 Other `xgameruntime` or `xmem` exports remain `Unresolved` at load time rather than bound to a
 guess. The resolver's `XThreadingImpl` object and task-queue lifecycle are implemented; of the

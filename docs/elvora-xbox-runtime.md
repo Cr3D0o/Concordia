@@ -144,7 +144,7 @@ protections are enforced by the arena rather than assumed.
 | --- | --- | --- |
 | `xgameruntime.dll` | initialize/uninitialize, initialized query, title id out-parameter, activate/deactivate, active query | Xbox Live, suspend/resume, user sign-in |
 | `xmem.dll` | heap range reserved inside the loaded guest space, 64 KiB allocation granularity, fixed-address requests inside the heap, free, statistics; default `XMemAlloc`/`XMemFree` are explicit zero-attribute partials | physical-page, GPU-memory, hooks, tools-memory and title-budget APIs |
-| `d3d12_xs.dll` | `D3D12ConfigureVirtualMemoryX` policy validation; unsupported graphics exports return a structured refusal | device, queues, swap chains, root signatures |
+| `d3d12_xs.dll` | `D3D12ConfigureVirtualMemoryX` policy validation; genuine Metal-backed device, buffers/textures and DIRECT/COMPUTE/COPY command queues; unsupported graphics exports return a structured refusal | fences, command-list execution, swap chains, root signatures |
 
 `xgameruntime.dll` also implements the six API-impl resolver exports, an `XThreadingImpl` COM
 object and the task-queue lifecycle; `XNetworkingImpl` is refused with the documented
@@ -172,7 +172,8 @@ Implemented and tested:
 * A D3D12.X-shaped command list (`Clear`, `Draw`) lowers onto the engine's software `GpuBackend`,
   so a translated stream produces real CPU pixels (`lower` is covered by a rasterisation test).
   This is not a guest D3D12 command stream. The separate D3D12.X device path now has a real Metal
-  buffer/texture backend, but it has no command queue or command-list execution yet.
+  buffer/texture backend and real DIRECT/COMPUTE/COPY command queues; command-list execution and fences
+  remain outside the current part.
 * An RDNA program container parses up to `s_endpgm` (`0xBF81_0000`) with a bounded scan and
   explicit empty/unterminated/oversized errors.
 * A scalar shader IR emits Metal Shading Language text; the test checks structure, not compilation
@@ -405,7 +406,8 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
 3. The DirectStorage factory, staging allocation and read-only file path are implemented, but real
    queue/completion semantics are not.
 4. Per-thread TLS attach/detach callbacks, `ExitThread` and APC delivery are incomplete.
-5. `d3d12_xs` has a genuine device and real buffer/texture creation, but no command queue, so no
+5. `d3d12_xs` has a genuine device, real buffer/texture creation and five live DIRECT/COMPUTE
+   queues in the current title run, but command lists, fences and a presenter are missing, so no
    frame is ever produced by the title.
 6. RDNA decoding and resource binding do not exist, so no title shader can be translated.
 
@@ -418,7 +420,7 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
    this is the main path to reducing the 428 unresolved imports (plus 4 partial).
 3. Add real DirectStorage queue/completion semantics behind the existing factory and staging path.
 4. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
-5. Add a command queue, command-list execution and a swap chain over the existing Metal device and
+5. Add command-list execution, fences and a swap chain over the existing Metal device, queue and
    resource backend, then connect the translated pipeline to that path.
 6. Decode the RDNA instruction subset needed by the first translated shader with an authoritative
    ISA reference, then bind resources and root signatures.

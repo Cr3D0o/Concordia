@@ -789,6 +789,12 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             Err(error) => println!("R RESOURCE: BLOCKED — {error}"),
         }
     }
+    if std::env::var_os("ELVORA_ARCANE_QUEUE_PROBE").is_some() {
+        match gdk.d3d12_queue_probe(&mut loaded) {
+            Ok(report) => println!("Q QUEUE: READY — {report}"),
+            Err(error) => println!("Q QUEUE: BLOCKED — {error}"),
+        }
+    }
     let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
     let entry = loaded.entry;
     let mut interpreter = Interpreter::new()
@@ -860,6 +866,25 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.resource_failures
             )
         };
+        let queues = if status.queues_created == 0 {
+            "; no command queue was created".to_owned()
+        } else {
+            let queue_type = match status.last_queue_type {
+                Some(0) => "DIRECT",
+                Some(1) => "BUNDLE",
+                Some(2) => "COMPUTE",
+                Some(3) => "COPY",
+                _ => "none",
+            };
+            format!(
+                "; queues created={} live={} submissions={} last_type={} last_submission={}",
+                status.queues_created,
+                status.queues_live,
+                status.queue_submissions,
+                queue_type,
+                status.last_queue_submission.as_deref().unwrap_or("none")
+            )
+        };
         gfx_line = match (status.create_calls, status.created, status.last_create_hresult) {
             (0, _, _) => match &metal_info {
                 Some(info) => format!(
@@ -869,7 +894,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 None => "H GFX: BLOCKED — Metal device unavailable; 0 frame(s)".to_owned(),
             },
             (_, true, Some(0)) => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}; command queues and a presented frame are not implemented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}; fences and a presented frame are not implemented",
                 status.create_calls,
                 status.object.unwrap_or(0),
                 status.device.as_deref().unwrap_or("unknown"),
@@ -877,7 +902,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.last_method_hresult.unwrap_or(0)
             ),
             (_, false, Some(0)) if status.created_any => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}; no frame is presented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}; no frame is presented",
                 status.create_calls,
                 status.last_method.as_deref().unwrap_or("none"),
                 status.last_method_hresult.unwrap_or(0)

@@ -8,8 +8,8 @@ use std::fmt;
 
 #[cfg(target_os = "macos")]
 pub use crate::metal_backend::{
-    MetalBackend, MetalBuffer, MetalInfo, MetalResourceStorage, MetalTexture, MetalTextureSpec,
-    MetalTextureType,
+    MetalBackend, MetalBuffer, MetalCommandQueue, MetalCommandStatus, MetalInfo,
+    MetalResourceStorage, MetalSubmission, MetalTexture, MetalTextureSpec, MetalTextureType,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +117,8 @@ pub enum GpuError {
     Present(String),
     /// A real Metal allocation was refused or would be invalid. No substitute is created.
     Resource(String),
+    /// A Metal command queue or command-buffer submission was invalid or did not complete.
+    Submission(String),
     /// Metal has no usable system device. This is never replaced by a software GPU.
     Unavailable(String),
 }
@@ -129,6 +131,7 @@ impl fmt::Display for GpuError {
             }
             Self::Present(message) => f.write_str(message),
             Self::Resource(message) => f.write_str(message),
+            Self::Submission(message) => f.write_str(message),
             Self::Unavailable(message) => f.write_str(message),
         }
     }

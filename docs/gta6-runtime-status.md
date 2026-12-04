@@ -3,8 +3,49 @@
 This is an evidence report for the read-only package at
 `/Volumes/T7 Shield/PS5/GTA6`. It records what the runtime actually did and where it stopped. It
 does not claim that GTA VI is playable or that Xbox services are emulated. A genuine Metal-backed
-D3D12.X device and a real buffer/texture backend now exist on the native ARCANE path; there is
-still no command queue, swap chain or presented frame.
+D3D12.X device, real buffer/texture resources and real DIRECT/COMPUTE/COPY command queues now exist on
+the native ARCANE path; fences, command-list execution, a swap chain and a presented frame do
+not.
+
+## Part 4 command queues (2026-12-04)
+
+The native D3D12.X device now creates real command queues backed by one `MTLCommandQueue` per
+guest queue. Both the desktop device slot 8 and the console slot 48 are implemented. The console
+slot uses its 32-byte descriptor: the first 16 bytes are the desktop queue fields and the last
+four words are retained for diagnostics. The console type `0x10` maps to COPY (`3`), while raw
+type `2` is COMPUTE; flags retain only `DISABLE_GPU_TIMEOUT` (`0x1`), an unknown priority
+becomes NORMAL and the first node is used.
+
+The GTA VI release trace now records **five successful queue creations**: one DIRECT queue at
+slot 8 and four console COMPUTE queues at slot 48. The title then calls device slot 36
+(`CreateFence`), which is deliberately still `E_NOTIMPL` and writes no fence object. No guest
+`ExecuteCommandLists` call is observed, so title-level command submission is not claimed.
+
+```text
+D3D12CreateCommandQueue desc=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, ...] type=DIRECT priority=0 flags=0x0 node=1
+D3D12CreateCommandQueue args=[14b1c0000, a0fa07a60, 1461e0648, 148759ff8] -> value=0x0 status=success
+D3D12CreateCommandQueueX desc=[2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, ...] type=COMPUTE priority=0 flags=0x1 node=0
+D3D12CreateCommandQueueX args=[14b1c0000, a0fa07a60, 1461e0648, 1475e7038] -> value=0x0 status=success
+... three more slot-48 COMPUTE queues -> value=0x0 status=success
+D3D12CreateFence args=[14b1c0000, 0, 1, 1461e0618, a0fa07920] -> value=0x80004001 status=success
+```
+
+The app-level `Q QUEUE` diagnostic creates a DIRECT queue through the same guest ABI, submits an
+empty Metal command buffer through `ExecuteCommandLists(0, null)`, then submits a real Metal blit
+fill and verifies all 64 bytes. It is an Elvora integration diagnostic, not a GTA guest
+submission. The actual built app printed:
+
+```text
+R RESOURCE: READY — real Metal buffer 4096 bytes gpu=0x10000018000; upload Map/Unmap verified; real Metal texture 64x64 RGBA8 (RGBA8Unorm); resources_created=3 failures=0 live=0
+Q QUEUE: READY — real Metal queue type=DIRECT submissions=2 empty=Completed fill=Completed filled=64/64 queues_created=1 live=0
+H GFX: PARTIAL — genuine Metal-backed D3D12.X device created (3 call(s), object 0x14b0b0000, device "Apple M3"); last method "D3D12CreateFence" hr=0x80004001; unsupported slots none; resources created=4 live_buffers=0 live_textures=0 native_bytes_est=0 failures=0; queues created=6 live=5 submissions=2 last_type=DIRECT last_submission=Completed; fences and a presented frame are not implemented
+```
+
+The title-only run reports `queues created=5 live=5 submissions=0`; the five live queues keep
+their device references, and the final `D3D12CreateFence` refusal is the current boundary. Queue
+lifetime, invalid descriptors/IIDs/outputs, release handling and empty/non-empty submission
+behavior are covered by focused tests. A non-empty guest list is refused with `E_NOTIMPL` because
+command allocators and command lists are outside this part.
 
 ## Part 3 resource backend (2026-12-04)
 
@@ -36,13 +77,13 @@ J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)
 K START: STOPPED — instruction budget 290000000 reached after 290000000 instruction(s); no sustained startup; 0 frame(s)
 ```
 
-The same app without the probe still created and released the genuine device after 290,000,000
-instructions, with `D3D12CreateCommandQueue` refused by `E_NOTIMPL` (`0x80004001`). GTA VI does
-not itself reach resource creation in these runs: the command queue is still the boundary.
+At Part 3 time, the same app without the probe still created and released the genuine device
+after 290,000,000 instructions, with `D3D12CreateCommandQueue` refused by `E_NOTIMPL`
+(`0x80004001`). Part 4 now creates that queue; the historical statement is retained as history.
 
 ## Native ARCANE start — current boundary (2026-12-04)
 
-### Current boundary: command queue creation (2026-12-04, Part 2/3)
+### Historical boundary: command queue creation (2026-12-04, Part 2/3)
 
 The native run now creates a genuine `ID3D12Device11` backed by the one Metal device from Part 1.
 A release `arcane xbox-start` run with a **290,000,000**-instruction diagnostic budget bound
