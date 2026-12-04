@@ -8,7 +8,7 @@
 
 One native macOS launcher, with its clean-room Rust engine and read-only Xbox tools built in.
 
-[![Latest release](https://img.shields.io/github/v/release/Cr3D0o/Elvora?style=flat-square&label=release&color=6D28D9)](https://github.com/Cr3D0o/Elvora/releases/latest)
+[![Release](https://img.shields.io/badge/release-0.2.0-6D28D9?style=flat-square)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![License](https://img.shields.io/badge/license-source--available-2563EB?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-111111?style=flat-square&logo=apple)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-14%2B-111111?style=flat-square)](https://github.com/Cr3D0o/Elvora/releases/latest)
@@ -182,7 +182,7 @@ Elvora is **source-available**, not open source. The proposed **Elvora Source-Av
 - **Separately licensed components** keep their own licence: `elvora-launcher/gpl/victory-bridge` is GPL-3.0-or-later, is not built into `Elvora.app` and is not linked by any Elvora crate. See [elvora-launcher/gpl/README.md](elvora-launcher/gpl/README.md).
 - **Prior releases** distributed under GPL-2.0 remain available under that licence. The new licence does not revoke rights already granted for those releases.
 
-Permission requests go through the project's public repository: [github.com/Cr3D0o/Elvora](https://github.com/Cr3D0o/Elvora). No private contact address is published here. Have the terms reviewed by qualified counsel before relying on them.
+Permission requests go through the project's repository: [github.com/Cr3D0o/Elvora](https://github.com/Cr3D0o/Elvora). No private contact address is published here. Have the terms reviewed by qualified counsel before relying on them.
 
 ---
 
