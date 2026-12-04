@@ -3,12 +3,46 @@
 This is an evidence report for the read-only package at
 `/Volumes/T7 Shield/PS5/GTA6`. It records what the runtime actually did and where it stopped. It
 does not claim that GTA VI is playable or that Xbox services are emulated. A genuine Metal-backed
-D3D12.X device now exists on the native ARCANE path; there is still no command queue, swap chain
-or presented frame.
+D3D12.X device and a real buffer/texture backend now exist on the native ARCANE path; there is
+still no command queue, swap chain or presented frame.
+
+## Part 3 resource backend (2026-12-04)
+
+The D3D12.X device now implements slot 27, `CreateCommittedResource`. A buffer or texture
+request is parsed from guest memory, validated, and allocated through the same
+`Arc<MetalBackend>` that owns the single system `MTLDevice`. The returned guest object is an
+`ID3D12Resource` with a 15-slot host-token vtable; it is not a placeholder.
+
+- `UPLOAD`/`READBACK` buffers use shared Metal storage and a guest mirror; `DEFAULT` and GPU-only
+  custom heaps use private Metal storage. Descriptor alignment (0 or 64 KiB) is enforced, while
+  Metal owns the native placement.
+- Textures support the common RGBA/BGRA, R16/R32, depth/stencil and BC families, with dimension,
+  mip, array/depth and sample validation. Unsupported requests return `E_INVALIDARG` without a
+  fabricated resource.
+- `Map`/`Unmap` copy through the guest mirror, `GetDesc` returns the validated descriptor,
+  `GetGPUVirtualAddress` returns the real Metal buffer address, and final `Release` frees the
+  native allocation and balances the device reference. Invalid and released handles are refused.
+
+### App run evidence
+
+The built `Elvora.app` was launched with its diagnostic Play path and
+`ELVORA_ARCANE_RESOURCE_PROBE=1`. That opt-in diagnostic drives the D3D12.X resource routes
+through the Elvora/ARCANE call path; it is separate from GTA's guest execution. It printed:
+
+```text
+R RESOURCE: READY — real Metal buffer 4096 bytes gpu=0x10000018000; real Metal texture 64x64 RGBA8 (RGBA8Unorm); resources_created=2 failures=0 live=0
+H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after 2 call(s); last method "slot 8 (unsupported)" hr=0x80004001; unsupported slots [8]; resources created=2 live_buffers=0 live_textures=0 native_bytes=0 failures=0; no frame is presented
+J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)
+K START: STOPPED — instruction budget 290000000 reached after 290000000 instruction(s); no sustained startup; 0 frame(s)
+```
+
+The same app without the probe still created and released the genuine device after 290,000,000
+instructions, with `D3D12CreateCommandQueue` refused by `E_NOTIMPL` (`0x80004001`). GTA VI does
+not itself reach resource creation in these runs: the command queue is still the boundary.
 
 ## Native ARCANE start — current boundary (2026-12-04)
 
-### Current boundary: command queue creation (2026-12-04, Part 2)
+### Current boundary: command queue creation (2026-12-04, Part 2/3)
 
 The native run now creates a genuine `ID3D12Device11` backed by the one Metal device from Part 1.
 A release `arcane xbox-start` run with a **290,000,000**-instruction diagnostic budget bound

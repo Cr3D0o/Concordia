@@ -783,6 +783,12 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     if let Ok(backend) = &metal {
         gdk.set_metal_backend(Arc::clone(backend));
     }
+    if std::env::var_os("ELVORA_ARCANE_RESOURCE_PROBE").is_some() {
+        match gdk.d3d12_resource_probe(&mut loaded) {
+            Ok(report) => println!("R RESOURCE: READY — {report}"),
+            Err(error) => println!("R RESOURCE: BLOCKED — {error}"),
+        }
+    }
     let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
     let entry = loaded.entry;
     let mut interpreter = Interpreter::new()
@@ -842,6 +848,18 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         } else {
             format!("{:?}", status.unsupported_slots)
         };
+        let resources = if status.resources_created == 0 {
+            String::new()
+        } else {
+            format!(
+                "; resources created={} live_buffers={} live_textures={} native_bytes={} failures={}",
+                status.resources_created,
+                status.buffers_live,
+                status.textures_live,
+                status.live_native_bytes,
+                status.resource_failures
+            )
+        };
         gfx_line = match (status.create_calls, status.created, status.last_create_hresult) {
             (0, _, _) => match &metal_info {
                 Some(info) => format!(
@@ -851,7 +869,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 None => "H GFX: BLOCKED — Metal device unavailable; 0 frame(s)".to_owned(),
             },
             (_, true, Some(0)) => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}; command queues and a presented frame are not implemented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}; command queues and a presented frame are not implemented",
                 status.create_calls,
                 status.object.unwrap_or(0),
                 status.device.as_deref().unwrap_or("unknown"),
@@ -859,7 +877,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.last_method_hresult.unwrap_or(0)
             ),
             (_, false, Some(0)) if status.created_any => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}; no frame is presented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}; no frame is presented",
                 status.create_calls,
                 status.last_method.as_deref().unwrap_or("none"),
                 status.last_method_hresult.unwrap_or(0)

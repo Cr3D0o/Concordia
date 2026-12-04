@@ -149,6 +149,7 @@ dependencies = [
  "arcane-cpu",
  "arcane-mem",
  "arcane-platform",
+ "metal",
  "xbox-detect",
 ]
 

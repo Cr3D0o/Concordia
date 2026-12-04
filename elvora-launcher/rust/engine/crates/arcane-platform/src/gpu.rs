@@ -7,7 +7,10 @@
 use std::fmt;
 
 #[cfg(target_os = "macos")]
-pub use crate::metal_backend::{MetalBackend, MetalInfo};
+pub use crate::metal_backend::{
+    MetalBackend, MetalBuffer, MetalInfo, MetalResourceStorage, MetalTexture, MetalTextureSpec,
+    MetalTextureType,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgba8 {
@@ -112,6 +115,8 @@ pub trait GpuBackend {
 pub enum GpuError {
     InvalidSize(u32, u32),
     Present(String),
+    /// A real Metal allocation was refused or would be invalid. No substitute is created.
+    Resource(String),
     /// Metal has no usable system device. This is never replaced by a software GPU.
     Unavailable(String),
 }
@@ -123,6 +128,7 @@ impl fmt::Display for GpuError {
                 write!(f, "invalid framebuffer size {width}x{height}")
             }
             Self::Present(message) => f.write_str(message),
+            Self::Resource(message) => f.write_str(message),
             Self::Unavailable(message) => f.write_str(message),
         }
     }

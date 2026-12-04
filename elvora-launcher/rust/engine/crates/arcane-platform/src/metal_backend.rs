@@ -1,9 +1,18 @@
 //! The native Metal device boundary.
 //!
-//! This owns the one `MTLDevice` the engine will use. It deliberately creates no command queue,
-//! texture, shader library or drawable yet: Part 2 adds the D3D12.X objects on top of this device.
+//! This owns the one `MTLDevice` the engine will use. Part 2 builds the D3D12.X device on top of
+//! it; Part 3 adds real buffers and textures. Nothing here creates a second device, a command
+//! queue, a shader library or a drawable.
 
 use crate::gpu::GpuError;
+
+/// The storage mode requested for a native resource. D3D12 DEFAULT heaps map to `Private`;
+/// UPLOAD and READBACK heaps map to `Shared` so the CPU can address them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalResourceStorage {
+    Private,
+    Shared,
+}
 
 /// Facts reported by the actual `MTLDevice`. They are read from Metal, never guessed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +24,107 @@ pub struct MetalInfo {
     pub headless: bool,
     pub max_buffer_length: u64,
     pub recommended_max_working_set_size: u64,
+}
+
+/// A genuine `MTLBuffer` created by this backend. The wrapper reports the allocation's real
+/// length and GPU address; a shared buffer also exposes Metal's CPU-visible contents pointer.
+pub struct MetalBuffer {
+    buffer: metal::Buffer,
+    storage: MetalResourceStorage,
+}
+
+impl MetalBuffer {
+    pub fn len(&self) -> u64 {
+        self.buffer.length()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn gpu_address(&self) -> u64 {
+        self.buffer.gpu_address()
+    }
+
+    /// The CPU-visible Metal address for a shared buffer. Private buffers have no CPU mapping.
+    pub fn contents(&self) -> Option<*mut std::ffi::c_void> {
+        if self.storage != MetalResourceStorage::Shared {
+            return None;
+        }
+        let pointer = self.buffer.contents();
+        (!pointer.is_null()).then_some(pointer)
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.storage == MetalResourceStorage::Shared
+    }
+}
+
+/// The description of one native texture allocation. It deliberately contains only fields that
+/// have a direct Metal mapping; format and usage validation happens in the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalTextureType {
+    D1,
+    D1Array,
+    D2,
+    D2Array,
+    D3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MetalTextureSpec {
+    pub texture_type: MetalTextureType,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub mip_levels: u32,
+    pub array_length: u32,
+    pub sample_count: u32,
+    pub pixel_format: metal::MTLPixelFormat,
+    pub storage: MetalResourceStorage,
+    pub render_target: bool,
+    pub shader_write: bool,
+}
+
+/// A genuine `MTLTexture`. Every getter reads the created Metal object rather than echoing the
+/// requested descriptor, so a driver substitution cannot masquerade as the requested texture.
+pub struct MetalTexture {
+    texture: metal::Texture,
+    storage: MetalResourceStorage,
+}
+
+impl MetalTexture {
+    pub fn width(&self) -> u32 {
+        u32::try_from(self.texture.width()).unwrap_or(0)
+    }
+
+    pub fn height(&self) -> u32 {
+        u32::try_from(self.texture.height()).unwrap_or(0)
+    }
+
+    pub fn depth(&self) -> u32 {
+        u32::try_from(self.texture.depth()).unwrap_or(0)
+    }
+
+    pub fn mip_levels(&self) -> u32 {
+        u32::try_from(self.texture.mipmap_level_count()).unwrap_or(0)
+    }
+
+    pub fn array_length(&self) -> u32 {
+        u32::try_from(self.texture.array_length()).unwrap_or(0)
+    }
+
+    pub fn sample_count(&self) -> u32 {
+        u32::try_from(self.texture.sample_count()).unwrap_or(0)
+    }
+
+    pub fn pixel_format(&self) -> metal::MTLPixelFormat {
+        self.texture.pixel_format()
+    }
+
+    pub fn storage(&self) -> MetalResourceStorage {
+        self.storage
+    }
 }
 
 /// The engine's genuine Metal device. It is created once through [`MetalBackend::initialize`] and
@@ -40,8 +150,8 @@ impl MetalBackend {
         Ok(Self { device })
     }
 
-    /// The real Metal device. Part 2's D3D12.X device, queues, textures and pipelines must use
-    /// this object rather than creating a second graphics subsystem.
+    /// The real Metal device. The D3D12.X device and every resource must use this object rather
+    /// than creating a second graphics subsystem.
     pub fn device(&self) -> &metal::Device {
         &self.device
     }
@@ -59,11 +169,260 @@ impl MetalBackend {
             recommended_max_working_set_size: self.device.recommended_max_working_set_size(),
         }
     }
+
+    /// Allocate a real Metal buffer. A zero or over-device-size request is refused before Metal is
+    /// called; a nil or short allocation is refused after it, so no caller receives a fake
+    /// resource.
+    pub fn allocate_buffer(
+        &self,
+        length: u64,
+        storage: MetalResourceStorage,
+    ) -> Result<MetalBuffer, GpuError> {
+        let limit = self.device.max_buffer_length();
+        if length == 0 {
+            return Err(GpuError::Resource(
+                "a Metal buffer cannot have zero length".to_owned(),
+            ));
+        }
+        if length > limit {
+            return Err(GpuError::Resource(format!(
+                "buffer length {length} exceeds this Metal device's maximum {limit}"
+            )));
+        }
+        let options = match storage {
+            MetalResourceStorage::Private => metal::MTLResourceOptions::StorageModePrivate,
+            MetalResourceStorage::Shared => metal::MTLResourceOptions::StorageModeShared,
+        };
+        let buffer = self.device.new_buffer(length, options);
+        let actual = buffer.length();
+        if actual == 0 || actual < length {
+            return Err(GpuError::Resource(format!(
+                "Metal refused a {length}-byte buffer (allocated {actual} bytes)"
+            )));
+        }
+        if buffer.gpu_address() == 0 {
+            return Err(GpuError::Resource(
+                "Metal returned a buffer without a GPU address".to_owned(),
+            ));
+        }
+        if storage == MetalResourceStorage::Shared && buffer.contents().is_null() {
+            return Err(GpuError::Resource(
+                "Metal returned a shared buffer without CPU-visible contents".to_owned(),
+            ));
+        }
+        Ok(MetalBuffer { buffer, storage })
+    }
+
+    /// Allocate a real Metal texture. The descriptor is validated before creation and every
+    /// dimension is read back from the created object before it is returned.
+    pub fn allocate_texture(&self, spec: &MetalTextureSpec) -> Result<MetalTexture, GpuError> {
+        validate_texture(spec)?;
+
+        let texture_type = match (spec.texture_type, spec.sample_count > 1) {
+            (MetalTextureType::D1, _) => metal::MTLTextureType::D1,
+            (MetalTextureType::D1Array, _) => metal::MTLTextureType::D1Array,
+            (MetalTextureType::D3, _) => metal::MTLTextureType::D3,
+            (MetalTextureType::D2Array, false) => metal::MTLTextureType::D2Array,
+            (MetalTextureType::D2, false) => metal::MTLTextureType::D2,
+            (MetalTextureType::D2Array, true) => metal::MTLTextureType::D2MultisampleArray,
+            (MetalTextureType::D2, true) => metal::MTLTextureType::D2Multisample,
+        };
+
+        let descriptor = metal::TextureDescriptor::new();
+        descriptor.set_texture_type(texture_type);
+        descriptor.set_pixel_format(spec.pixel_format);
+        descriptor.set_width(u64::from(spec.width));
+        descriptor.set_height(u64::from(spec.height));
+        descriptor.set_depth(if texture_type == metal::MTLTextureType::D3 {
+            u64::from(spec.depth)
+        } else {
+            1
+        });
+        descriptor.set_mipmap_level_count(u64::from(spec.mip_levels));
+        descriptor.set_sample_count(u64::from(spec.sample_count));
+        descriptor.set_array_length(
+            if matches!(
+                texture_type,
+                metal::MTLTextureType::D2Array
+                    | metal::MTLTextureType::D2MultisampleArray
+                    | metal::MTLTextureType::D1Array
+            ) {
+                u64::from(spec.array_length)
+            } else {
+                1
+            },
+        );
+        descriptor.set_storage_mode(match spec.storage {
+            MetalResourceStorage::Private => metal::MTLStorageMode::Private,
+            MetalResourceStorage::Shared => metal::MTLStorageMode::Shared,
+        });
+        let mut usage = metal::MTLTextureUsage::ShaderRead;
+        if spec.shader_write {
+            usage |= metal::MTLTextureUsage::ShaderWrite;
+        }
+        if spec.render_target {
+            usage |= metal::MTLTextureUsage::RenderTarget;
+        }
+        descriptor.set_usage(usage);
+
+        let texture = self.device.new_texture(&descriptor);
+        if texture.width() == 0 || texture.pixel_format() == metal::MTLPixelFormat::Invalid {
+            return Err(GpuError::Resource(format!(
+                "Metal refused a {}x{}x{} texture with {:?}",
+                spec.width, spec.height, spec.depth, spec.pixel_format
+            )));
+        }
+        if texture.width() != u64::from(spec.width)
+            || texture.height() != u64::from(spec.height)
+            || (texture_type == metal::MTLTextureType::D3
+                && texture.depth() != u64::from(spec.depth))
+            || texture.mipmap_level_count() != u64::from(spec.mip_levels)
+            || texture.sample_count() != u64::from(spec.sample_count)
+            || texture.pixel_format() != spec.pixel_format
+            || (matches!(
+                texture_type,
+                metal::MTLTextureType::D2Array
+                    | metal::MTLTextureType::D2MultisampleArray
+                    | metal::MTLTextureType::D1Array
+            ) && texture.array_length() != u64::from(spec.array_length))
+        {
+            return Err(GpuError::Resource(format!(
+                "Metal substituted a different texture than requested: {}x{}x{} mips={} array={} samples={} format={:?}",
+                texture.width(),
+                texture.height(),
+                texture.depth(),
+                texture.mipmap_level_count(),
+                texture.array_length(),
+                texture.sample_count(),
+                texture.pixel_format()
+            )));
+        }
+        Ok(MetalTexture {
+            texture,
+            storage: spec.storage,
+        })
+    }
+}
+
+fn validate_texture(spec: &MetalTextureSpec) -> Result<(), GpuError> {
+    const MAX_DIMENSION: u32 = 16_384;
+    const MAX_3D_DEPTH: u32 = 2_048;
+    const MAX_ARRAY_LENGTH: u32 = 2_048;
+    const MAX_MIP_LEVELS: u32 = 16;
+    const MAX_SAMPLE_COUNT: u32 = 4;
+
+    if spec.width == 0 || spec.height == 0 || spec.depth == 0 {
+        return Err(GpuError::Resource(
+            "texture dimensions must all be non-zero".to_owned(),
+        ));
+    }
+    if spec.width > MAX_DIMENSION || spec.height > MAX_DIMENSION {
+        return Err(GpuError::Resource(format!(
+            "texture dimensions {}x{} exceed {MAX_DIMENSION}",
+            spec.width, spec.height
+        )));
+    }
+    if spec.depth > MAX_3D_DEPTH {
+        return Err(GpuError::Resource(format!(
+            "3D texture depth {} exceeds {MAX_3D_DEPTH}",
+            spec.depth
+        )));
+    }
+    if spec.array_length == 0 || spec.array_length > MAX_ARRAY_LENGTH {
+        return Err(GpuError::Resource(format!(
+            "texture array length {} is outside 1..={MAX_ARRAY_LENGTH}",
+            spec.array_length
+        )));
+    }
+    if spec.mip_levels == 0 || spec.mip_levels > MAX_MIP_LEVELS {
+        return Err(GpuError::Resource(format!(
+            "texture mip count {} is outside 1..={MAX_MIP_LEVELS}",
+            spec.mip_levels
+        )));
+    }
+    if spec.sample_count == 0 || spec.sample_count > MAX_SAMPLE_COUNT {
+        return Err(GpuError::Resource(format!(
+            "texture sample count {} is outside 1..={MAX_SAMPLE_COUNT}",
+            spec.sample_count
+        )));
+    }
+    if spec.sample_count > 1 && (spec.depth > 1 || spec.mip_levels > 1) {
+        return Err(GpuError::Resource(
+            "multisampled textures cannot have depth slices or mip levels".to_owned(),
+        ));
+    }
+    match spec.texture_type {
+        MetalTextureType::D1 | MetalTextureType::D1Array => {
+            if spec.height != 1 || spec.depth != 1 {
+                return Err(GpuError::Resource(
+                    "1D textures must have height 1 and depth 1".to_owned(),
+                ));
+            }
+        }
+        MetalTextureType::D2 | MetalTextureType::D2Array => {
+            if spec.depth != 1 {
+                return Err(GpuError::Resource(
+                    "2D textures must have depth 1".to_owned(),
+                ));
+            }
+        }
+        MetalTextureType::D3 => {
+            if spec.array_length != 1 {
+                return Err(GpuError::Resource(
+                    "3D textures cannot have an array length".to_owned(),
+                ));
+            }
+        }
+    }
+    if matches!(
+        spec.texture_type,
+        MetalTextureType::D1Array | MetalTextureType::D2Array
+    ) && spec.array_length < 2
+    {
+        return Err(GpuError::Resource(
+            "array textures need at least two elements".to_owned(),
+        ));
+    }
+    if !matches!(
+        spec.texture_type,
+        MetalTextureType::D1Array | MetalTextureType::D2Array
+    ) && spec.array_length != 1
+    {
+        return Err(GpuError::Resource(
+            "non-array textures need array length 1".to_owned(),
+        ));
+    }
+    if spec.pixel_format == metal::MTLPixelFormat::Invalid {
+        return Err(GpuError::Resource(
+            "texture pixel format is Invalid".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn backend() -> MetalBackend {
+        MetalBackend::initialize().expect("the test Mac has a Metal device")
+    }
+
+    fn rgba8_spec() -> MetalTextureSpec {
+        MetalTextureSpec {
+            texture_type: MetalTextureType::D2,
+            width: 64,
+            height: 32,
+            depth: 1,
+            mip_levels: 1,
+            array_length: 1,
+            sample_count: 1,
+            pixel_format: metal::MTLPixelFormat::RGBA8Unorm,
+            storage: MetalResourceStorage::Private,
+            render_target: false,
+            shader_write: false,
+        }
+    }
 
     #[test]
     fn a_missing_device_is_an_error_not_a_substitute() {
@@ -76,11 +435,91 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn initializes_the_real_system_metal_device() {
-        let backend = MetalBackend::initialize().expect("the test Mac has a Metal device");
+        let backend = backend();
         let info = backend.info();
         assert!(!info.name.is_empty(), "Metal reported an unnamed device");
         assert!(info.max_buffer_length > 0);
-        // The accessor exposes the device the backend retains, not a second device.
         assert_eq!(backend.device().name(), info.name);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn allocates_shared_and_private_buffers_with_real_lengths() {
+        let backend = backend();
+        let shared = backend
+            .allocate_buffer(16 * 1024, MetalResourceStorage::Shared)
+            .expect("shared buffer");
+        assert!(shared.is_shared());
+        assert!(shared.len() >= 16 * 1024);
+        assert!(shared.gpu_address() != 0);
+        assert!(shared.contents().is_some());
+
+        let private = backend
+            .allocate_buffer(16 * 1024, MetalResourceStorage::Private)
+            .expect("private buffer");
+        assert!(!private.is_shared());
+        assert!(private.len() >= 16 * 1024);
+        assert!(private.gpu_address() != 0);
+        assert!(private.contents().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn allocates_a_real_rgba8_texture() {
+        let backend = backend();
+        let texture = backend
+            .allocate_texture(&rgba8_spec())
+            .expect("RGBA8 texture");
+        assert_eq!(texture.width(), 64);
+        assert_eq!(texture.height(), 32);
+        assert_eq!(texture.depth(), 1);
+        assert_eq!(texture.mip_levels(), 1);
+        assert_eq!(texture.array_length(), 1);
+        assert_eq!(texture.sample_count(), 1);
+        assert_eq!(texture.pixel_format(), metal::MTLPixelFormat::RGBA8Unorm);
+        assert_eq!(texture.storage(), MetalResourceStorage::Private);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn allocates_a_real_depth_texture() {
+        let backend = backend();
+        let mut spec = rgba8_spec();
+        spec.pixel_format = metal::MTLPixelFormat::Depth32Float;
+        spec.render_target = true;
+        let texture = backend.allocate_texture(&spec).expect("depth texture");
+        assert_eq!(texture.width(), 64);
+        assert_eq!(texture.height(), 32);
+        assert_eq!(texture.pixel_format(), metal::MTLPixelFormat::Depth32Float);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refuses_zero_and_oversized_allocations() {
+        let backend = backend();
+        assert!(matches!(
+            backend.allocate_buffer(0, MetalResourceStorage::Shared),
+            Err(GpuError::Resource(_))
+        ));
+        assert!(matches!(
+            backend.allocate_buffer(
+                backend.info().max_buffer_length + 1,
+                MetalResourceStorage::Private
+            ),
+            Err(GpuError::Resource(_))
+        ));
+
+        let mut spec = rgba8_spec();
+        spec.width = 0;
+        assert!(matches!(
+            backend.allocate_texture(&spec),
+            Err(GpuError::Resource(_))
+        ));
+        let mut spec = rgba8_spec();
+        spec.width = 16_385;
+        assert!(matches!(
+            backend.allocate_texture(&spec),
+            Err(GpuError::Resource(_))
+        ));
     }
 }

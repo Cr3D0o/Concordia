@@ -3,8 +3,9 @@ import Foundation
 
 /// The native Xbox path: ARCANE's read-only `xbox-stages` report and its bounded native
 /// `xbox-start` attempt. The start maps and binds the title, runs its TLS callbacks and guest entry
-/// for a fixed instruction budget, and reports the first exact stop. It creates no graphics device,
-/// presents no frame, writes no game file and never starts VIctory.
+/// for a fixed instruction budget, and reports the first exact stop. The engine has a genuine
+/// Metal-backed D3D12.X device and resource backend, but presents no frame, writes no game file
+/// and never starts VIctory.
 public enum ArcanePlay {
     /// A report is text on a pipe: anything past this is not a report, and is cut rather than
     /// held in memory whole.

@@ -1124,6 +1124,15 @@ impl XboxDispatch {
                 probe: false,
             });
         }
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::RESOURCE_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "d3d12_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::d3d12_resource_token(index),
+                probe: false,
+            });
+        }
         if let Ok(mut gdk) = self.gdk.lock() {
             gdk.set_dynamic_exports(dynamic_exports);
         }

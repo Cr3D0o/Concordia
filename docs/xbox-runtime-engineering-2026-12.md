@@ -229,7 +229,7 @@ A second read-only review found four regressions that were fixed and covered by 
   `DStorageGetFactory` unresolved stop is historical.
 - GDK classes beyond `XThreadingImpl`: `XNetworkingImpl` is refused with the documented `0x80070032`; user, save, display, system and store classes are not modelled. Task queues have no worker pool and refuse callback submission; app-state notifications never fire; Winsock startup succeeds but no socket provider exists.
 - Per-thread TLS attach/detach callbacks, `ExitThread`, APC delivery and a general exception model.
-- D3D12.X device, queues, resources, root signatures, fences and swap chain; no Rust Metal backend.
+- D3D12.X device and Metal-backed resources exist; queues, root signatures, fences and swap chain are still missing.
 - RDNA2 decoding, resource binding and real shader pipeline creation.
 - CoreAudio output and GameController input backends; only WAV/file-backed backends exist.
 - TTDB/RDS5 TTPF/ADAT/AWC/BCn/BCPack decoding and streaming resource extraction.

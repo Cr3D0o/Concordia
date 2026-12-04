@@ -171,14 +171,15 @@ Implemented and tested:
 
 * A D3D12.X-shaped command list (`Clear`, `Draw`) lowers onto the engine's software `GpuBackend`,
   so a translated stream produces real CPU pixels (`lower` is covered by a rasterisation test).
-  This is not a guest D3D12 command stream and no Metal backend exists.
+  This is not a guest D3D12 command stream. The separate D3D12.X device path now has a real Metal
+  buffer/texture backend, but it has no command queue or command-list execution yet.
 * An RDNA program container parses up to `s_endpgm` (`0xBF81_0000`) with a bounded scan and
   explicit empty/unterminated/oversized errors.
 * A scalar shader IR emits Metal Shading Language text; the test checks structure, not compilation
   or execution by a Metal pipeline.
 
 Not implemented, and refused rather than approximated: decoding RDNA ALU instructions, resource
-binding, root signatures and a `MTLDevice`. `translate_to_msl` therefore rejects any program with
+binding, root signatures and Metal pipeline creation. `translate_to_msl` therefore rejects any program with
 real instructions and names the first word it cannot lower:
 
 ```text
@@ -404,7 +405,8 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
 3. The DirectStorage factory, staging allocation and read-only file path are implemented, but real
    queue/completion semantics are not.
 4. Per-thread TLS attach/detach callbacks, `ExitThread` and APC delivery are incomplete.
-5. `d3d12_xs` has no device, so no frame is ever produced by the title.
+5. `d3d12_xs` has a genuine device and real buffer/texture creation, but no command queue, so no
+   frame is ever produced by the title.
 6. RDNA decoding and resource binding do not exist, so no title shader can be translated.
 
 ## Next gates
@@ -416,8 +418,8 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
    this is the main path to reducing the 428 unresolved imports (plus 4 partial).
 3. Add real DirectStorage queue/completion semantics behind the existing factory and staging path.
 4. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
-5. Replace the `d3d12_xs` refusal with a device object and a command-queue translation onto the
-   existing `GpuBackend`, then add a real Metal backend behind that trait.
+5. Add a command queue, command-list execution and a swap chain over the existing Metal device and
+   resource backend, then connect the translated pipeline to that path.
 6. Decode the RDNA instruction subset needed by the first translated shader with an authoritative
    ISA reference, then bind resources and root signatures.
 7. Wire output audio to `WavSink` and a CoreAudio unit, and poll a GameController source in the

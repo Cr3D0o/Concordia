@@ -57,8 +57,9 @@ applies the Microsoft x64 calling convention.
    space). GDK exports go to [`Gdk::call`]; kernel32 thread exports go to the dispatch-level
    `ThreadRuntime`, which can allocate guest stacks, start host threads and wait on their handles.
 5. `D3D12XboxCreateDevice` now reaches a real handler that creates the guest COM device over
-   Part 1's Metal backend. Root-signature serialization remains unbound: a probed call stops at
-   the unresolved IAT, and a direct call to an unsupported D3D12.X export is an explicit refusal,
+   Part 1's Metal backend. The device's slot 27 creates real `ID3D12Resource` objects over the
+   same backend. Root-signature serialization remains unbound: a probed call stops at the
+   unresolved IAT, and a direct call to an unsupported D3D12.X export is an explicit refusal,
    never a silent success.
 
 ## Coverage matrix
@@ -99,7 +100,7 @@ applies the Microsoft x64 calling convention.
 | `vcruntime140` / CRT string | `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strchr`, `strtok_s` | 3/1/2/3 | `windows` | bounded/chunked guest-memory semantics; `strchr` reports the first matching byte; `strtok_s` updates the guest context and writes token terminators; explicit refusal beyond the 1 MiB scan limit | yes | unit + real-title trace |
 | `advapi32` | `RegOpenKeyW`, `RegQueryValueExW`, `RegCloseKey` | 3, 6, 1 | `GdkImport` | synthetic monotonic handles for predefined hives; HKLM OEM `ConsoleMode` is a synthetic `0x60` DWORD (the lowest value whose returned status the caller accepts; zero trips its assertion), every other value is `ERROR_FILE_NOT_FOUND`, a closed handle is invalid | yes | unit |
 | `d3d12_xs` | `D3D12ConfigureVirtualMemoryX` | 1 | `GdkImport` | policy validation only; no device | no | unit |
-| `d3d12_xs` | `D3D12XboxCreateDevice` | 4 | `GdkImport` | genuine Metal-backed `ID3D12Device11` guest COM object; implemented device slots 0–2, 7, 13, 26, 37; queues/resources/swap chains return `E_NOTIMPL` | yes for graphics | unit + GTA VI real-title trace |
+| `d3d12_xs` | `D3D12XboxCreateDevice` | 4 | `GdkImport` | genuine Metal-backed `ID3D12Device11` guest COM object; implemented device slots 0–2, 7, 13, 26, 27, 37; slot 27 creates real Metal buffer/texture `ID3D12Resource` objects; queues and swap chains return `E_NOTIMPL` | yes for graphics | unit + GTA VI real-title trace + app resource probe |
 | `d3d12_xs` | `D3D12SerializeVersionedRootSignature` | 0 (see note) | `GdkImport` | **unresolved**, direct call is an explicit `NotSupported`; no fake object | yes for graphics | refusal test |
 
 `D3D12SerializeVersionedRootSignature` is not in the `D3D12X*` prefix group in
@@ -109,7 +110,9 @@ unresolved and cannot be called. Implementing it requires an explicit 3-argument
 RIID, output) and is bound. The observed GTA VI call passes a null adapter, the creation block at
 `RSP+0x1b0`, the `ID3D12Device11` IID and a stack output pointer. Device creation returns a guest
 vtable whose entries are host tokens; no guest bytes are executed as host methods and no dummy
-device pointer is returned. `D3D12CreateCommandQueue` is the current `E_NOTIMPL` boundary.
+device pointer is returned. Device slot 27 (`D3D12CreateCommittedResource`) validates and
+dispatches to the real Metal buffer/texture backend. `D3D12CreateCommandQueue` remains the
+current `E_NOTIMPL` boundary, so GTA VI still stops before its first resource request.
 
 Other `xgameruntime` or `xmem` exports remain `Unresolved` at load time rather than bound to a
 guess. The resolver's `XThreadingImpl` object and task-queue lifecycle are implemented; of the
