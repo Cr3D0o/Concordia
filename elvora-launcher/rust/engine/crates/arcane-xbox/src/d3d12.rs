@@ -523,6 +523,7 @@ pub(crate) const DEVICE_METHODS: [&str; DEVICE_SLOT_COUNT] = {
     methods[2] = "D3D12Release";
     methods[7] = "D3D12GetNodeCount";
     methods[8] = "D3D12CreateCommandQueue";
+    methods[9] = "D3D12CreateCommandAllocator";
     methods[13] = "D3D12CheckFeatureSupport";
     methods[26] = "D3D12GetCustomHeapProperties";
     methods[27] = "D3D12CreateCommittedResource";
@@ -545,6 +546,7 @@ pub(crate) fn argument_count(function: &str) -> Option<usize> {
         "D3D12GetCustomHeapProperties" => 4,
         "D3D12CreateCommandQueue" => 4,
         "D3D12CreateCommandQueueX" => 4,
+        "D3D12CreateCommandAllocator" => 4,
         "D3D12CreateCommittedResource" => 8,
         "D3D12CreateFence" => 5,
         "D3D12DeviceSlot49" => 8,
@@ -934,6 +936,13 @@ mod tests {
             ]
         );
         assert_eq!(IID_IUNKNOWN[8..], [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+    }
+
+    #[test]
+    fn the_observed_slot_nine_is_named_and_unsupported() {
+        assert_eq!(DEVICE_METHODS[9], "D3D12CreateCommandAllocator");
+        assert!(is_device_method("D3D12CreateCommandAllocator"));
+        assert_eq!(argument_count("D3D12CreateCommandAllocator"), Some(4));
     }
 
     #[test]

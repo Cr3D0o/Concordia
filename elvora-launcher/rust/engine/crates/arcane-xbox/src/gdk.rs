@@ -4110,6 +4110,12 @@ impl Gdk {
             "D3D12CreateCommandQueue" => self.d3d12_create_command_queue(memory, arguments),
             "D3D12CreateCommandQueueX" => self.d3d12_create_command_queue_x(memory, arguments),
             "D3D12CreateFence" => self.d3d12_create_fence(memory, arguments),
+            "D3D12CreateCommandAllocator" => {
+                // The title's observed stop. Name the slot rather than losing it in the generic
+                // fallback; no allocator object is fabricated and the result stays E_NOTIMPL.
+                self.d3d12.note_unsupported(9, E_NOTIMPL as u32);
+                Ok((E_NOTIMPL, GdkStatus::Success))
+            }
             "D3D12DeviceSlot49" => {
                 self.d3d12.note_unsupported(49, E_NOTIMPL as u32);
                 Ok((E_NOTIMPL, GdkStatus::Success))
