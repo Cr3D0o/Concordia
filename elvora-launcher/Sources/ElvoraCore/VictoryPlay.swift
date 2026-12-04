@@ -80,6 +80,259 @@ public enum VictoryPlay {
         public var errorDescription: String? { "\(title). \(message)" }
     }
 
+    /// One installation/readiness check, with the path or reason the panel should show.
+    public struct Readiness: Equatable, Sendable {
+        public enum Requirement: String, CaseIterable, Sendable {
+            case script, wine, wineserver, d3dMetal, victory, profile, title, packages, prefix
+
+            public var title: String {
+                switch self {
+                case .script: return "VIctory script"
+                case .wine: return "Wine"
+                case .wineserver: return "wineserver"
+                case .d3dMetal: return "D3DMetal"
+                case .victory: return "victory.exe"
+                case .profile: return "VIctory profile"
+                case .title: return "Game executable"
+                case .packages: return "Flat game packages"
+                case .prefix: return "Wine prefix"
+                }
+            }
+        }
+
+        public struct Item: Equatable, Sendable {
+            public let requirement: Requirement
+            public let ready: Bool
+            public let detail: String
+        }
+
+        public let items: [Item]
+
+        public var isReady: Bool { items.allSatisfy(\.ready) }
+        public var missing: [Item] { items.filter { !$0.ready } }
+        public var summary: String {
+            if isReady { return "All VIctory prerequisites are ready." }
+            return missing.map { "\($0.requirement.title): \($0.detail)" }.joined(separator: "\n")
+        }
+    }
+
+    /// The cache stage used to expose a nested dump as VIctory's flat package layout. The path
+    /// includes a stable hash of the source executable so two dumps with the same folder name
+    /// cannot share or overwrite each other's stage. A symlink stage copies no game bytes.
+    public static func stageRoot(for executable: URL,
+                                 home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        let folder = executable.deletingLastPathComponent().lastPathComponent
+        let name = folder.isEmpty ? "game" : folder
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in executable.standardizedFileURL.path.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return home.appendingPathComponent("Library/Caches/Elvora/Victory/\(name)-\(String(hash, radix: 16))-stage",
+                                           isDirectory: true)
+    }
+
+    /// The pre-hash stage name. It is recognized only after the symlinks are verified, so an old
+    /// or unrelated stage cannot be launched for a different source.
+    private static func legacyStageRoot(for executable: URL,
+                                        home: URL) -> URL {
+        let name = executable.deletingLastPathComponent().lastPathComponent
+        return home.appendingPathComponent("Library/Caches/Elvora/Victory/\(name)-stage", isDirectory: true)
+    }
+
+    private static func verifiedStage(_ stage: URL, for executable: URL,
+                                      fileManager: FileManager) -> URL? {
+        let folder = executable.deletingLastPathComponent().standardizedFileURL
+        let candidate = stage.appendingPathComponent(executable.lastPathComponent)
+        let sourceRPF = folder.appendingPathComponent("Game/appdata0.rpf")
+        guard fileManager.fileExists(atPath: stage.appendingPathComponent("appdata0.rpf").path),
+              fileManager.fileExists(atPath: candidate.path),
+              candidate.resolvingSymlinksInPath().standardizedFileURL
+                == executable.resolvingSymlinksInPath().standardizedFileURL,
+              stage.appendingPathComponent("appdata0.rpf").resolvingSymlinksInPath().standardizedFileURL
+                == sourceRPF.resolvingSymlinksInPath().standardizedFileURL,
+              let entries = try? fileManager.contentsOfDirectory(at: stage, includingPropertiesForKeys: [.isSymbolicLinkKey],
+                                                                  options: []),
+              !entries.isEmpty else { return nil }
+        // Every link must stay inside this dump. A stale legacy stage can have the right
+        // executable and appdata0 while a data/ or pack/ link points at another copy.
+        let folderPrefix = folder.path.hasSuffix("/") ? folder.path : folder.path + "/"
+        for entry in entries {
+            guard (try? entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true else { return nil }
+            let target = entry.resolvingSymlinksInPath().standardizedFileURL.path
+            guard target == folder.path || target.hasPrefix(folderPrefix) else { return nil }
+        }
+        return candidate
+    }
+
+    /// The staged executable when a verified stage for this exact dump exists, otherwise nil.
+    public static func stagedExecutable(for executable: URL,
+                                        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                        fileManager: FileManager = .default) -> URL? {
+        for stage in [stageRoot(for: executable, home: home), legacyStageRoot(for: executable, home: home)] {
+            if let candidate = verifiedStage(stage, for: executable, fileManager: fileManager) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    public static func needsStaging(for executable: URL,
+                                    home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                    fileManager: FileManager = .default) -> Bool {
+        let folder = executable.deletingLastPathComponent()
+        guard !fileManager.fileExists(atPath: folder.appendingPathComponent("appdata0.rpf").path),
+              fileManager.fileExists(atPath: folder.appendingPathComponent("Game/appdata0.rpf").path) else {
+            return false
+        }
+        return stagedExecutable(for: executable, home: home, fileManager: fileManager) == nil
+    }
+
+    /// A stage directory this implementation may replace: it contains only symlinks, never a copy
+    /// of a game file.
+    private static func isSymlinkOnlyDirectory(_ stage: URL, fileManager: FileManager) -> Bool {
+        guard let entries = try? fileManager.contentsOfDirectory(at: stage, includingPropertiesForKeys: [.isSymbolicLinkKey],
+                                                                 options: []) else { return false }
+        return !entries.isEmpty && entries.allSatisfy { entry in
+            (try? entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+        }
+    }
+
+    /// Makes a flat APFS symlink view of a nested dump. The executable and every file directly
+    /// under `Game/` are linked into the stage; `data/` and `pack/` remain directory symlinks, so
+    /// their original relative paths keep working. No game bytes are copied.
+    public static func stageGameFiles(for executable: URL,
+                                      home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                      fileManager: FileManager = .default) throws -> URL {
+        let folder = executable.deletingLastPathComponent()
+        if fileManager.fileExists(atPath: folder.appendingPathComponent("appdata0.rpf").path) {
+            return executable
+        }
+        let nested = folder.appendingPathComponent("Game", isDirectory: true)
+        guard fileManager.fileExists(atPath: nested.appendingPathComponent("appdata0.rpf").path) else {
+            throw Failure("The game packages are not flat",
+                          "No appdata0.rpf was found beside \(executable.path) or in \(nested.path).")
+        }
+        if let existing = stagedExecutable(for: executable, home: home, fileManager: fileManager) {
+            return existing
+        }
+        let stage = stageRoot(for: executable, home: home)
+        if fileManager.fileExists(atPath: stage.path) {
+            guard isSymlinkOnlyDirectory(stage, fileManager: fileManager) else {
+                throw Failure("The staging folder is incomplete",
+                              "\(stage.path) exists and is not only symlinks; remove that staging folder and try again.")
+            }
+            try fileManager.removeItem(at: stage)
+        }
+        let temporary = stage.deletingLastPathComponent()
+            .appendingPathComponent(".\(stage.lastPathComponent)-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: temporary, withIntermediateDirectories: true)
+        do {
+            let stagedExecutable = temporary.appendingPathComponent(executable.lastPathComponent)
+            try fileManager.createSymbolicLink(at: stagedExecutable, withDestinationURL: executable)
+            for item in try fileManager.contentsOfDirectory(at: nested, includingPropertiesForKeys: nil,
+                                                            options: [.skipsHiddenFiles]) {
+                try fileManager.createSymbolicLink(at: temporary.appendingPathComponent(item.lastPathComponent),
+                                                   withDestinationURL: item)
+            }
+            try fileManager.moveItem(at: temporary, to: stage)
+            return stage.appendingPathComponent(executable.lastPathComponent)
+        } catch {
+            try? fileManager.removeItem(at: temporary)
+            throw error
+        }
+    }
+
+    /// Collects every prerequisite instead of throwing the first one, so the panel can show a
+    /// complete checklist before Play. `plan` remains the strict gate and repeats the checks it
+    /// needs before starting the script.
+    public static func readiness(executable original: URL,
+                                 environment: [String: String] = ProcessInfo.processInfo.environment,
+                                 script: URL? = nil,
+                                 physicalMemory: UInt64? = nil,
+                                 home: URL? = nil,
+                                 fileManager: FileManager = .default) -> Readiness {
+        let manager = fileManager
+        let home = home ?? manager.homeDirectoryForCurrentUser
+        let originalFolder = original.deletingLastPathComponent()
+        let executable = manager.fileExists(atPath: originalFolder.appendingPathComponent("appdata0.rpf").path)
+            ? original
+            : (stagedExecutable(for: original, home: home, fileManager: manager) ?? original)
+        var roots: [URL] = []
+        if let path = environment["VICTORY_ROOT"] ?? environment["ELVORA_VICTORY_ROOT"], !path.isEmpty {
+            roots.append(URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
+        }
+        if let path = environment["ELVORA_VICTORY_SCRIPT"], !path.isEmpty {
+            roots.append(URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
+        }
+        roots.append(userCheckout)
+        roots.append(sourceRoot)
+        if let resources = Bundle.main.resourceURL {
+            roots.append(resources.appendingPathComponent("victory", isDirectory: true))
+        }
+        let script = script ?? roots.map { $0.appendingPathComponent("tools/macos/victory.sh") }
+            .first { manager.isExecutableFile(atPath: $0.path) }
+        let root = script?.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            ?? roots.first
+        let wine: URL? = {
+            if let explicit = environment["WINE"], !explicit.isEmpty {
+                let url = URL(fileURLWithPath: (explicit as NSString).expandingTildeInPath)
+                return manager.isExecutableFile(atPath: url.path) ? url : nil
+            }
+            guard let root else { return nil }
+            let cache = home.appendingPathComponent("Library/Caches/victory-macos/target/wine-cx/bin/wine")
+            return [root.appendingPathComponent("target/wine-cx/bin/wine"), cache]
+                .first { manager.isExecutableFile(atPath: $0.path) }
+        }()
+        let wineRoot = wine?.deletingLastPathComponent().deletingLastPathComponent()
+        let metal = wineRoot?.appendingPathComponent("lib/external/D3DMetal.framework")
+        let metalVersion = metal.flatMap { d3dMetalVersion($0, fileManager: manager) }
+        let victory = root?.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
+        let profileName: String = {
+            if let set = environment["VICTORY_SET"], !set.isEmpty { return set }
+            let gb = (physicalMemory ?? ProcessInfo.processInfo.physicalMemory) / (1 << 30)
+            switch gb { case 32...: return "m1max"; case 24..<32: return "24gb"; default: return "16gb" }
+        }()
+        let profile = root?.appendingPathComponent("tools/macos/sets/\(profileName).txt")
+        let gameFolder = executable.deletingLastPathComponent()
+        let prefix = URL(fileURLWithPath: environment["WINEPREFIX"] ??
+                         root?.appendingPathComponent("target/wineprefix-play").path ?? "")
+        let hasPrefix = manager.fileExists(atPath: prefix.path)
+
+        var items: [Readiness.Item] = []
+        items.append(.init(requirement: .script, ready: script != nil,
+                           detail: script?.path ?? "No tools/macos/victory.sh was found. Set VICTORY_ROOT or run setup."))
+        items.append(.init(requirement: .wine, ready: wine != nil,
+                           detail: wine?.path ?? "No Wine under target/wine-cx. Run ./setup.sh."))
+        items.append(.init(requirement: .wineserver,
+                           ready: wine.map { manager.isExecutableFile(atPath: $0.deletingLastPathComponent().appendingPathComponent("wineserver").path) } ?? false,
+                           detail: wine.map { $0.deletingLastPathComponent().appendingPathComponent("wineserver").path }
+                               ?? "wineserver is missing beside Wine."))
+        items.append(.init(requirement: .d3dMetal,
+                           ready: metalVersion.map(supportsD3DMetal) ?? false,
+                           detail: metalVersion.map { "GPTK \($0) at \(metal?.path ?? "")" }
+                               ?? "D3DMetal is missing or unreadable. Install Apple's Game Porting Toolkit 4.0 beta 3 or newer."))
+        items.append(.init(requirement: .victory, ready: victory.map { manager.isExecutableFile(atPath: $0.path) } ?? false,
+                           detail: victory?.path ?? "victory.exe is missing. Run ./setup.sh."))
+        items.append(.init(requirement: .profile,
+                           ready: profile.map { manager.fileExists(atPath: $0.path) && ((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0 } ?? false,
+                           detail: profile?.path ?? "No VIctory profile was found."))
+        items.append(.init(requirement: .title, ready: manager.isReadableFile(atPath: executable.path),
+                           detail: executable.path))
+        let flatArchive = gameFolder.appendingPathComponent("appdata0.rpf")
+        let nestedArchive = gameFolder.appendingPathComponent("Game/appdata0.rpf")
+        items.append(.init(requirement: .packages, ready: manager.fileExists(atPath: flatArchive.path),
+                           detail: manager.fileExists(atPath: flatArchive.path) ? flatArchive.path
+                               : manager.fileExists(atPath: nestedArchive.path)
+                                   ? "appdata0.rpf is nested at \(nestedArchive.path); VIctory needs it beside the executable."
+                                   : "appdata0.rpf is missing beside \(gameFolder.path)."))
+        items.append(.init(requirement: .prefix,
+                           ready: !hasPrefix || manager.fileExists(atPath: prefix.appendingPathComponent("drive_c").path),
+                           detail: hasPrefix ? prefix.path : "\(prefix.path) will be created on the first Wine run."))
+        return Readiness(items: items)
+    }
+
     /// The vendored checkout, used only when the external one is absent.
     public static var sourceRoot: URL {
         URL(fileURLWithPath: #filePath)
@@ -138,6 +391,19 @@ public enum VictoryPlay {
         guard isOutside(executable, root) else {
             throw Failure("The game folder is inside the VIctory checkout",
                           "Move the dump outside \(root.path); VIctory refuses paths below its own repository.")
+        }
+        let victory = root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
+        guard manager.isExecutableFile(atPath: victory.path) else {
+            throw Failure("VIctory is not built",
+                          "victory.exe is missing at \(victory.path). Run ./setup.sh in \(root.path).")
+        }
+        let startup = gameFolder.appendingPathComponent("appdata0.rpf")
+        guard manager.fileExists(atPath: startup.path) else {
+            let nested = gameFolder.appendingPathComponent("Game/appdata0.rpf")
+            let hint = manager.fileExists(atPath: nested.path)
+                ? "appdata0.rpf is nested at \(nested.path). VIctory needs every package's files directly beside the executable; use a flat staging folder or move them up."
+                : "appdata0.rpf is missing beside \(executable.path)."
+            throw Failure("The game packages are not flat", hint)
         }
 
         var environment = environment
@@ -374,6 +640,40 @@ public enum VictoryPlay {
                           "Install Apple's Game Porting Toolkit 4.0 beta 3 or newer and re-run ./setup.sh in \(root.path). "
                           + "Expected \(metal.path).")
         }
+        guard let version = d3dMetalVersion(metal, fileManager: fileManager), supportsD3DMetal(version) else {
+            throw Failure("D3DMetal is incomplete",
+                          "\(metal.path) must contain D3DMetal 4.0 beta 3 or newer with its Info.plist and binary. "
+                          + "Re-run ./setup.sh in \(root.path) after installing Apple's current Game Porting Toolkit.")
+        }
+    }
+
+    private static func d3dMetalVersion(_ framework: URL, fileManager: FileManager) -> String? {
+        let candidates = [framework.appendingPathComponent("Versions/A/Resources/Info.plist"),
+                          framework.appendingPathComponent("Contents/Info.plist"),
+                          framework.appendingPathComponent("Resources/Info.plist")]
+        for plist in candidates {
+            guard let data = try? Data(contentsOf: plist),
+                  let object = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  let version = object["CFBundleShortVersionString"] as? String else { continue }
+            let binary = framework.appendingPathComponent("Versions/A/D3DMetal")
+            let top = framework.appendingPathComponent("D3DMetal")
+            guard fileManager.isExecutableFile(atPath: binary.path) || fileManager.isExecutableFile(atPath: top.path) else {
+                return nil
+            }
+            return version
+        }
+        return nil
+    }
+
+    private static func supportsD3DMetal(_ version: String) -> Bool {
+        let lower = version.lowercased()
+        let numbers = lower.split(separator: "b").first?.split(separator: ".").compactMap { Int($0) } ?? []
+        guard let major = numbers.first else { return false }
+        if major != 4 { return major > 4 }
+        let minor = numbers.dropFirst().first ?? 0
+        if minor > 0 { return true }
+        guard let bIndex = lower.firstIndex(of: "b") else { return true }
+        return (Int(lower[lower.index(after: bIndex)...].prefix { $0.isNumber }) ?? 0) >= 3
     }
 
     private static func resolveProfile(_ requested: String?, root: URL, memory: UInt64?,

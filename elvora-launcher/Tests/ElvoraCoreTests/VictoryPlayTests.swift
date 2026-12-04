@@ -24,7 +24,7 @@ final class VictoryPlayTests: XCTestCase {
         quit = root.appendingPathComponent("state/quit")
         try manager.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
         try manager.createDirectory(at: wine.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try manager.createDirectory(at: checkout.appendingPathComponent("target/wine-cx/lib/external/D3DMetal.framework"), withIntermediateDirectories: true)
+        try manager.createDirectory(at: checkout.appendingPathComponent("target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources"), withIntermediateDirectories: true)
         try manager.createDirectory(at: checkout.appendingPathComponent("tools/macos/sets"), withIntermediateDirectories: true)
         for profile in VictoryPlay.supportedProfiles {
             try "VICTORY_OUTPUT=1280x720\n".write(to: checkout.appendingPathComponent("tools/macos/sets/\(profile).txt"),
@@ -35,7 +35,21 @@ final class VictoryPlayTests: XCTestCase {
         try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         try "wine\n".write(to: wine, atomically: true, encoding: .utf8)
         try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wine.path)
+        let wineserver = wine.deletingLastPathComponent().appendingPathComponent("wineserver")
+        try "wineserver\n".write(to: wineserver, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wineserver.path)
         try Data("MZ".utf8).write(to: game)
+        try Data("rpf".utf8).write(to: game.deletingLastPathComponent().appendingPathComponent("appdata0.rpf"))
+        let framework = checkout.appendingPathComponent("target/wine-cx/lib/external/D3DMetal.framework")
+        try Data("metal".utf8).write(to: framework.appendingPathComponent("Versions/A/D3DMetal"))
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: framework.appendingPathComponent("Versions/A/D3DMetal").path)
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "4.0b3"],
+                                                       format: .xml, options: 0)
+        try plist.write(to: framework.appendingPathComponent("Versions/A/Resources/Info.plist"))
+        let victory = checkout.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
+        try manager.createDirectory(at: victory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("MZ".utf8).write(to: victory)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: victory.path)
     }
 
     override func tearDownWithError() throws {
@@ -93,6 +107,132 @@ final class VictoryPlayTests: XCTestCase {
             let failure = error as? VictoryPlay.Failure
             XCTAssertEqual(failure?.title, "No such VIctory profile")
             XCTAssertTrue(failure?.message.contains("16gb") ?? false)
+        }
+    }
+
+    func testReadinessChecksEveryPrerequisiteAndListsWhatIsMissing() throws {
+        let ready = VictoryPlay.readiness(executable: game, environment: [:], script: script,
+                                          physicalMemory: 8 << 30, home: root, fileManager: manager)
+        XCTAssertTrue(ready.isReady, ready.summary)
+        XCTAssertEqual(ready.items.count, 9)
+
+        try manager.removeItem(at: checkout.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
+        try manager.removeItem(at: game.deletingLastPathComponent().appendingPathComponent("appdata0.rpf"))
+        let missing = VictoryPlay.readiness(executable: game, environment: [:], script: script,
+                                            physicalMemory: 8 << 30, home: root, fileManager: manager)
+        XCTAssertFalse(missing.isReady)
+        XCTAssertEqual(Set(missing.missing.map(\.requirement)), [.victory, .packages])
+        XCTAssertTrue(missing.summary.contains("victory.exe"))
+    }
+
+    func testAMissingVictoryBinaryIsRefused() throws {
+        try manager.removeItem(at: checkout.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
+        XCTAssertThrowsError(try plan()) { error in
+            let failure = error as? VictoryPlay.Failure
+            XCTAssertEqual(failure?.title, "VIctory is not built")
+            XCTAssertTrue(failure?.message.contains("setup.sh") ?? false)
+        }
+    }
+
+    func testANestedLayoutNamesTheStagingNeed() throws {
+        let flat = game.deletingLastPathComponent().appendingPathComponent("appdata0.rpf")
+        let nested = game.deletingLastPathComponent().appendingPathComponent("Game")
+        try manager.createDirectory(at: nested, withIntermediateDirectories: true)
+        try manager.moveItem(at: flat, to: nested.appendingPathComponent("appdata0.rpf"))
+        XCTAssertThrowsError(try plan()) { error in
+            let failure = error as? VictoryPlay.Failure
+            XCTAssertEqual(failure?.title, "The game packages are not flat")
+            XCTAssertTrue(failure?.message.contains("staging") ?? false)
+        }
+    }
+
+    func testANestedDumpIsStagedWithSymlinksAndBecomesReady() throws {
+        let flat = game.deletingLastPathComponent().appendingPathComponent("appdata0.rpf")
+        let nested = game.deletingLastPathComponent().appendingPathComponent("Game")
+        try manager.createDirectory(at: nested, withIntermediateDirectories: true)
+        try manager.moveItem(at: flat, to: nested.appendingPathComponent("appdata0.rpf"))
+        let staged = try VictoryPlay.stageGameFiles(for: game, home: root, fileManager: manager)
+        XCTAssertEqual(staged.resolvingSymlinksInPath(), game.resolvingSymlinksInPath())
+        let stagedRPF = staged.deletingLastPathComponent().appendingPathComponent("appdata0.rpf")
+        XCTAssertEqual(try stagedRPF.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink, true)
+        XCTAssertEqual(stagedRPF.resolvingSymlinksInPath(), nested.appendingPathComponent("appdata0.rpf").resolvingSymlinksInPath())
+        XCTAssertEqual(try Data(contentsOf: stagedRPF), Data("rpf".utf8))
+        XCTAssertTrue(manager.fileExists(atPath: nested.appendingPathComponent("appdata0.rpf").path))
+        let readiness = VictoryPlay.readiness(executable: game, environment: [:], script: script,
+                                              physicalMemory: 8 << 30, home: root, fileManager: manager)
+        XCTAssertTrue(readiness.isReady, readiness.summary)
+    }
+
+    func testALegacyStageIsUsedOnlyWhenItsLinksResolveToThisDump() throws {
+        let flat = game.deletingLastPathComponent().appendingPathComponent("appdata0.rpf")
+        let nested = game.deletingLastPathComponent().appendingPathComponent("Game")
+        try manager.createDirectory(at: nested, withIntermediateDirectories: true)
+        try manager.moveItem(at: flat, to: nested.appendingPathComponent("appdata0.rpf"))
+        let legacy = root.appendingPathComponent("Library/Caches/Elvora/Victory/game-stage")
+        try manager.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try manager.createSymbolicLink(at: legacy.appendingPathComponent(game.lastPathComponent),
+                                       withDestinationURL: game)
+        try manager.createSymbolicLink(at: legacy.appendingPathComponent("appdata0.rpf"),
+                                       withDestinationURL: nested.appendingPathComponent("appdata0.rpf"))
+        XCTAssertEqual(VictoryPlay.stagedExecutable(for: game, home: root, fileManager: manager)?.resolvingSymlinksInPath(),
+                       game.resolvingSymlinksInPath())
+
+        let other = root.appendingPathComponent("other/game/game_scarlett_master.exe")
+        let otherNested = other.deletingLastPathComponent().appendingPathComponent("Game")
+        try manager.createDirectory(at: otherNested, withIntermediateDirectories: true)
+        try Data("MZ".utf8).write(to: other)
+        try Data("other-rpf".utf8).write(to: otherNested.appendingPathComponent("appdata0.rpf"))
+        XCTAssertNil(VictoryPlay.stagedExecutable(for: other, home: root, fileManager: manager))
+        XCTAssertTrue(VictoryPlay.needsStaging(for: other, home: root, fileManager: manager))
+    }
+
+    func testAMixedLegacyStageIsRefused() throws {
+        let flat = game.deletingLastPathComponent().appendingPathComponent("appdata0.rpf")
+        let nested = game.deletingLastPathComponent().appendingPathComponent("Game")
+        try manager.createDirectory(at: nested, withIntermediateDirectories: true)
+        try manager.moveItem(at: flat, to: nested.appendingPathComponent("appdata0.rpf"))
+        let legacy = root.appendingPathComponent("Library/Caches/Elvora/Victory/game-stage")
+        try manager.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try manager.createSymbolicLink(at: legacy.appendingPathComponent(game.lastPathComponent),
+                                       withDestinationURL: game)
+        try manager.createSymbolicLink(at: legacy.appendingPathComponent("appdata0.rpf"),
+                                       withDestinationURL: nested.appendingPathComponent("appdata0.rpf"))
+        let outside = root.appendingPathComponent("outside-package.rpf")
+        try Data("outside".utf8).write(to: outside)
+        try manager.createSymbolicLink(at: legacy.appendingPathComponent("mixed.rpf"),
+                                       withDestinationURL: outside)
+        XCTAssertNil(VictoryPlay.stagedExecutable(for: game, home: root, fileManager: manager))
+        XCTAssertTrue(VictoryPlay.needsStaging(for: game, home: root, fileManager: manager))
+    }
+
+    func testSameNamedDumpsGetSeparateVerifiedStages() throws {
+        let flat = game.deletingLastPathComponent().appendingPathComponent("appdata0.rpf")
+        let nested = game.deletingLastPathComponent().appendingPathComponent("Game")
+        try manager.createDirectory(at: nested, withIntermediateDirectories: true)
+        try manager.moveItem(at: flat, to: nested.appendingPathComponent("appdata0.rpf"))
+        let first = try VictoryPlay.stageGameFiles(for: game, home: root, fileManager: manager)
+
+        let other = root.appendingPathComponent("other/game/game_scarlett_master.exe")
+        let otherNested = other.deletingLastPathComponent().appendingPathComponent("Game")
+        try manager.createDirectory(at: otherNested, withIntermediateDirectories: true)
+        try Data("MZ".utf8).write(to: other)
+        try Data("other-rpf".utf8).write(to: otherNested.appendingPathComponent("appdata0.rpf"))
+        let second = try VictoryPlay.stageGameFiles(for: other, home: root, fileManager: manager)
+
+        XCTAssertNotEqual(first.deletingLastPathComponent(), second.deletingLastPathComponent())
+        XCTAssertEqual(first.resolvingSymlinksInPath(), game.resolvingSymlinksInPath())
+        XCTAssertEqual(second.resolvingSymlinksInPath(), other.resolvingSymlinksInPath())
+        XCTAssertNil(VictoryPlay.stagedExecutable(for: root.appendingPathComponent("elsewhere/game/game_scarlett_master.exe"),
+                                                  home: root, fileManager: manager))
+    }
+
+    func testAnOldD3DMetalIsRefused() throws {
+        let plist = checkout.appendingPathComponent("target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/Info.plist")
+        let old = try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "4.0b2"],
+                                                     format: .xml, options: 0)
+        try old.write(to: plist)
+        XCTAssertThrowsError(try plan()) { error in
+            XCTAssertEqual((error as? VictoryPlay.Failure)?.title, "D3DMetal is incomplete")
         }
     }
 

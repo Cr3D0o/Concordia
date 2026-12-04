@@ -356,24 +356,26 @@ used by the test suite.
   nor the VIctory checkout is copied into `Elvora.app`. The play action uses
   `/Users/kanishk/Documents/VIctory-macOS` when present, the vendored checkout
   otherwise, or `VICTORY_ROOT` / `ELVORA_VICTORY_SCRIPT`.
-- **No Windows-only crates built.** `victory-metal`, `victory-d3d12`,
-  `victory-dxgi`, `victory-hle`, `victory-loader`, `victorymsc*` and
-  `victoryfx*` are not compiled or tested here. The external checkout has a
-  built CrossOver Wine, but its D3DMetal framework, `victory.exe` and play
-  prefix are absent on this machine.
+- **No Windows-only crates built or linked by Elvora.** `victory-metal`,
+  `victory-d3d12`, `victory-dxgi`, `victory-hle`, `victory-loader`,
+  `victorymsc*` and `victoryfx*` are not compiled or tested by Elvora. The
+  external checkout's own `setup.sh` has built CrossOver Wine and
+  `victory.exe`; on 2026-12-04 GPTK 4.0b3 and `target/wineprefix-play` were
+  installed there.
 - **No shader data in the dump.** The shipped folder has no `.sgd` or `.lib`
   file, so `implib` and `shader` are verified against synthetic fixtures only.
   Shader databases live inside the game's archives; extracting them is a
   separate, user-driven step. `shader` refuses a file that merely contains the
   ASCII "SGD5" (the retail EXE does), because only a parsed database table is
   evidence of a container.
-- **Runtime path is partial.** `arcane xbox-load --victory` queries the build,
-  verifies and applies all three watchdog patches to guest memory, checks the
-  startup archive and then executes. It does not implement the unresolved
+- **ARCANE runtime path is partial.** `arcane xbox-load --victory` queries the
+  build, verifies and applies all three watchdog patches to guest memory, checks
+  the startup archive and then executes. It does not implement the unresolved
   imports, the graphics device, the shader compiler or the RPF9 table of
   contents, and it presents no frame. The measured stop is recorded in
-  `gta6-runtime-status.md`.
-- **No Metal/D3D12 device, swapchain, PSO or frame.**
+  `gta6-runtime-status.md`. The separate VIctory/Wine path did present a frame
+  on 2026-12-04; that is not an ARCANE frame.
+- **No Metal/D3D12 device, swapchain, PSO or frame on the ARCANE path.**
 
 ### 6.1 The Wine/VIctory play action
 
@@ -390,8 +392,11 @@ The plan follows the runtime's contract, not a reimplementation:
 - script: `<root>/tools/macos/victory.sh`, executable;
 - Wine: `WINE` when set, otherwise `<root>/target/wine-cx` or the
   `~/Library/Caches/victory-macos` fallback;
-- `<wine-root>/lib/external/D3DMetal.framework` exists;
-- the title is readable and outside the VIctory checkout.
+- `<wine-root>/lib/external/D3DMetal.framework` exists with a real D3DMetal
+  binary and version;
+- `victory.exe`, the selected VIctory profile and wineserver exist;
+- the title is readable and outside the VIctory checkout;
+- the package layout is flat, using an APFS symlink stage for a nested dump.
 
 The command is exactly the script's positional form:
 
@@ -403,9 +408,11 @@ The profile comes from the Mac's RAM (`16gb`, `24gb`, then `m1max`) unless
 `VICTORY_SET` is already set; `m5pro`, `m5air-16gb`, `fps30` and `zerocopy` are
 available through that override. Series S is used below 32 GB. The launcher sets
 `WINEPREFIX` (the persistent default), `VICTORY_GAME_DIR`, and a unique
-`VICTORY_QUIT_FILE` under `/tmp`. It does **not** check `appdata0.rpf` itself: a
-nested dump is left for the runtime to reject, so its own "Move every package's
-files up…" message reaches the log and the panel.
+`VICTORY_QUIT_FILE` under `/tmp`. Before Play it checks `appdata0.rpf` and the
+nested layout. For a nested dump it creates or reuses an APFS symlink stage in
+`~/Library/Caches/Elvora/Victory/<folder>-stage`; the panel also offers
+**Stage game files** and **Recheck**. The original dump is never copied or
+modified.
 
 Lifecycle:
 
@@ -421,13 +428,16 @@ Lifecycle:
 - a nonzero exit shows the last 40 log lines and the `crashes.log` path when the
   prefix has one.
 
-State on this machine: the external checkout exists and its CrossOver Wine is
-built, but `D3DMetal.framework`, `victory.exe` and the Wine prefix are not, so
-the action correctly stops at "D3DMetal is missing". The happy path was **not**
-executed end to end here. The 15 Swift tests cover the plan and exact arguments,
-profiles, the lock, a real quit-file stop, long-log status parsing, a corrupt
-lock and the crash-log locator. The panel also has an explicit setup button
-that opens `setup.sh` in Terminal, and quitting the launcher stops a live run
+State on this machine (2026-12-04): the external checkout exists, its CrossOver
+Wine is built, and GPTK 4.0b3, `victory.exe` and `target/wineprefix-play` were
+installed. The happy path ran end to end: the title rendered its Account Picker
+at 30 fps, then stopped cleanly with exit 0; the screenshot and hashes are in
+`gta6-runtime-status.md`. This is a VIctory/Wine frame, not an ARCANE frame and
+not gameplay. The 23 Swift focused tests cover the plan and exact arguments,
+profiles, readiness, staging, the lock, a real quit-file stop, long-log status
+parsing, a corrupt lock and the crash-log locator. The panel also has an
+explicit setup button that opens `setup.sh` in Terminal, **Stage game files**
+for a nested dump, and **Recheck**; quitting the launcher stops a live run
 through the same quit file. Starting the retail title still requires the user to
 install Apple's Game Porting Toolkit and run VIctory's `setup.sh`; the result
 then runs under Wine, not on ARCANE.

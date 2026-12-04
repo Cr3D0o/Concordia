@@ -3,7 +3,60 @@
 This is an evidence report for the read-only package at
 `/Volumes/T7 Shield/PS5/GTA6`. It records what the runtime actually did and where it stopped. It
 does not claim that GTA VI is playable, that Xbox services are emulated, or that a graphics device
-exists.
+exists **on the native ARCANE path**.
+
+## Verified VIctory + Game Porting Toolkit frame (2026-12-04)
+
+VIctory is a separate Wine/D3DMetal runtime, not ARCANE; this run does not change the native
+engine status below. The toolkit was verified before installation:
+
+- DMG: `~/Downloads/Game_Porting_Toolkit_4.0_beta_3.dmg`, 104,666,842 bytes,
+  SHA-256 `32ce206597e392267574a6c423ef80b9eab8b3c710d8957f011d2b106393b87b`.
+- Installed D3DMetal: `target/wine-cx/lib/external/D3DMetal.framework/Versions/A/D3DMetal`,
+  `CFBundleShortVersionString = 4.0b3`, with `libdxcompiler.dylib` present.
+- VIctory `setup.sh` completed with exit 0. `victory.exe` is 100 MB at
+  `target/x86_64-pc-windows-gnullvm/release/victory.exe`; the Wine prefix is
+  `target/wineprefix-play`. Wine remains the setup-produced CrossOver build (`wine-11.0`).
+
+The exFAT dump at `/Volumes/T7 Shield/PS5/GTA6` has its executable at the root and its packages
+under `Game/`. It was never copied or changed. An APFS cache stage at
+`~/Library/Caches/Elvora/Victory/GTA6-stage` exposes the nested files with 44 absolute symlinks
+(including `appdata0.rpf` and the `data/` and `pack/` directories), so VIctory sees the flat
+layout it requires without duplicating the 161 GB package set. That legacy path is recognized
+only after its symlinks are verified to point at this dump. New stages use a stable
+source-path hash (`<folder>-<hash>-stage`) so same-named dumps cannot share one. The launcher
+now creates and reuses a verified stage automatically for a nested dump, and the panel offers an
+explicit **Stage game files** row plus **Recheck**. The stage is a symlink view, not a copy; it
+does not itself enforce read-only access, so the no-write guarantee is a property of the run
+observed here, not of the filesystem links.
+
+The launch used:
+
+```sh
+VICTORY_GAME_DIR="$HOME/Library/Caches/Elvora/Victory/GTA6-stage" \
+WINEPREFIX="$HOME/Documents/VIctory-macOS/target/wineprefix-play" \
+VICTORY_SET=16gb ./tools/macos/victory.sh run \
+  'Z:\\Users\\kanishk\\Library\\Caches\\Elvora\\Victory\\GTA6-stage\\game_scarlett_master.exe' \
+  --console series-s --execute
+```
+
+The runtime log reached **30.0 fps / 33.3 ms per frame / 19 draws per frame** and reported
+`frame presented ... frame=1024`. A screen capture at that point shows the title's **Account
+Picker** frame with the VIctory overlay (`Americas | Victory 30 fps 33.3 ms/frame 19
+draws/frame`). Evidence:
+
+- `~/Library/Caches/Elvora/Victory/evidence/gta6-account-picker.png`, 2.5 MB,
+  SHA-256 `89f08a11541a0ed73759944599509711b11834b622e1efcddfbeff92668baef6`.
+- Monitor peak: swap **3,696.88 MB** used, minimum **72 MB** free pages, GPU **21–62%**,
+  `victory.exe` RSS around **538 MB** peak. The watchdog would have stopped the run above
+  **6,144 MB** swap or below **64 MB** free; neither threshold was reached.
+- The run was stopped through `VICTORY_QUIT_FILE`; it exited **0**, with no `wineserver -k`
+  fallback and no process left behind.
+
+This is evidence of a rendered title **frame at the Account Picker**, not gameplay: no click,
+key or controller input was injected, and the world/entry path was not reached. The native
+ARCANE path still has no graphics device or frame; its measured instruction progress below is
+unchanged.
 
 > **Runtime bridge + locked-ALU pass (2026-12-04).** `arcane xbox-load --victory`
 > consults the separate VIctory bridge, verifies all three known-build watchdog
@@ -18,7 +71,7 @@ exists.
 > `api-ms-win-crt-utility-l1-1-0.dll!qsort`, the next unresolved CRT import; the
 > probe is diagnostic, and the unresolved-import gate still refuses a normal
 > run. This is execution progress, not a playability claim: no graphics device,
-> frame or gameplay exists.
+> frame or gameplay exists **on the ARCANE path**.
 >
 > **Labelled Wine/VIctory play action (2026-12-04).** The launcher's Xbox Play
 > button no longer only opens the report: it attempts the one play path this
@@ -28,10 +81,11 @@ exists.
 > **does not run the title on ARCANE**, and the button, row and toast say so. It
 > checks the script, Wine and D3DMetal, then uses a lock, a per-run log and a
 > unique `VICTORY_QUIT_FILE`; Stop waits, then falls back to `wineserver -k`.
-> A nested dump is left for the runtime to reject so its own message reaches the
-> panel. This machine has the Wine build but not D3DMetal, `victory.exe` or the
-> prefix, so the action stops at "D3DMetal is missing" and its happy path was
-> not run end to end. The native engine still has no device, frame or gameplay;
+> A nested dump is now exposed through the APFS symlink stage (the earlier build
+> left it for the runtime to reject). The earlier "D3DMetal is missing" state is
+> historical: on 2026-12-04 GPTK 4.0b3, `victory.exe` and the prefix were
+> installed and the happy path rendered a frame; see the verified section above.
+> The native engine still has no device, frame or gameplay;
 > its measured 250M/263M-instruction progress is unchanged.
 >
 > **Support-DLL pass (2026-12-03) — supersedes the import counts below.** The loader now maps the
@@ -64,7 +118,7 @@ exists.
 > offsets/sizes were not separately dumped. This proves the
 > header/TOC read completes and every top-level archive opens; the trace does **not** independently
 > dump decoded TOC names/extents, and does **not** prove complete TOC extraction, a graphics device,
-> a frame or gameplay. The exact instruction count is measured:
+> a frame or gameplay **on the ARCANE path**. The exact instruction count is measured:
 > `instruction limit of 150000000 reached (instructions=150000000)`.
 >
 > At this commit the live `xbox-stages` result is **155 bound, 4 partial, 428 unresolved** across
@@ -158,7 +212,8 @@ exists.
 > against the real title. That gap is closed by the current run above. The pre-correction trace
 > remains useful history: at that time the next stop was `DStorageGetFactory`. The current run
 > now passes that factory, the staging-buffer slot, `OpenFile`, and real Win32 file reads. There
-> is still no rendering or gameplay, and no graphics device has been created. The sections below
+> is still no rendering or gameplay, and no graphics device has been created **on the ARCANE
+> path**. The sections below
 > retain historical counts where they describe older runs; where they conflict with the current
 > block, the current block wins.
 

@@ -160,6 +160,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
+| [docs/releases/0.3.0.md](docs/releases/0.3.0.md) | 0.3.0 release notes: VIctory readiness, APFS symlink staging and the verified Account Picker frame |
 | [docs/releases/0.2.0.md](docs/releases/0.2.0.md) | 0.2.0 release notes: the labelled Xbox play-through-VIctory action and its limits |
 | [rust/engine/docs/ARCHITECTURE.md](elvora-launcher/rust/engine/docs/ARCHITECTURE.md) | ARCANE crate map and runtime design |
 | [rust/engine/docs/REPLACEMENT.md](elvora-launcher/rust/engine/docs/REPLACEMENT.md) | What the native engine replaces, and what is still missing |

@@ -618,10 +618,14 @@ final class AppModel: ObservableObject {
     @Published var xboxReport: XboxReportState?
     /// Why the last Wine/VIctory launch did not start, shown in that panel.
     @Published var xboxPlayFailure: String?
+    var xboxPlayFailureGameID: String?
     private var xboxReportTask: Task<Void, Never>?
     private var xboxReportRun: XboxPreflight.Run?
     /// The separate VIctory/Wine run, while it runs. It is not an Elvora game process.
     @Published var xboxVictory: XboxVictoryState?
+    /// The complete installation/game checklist for the selected Xbox title.
+    @Published var xboxVictoryReadiness: VictoryPlay.Readiness?
+    private var xboxVictoryReadinessGameID: String?
     private var xboxVictorySession: VictoryPlay.Session?
     private var xboxVictoryTask: Task<Void, Never>?
     /// Settings → Steam (SteamPanel.swift).
@@ -4027,7 +4031,48 @@ final class AppModel: ObservableObject {
     /// Stop for, or stops, a run it did not start.
     func xboxVictoryIsRunning(_ game: Game) -> Bool {
         guard let session = xboxVictorySession, let image = game.xbox else { return false }
-        return session.plan.game.standardizedFileURL == image.path.standardizedFileURL
+        return session.plan.game.resolvingSymlinksInPath().standardizedFileURL
+            == image.path.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    /// Recomputes the checklist without starting anything. Called when the panel opens and by
+    /// the explicit Recheck row after setup or after the user stages/installs something.
+    func refreshVictoryReadiness(_ game: Game) {
+        guard let image = game.xbox else {
+            xboxVictoryReadiness = nil
+            xboxVictoryReadinessGameID = nil
+            return
+        }
+        xboxVictoryReadiness = VictoryPlay.readiness(executable: image.path)
+        xboxVictoryReadinessGameID = game.id
+    }
+
+    /// The checklist only for the game it was computed for; selecting another tile must not show
+    /// the previous title's readiness.
+    func victoryReadiness(for game: Game) -> VictoryPlay.Readiness? {
+        guard xboxVictoryReadinessGameID == game.id else { return nil }
+        return xboxVictoryReadiness
+    }
+
+    func recheckVictory(_ game: Game) {
+        refreshVictoryReadiness(game)
+        let ready = xboxVictoryReadiness?.isReady == true
+        show(ready ? T.text(.xboxVictoryReady) : T.text(.xboxVictoryNotReady),
+             symbol: ready ? "checkmark.seal" : "exclamationmark.triangle.fill")
+    }
+
+    func stageVictoryGame(_ game: Game) {
+        guard let image = game.xbox else { return }
+        do {
+            _ = try VictoryPlay.stageGameFiles(for: image.path)
+            refreshVictoryReadiness(game)
+            show(T.text(.xboxVictoryStaged), symbol: "link")
+        } catch {
+            xboxPlayFailure = (error as? VictoryPlay.Failure)?.message ?? error.localizedDescription
+            xboxPlayFailureGameID = game.id
+            show(T.text(.xboxVictoryFailed), symbol: "exclamationmark.triangle.fill")
+            openXboxReport(game)
+        }
     }
 
     func playViaVictory(_ game: Game) {
@@ -4039,14 +4084,29 @@ final class AppModel: ObservableObject {
         guard let image = game.xbox else {
             xboxPlayFailure = VictoryPlay.Failure("The Xbox title cannot be read",
                                                   "The image has no readable executable for VIctory to start.").message
+            xboxPlayFailureGameID = game.id
             show(T.text(.xboxVictoryFailed), symbol: "exclamationmark.triangle.fill")
             openXboxReport(game)
             return
         }
         do {
-            let plan = try VictoryPlay.plan(executable: image.path)
+            // A nested dump is exposed through the APFS symlink stage; the original dump is never
+            // copied or modified. A flat layout is used as-is.
+            let launch = try VictoryPlay.stageGameFiles(for: image.path)
+            let readiness = VictoryPlay.readiness(executable: launch)
+            xboxVictoryReadiness = readiness
+            xboxVictoryReadinessGameID = game.id
+            guard readiness.isReady else {
+                xboxPlayFailure = readiness.summary
+                xboxPlayFailureGameID = game.id
+                show(T.text(.xboxVictoryNotReady), symbol: "exclamationmark.triangle.fill")
+                openXboxReport(game)
+                return
+            }
+            let plan = try VictoryPlay.plan(executable: launch)
             let session = try VictoryPlay.start(plan)
             xboxPlayFailure = nil
+            xboxPlayFailureGameID = nil
             xboxVictorySession = session
             xboxVictory = XboxVictoryState(gameID: game.id, status: T.text(.xboxVictoryStarting),
                                            log: plan.log, running: true)
@@ -4056,6 +4116,7 @@ final class AppModel: ObservableObject {
         } catch {
             let failure = error as? VictoryPlay.Failure
             xboxPlayFailure = failure?.message ?? error.localizedDescription
+            xboxPlayFailureGameID = game.id
             show(failure?.title ?? T.text(.xboxVictoryFailed), symbol: "exclamationmark.triangle.fill")
             openXboxReport(game)
         }
@@ -4084,6 +4145,7 @@ final class AppModel: ObservableObject {
                         let tail = status.tail.suffix(40).joined(separator: "\n")
                         self.xboxPlayFailure = T.format(.xboxVictoryExited, Int(code))
                             + " " + T.text(.xboxVictoryLogTail) + ":\n" + tail + crash
+                        self.xboxPlayFailureGameID = game.id
                         self.show(T.format(.xboxVictoryExited, Int(code)), symbol: "exclamationmark.triangle.fill")
                         self.openXboxReport(game)
                     }
@@ -4150,6 +4212,7 @@ final class AppModel: ObservableObject {
 
     /// Opens an Xbox title's panel and runs the preflight built into the app on it.
     func openXboxReport(_ game: Game) {
+        refreshVictoryReadiness(game)
         xboxReport = XboxReportState(gameID: game.id)
         open(.xboxReport)
         readXboxReport(game)

@@ -200,7 +200,7 @@ extension AppModel {
         var rows: [PanelRow] = []
         if let game = selectedGame {
             let victory = xboxVictory?.gameID == game.id ? xboxVictory : nil
-            let failure = xboxPlayFailure.map { "\n\n" + $0 } ?? ""
+            let failure = xboxPlayFailureGameID == game.id ? (xboxPlayFailure.map { "\n\n" + $0 } ?? "") : ""
             if victory?.running == true {
                 rows.append(PanelRow(id: "xbox-stop", title: T.text(.xboxVictoryStop), symbol: "stop.fill",
                                      kind: .action(destructive: false) { [weak self] in self?.stopVictory() }))
@@ -210,6 +210,23 @@ extension AppModel {
                                      symbol: "play.rectangle", kind: .action(destructive: false) { [weak self] in
                                          self?.playViaVictory(game)
                                      }))
+            }
+            if victory?.running != true, let readiness = victoryReadiness(for: game) {
+                let lines = readiness.items.map { item in
+                    "\(item.ready ? "✓" : "✗") \(item.requirement.title): \(item.detail)"
+                }.joined(separator: "\n")
+                rows.append(PanelRow(id: "xbox-victory-readiness",
+                                     title: readiness.isReady ? T.text(.xboxVictoryReady) : T.text(.xboxVictoryNotReady),
+                                     detail: lines, symbol: readiness.isReady ? "checkmark.seal" : "exclamationmark.triangle",
+                                     kind: .info(""), wraps: true, monospaced: true))
+                if let image = game.xbox, VictoryPlay.needsStaging(for: image.path) {
+                    rows.append(PanelRow(id: "xbox-victory-stage", title: T.text(.xboxVictoryStage),
+                                         detail: T.text(.xboxVictoryStageDetail), symbol: "link",
+                                         kind: .action(destructive: false) { [weak self] in self?.stageVictoryGame(game) }))
+                }
+                rows.append(PanelRow(id: "xbox-victory-recheck", title: T.text(.xboxVictoryRecheck),
+                                     detail: T.text(.xboxVictoryRecheckDetail), symbol: "arrow.clockwise",
+                                     kind: .action(destructive: false) { [weak self] in self?.recheckVictory(game) }))
             }
             if let victory {
                 let tail = victory.tail.isEmpty ? "" : "\n\n" + victory.tail.suffix(20).joined(separator: "\n")
