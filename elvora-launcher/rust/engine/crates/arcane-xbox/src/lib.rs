@@ -20,6 +20,9 @@ pub mod loader;
 pub mod mapper;
 pub(crate) mod pe_view;
 pub mod relocations;
+pub mod shader;
+#[cfg(target_os = "macos")]
+pub mod shader_probe;
 pub mod support;
 pub mod threads;
 pub mod tls;

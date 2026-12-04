@@ -6,12 +6,14 @@
 //!   a translated command stream produces real pixels on any backend, including the software one.
 //! * An RDNA program container is parsed by finding the `s_endpgm` terminator, with a bounded
 //!   scan and an explicit "unterminated" error.
-//! * A small explicit scalar shader IR is emitted as compilable Metal Shading Language.
+//! * One real GTA VI RDNA image-copy operation group is decoded and emitted as compilable Metal
+//!   Shading Language. Any other instruction is refused with its index and word value.
 //!
-//! What is **not** implemented: decoding RDNA ALU instructions, resource binding, root
-//! signatures, or a `MTLDevice`. [`translate_to_msl`] therefore refuses a program with real
-//! instructions and names the exact word it cannot lower. It never emits a guessed shader.
+//! What is **not** implemented: a general RDNA decoder, resource binding, root signatures, or a
+//! graphics pipeline. [`translate_to_msl`] supports only the selected operation group and never
+//! emits a guessed shader for the rest of the instruction set.
 
+use crate::shader::S_ENDPGM;
 use arcane_platform::gpu::{GpuBackend, GpuError, Rgba8, Vec2};
 use std::fmt;
 
@@ -64,8 +66,6 @@ pub fn lower(gpu: &mut dyn GpuBackend, list: &CommandList) -> Result<usize, GpuE
     Ok(list.commands.len())
 }
 
-/// `s_endpgm` in the RDNA/GCN SOPP encoding: the terminator of every shader binary.
-pub const S_ENDPGM: u32 = 0xBF81_0000;
 /// No real shader is longer than this many 32-bit words; a longer scan is a broken blob.
 pub const MAX_PROGRAM_WORDS: usize = 1 << 16;
 
@@ -155,8 +155,8 @@ impl fmt::Display for TranslateError {
             ),
             Self::Unsupported { index, word } => write!(
                 f,
-                "RDNA instruction {index} (0x{word:08x}) has no Metal lowering; this translator \
-                 implements MSL emission for the scalar IR, not RDNA decoding"
+                "RDNA instruction {index} (0x{word:08x}) is outside the one GTA VI image-copy \
+                 operation group translated by Part 6; no guessed Metal lowering was emitted"
             ),
         }
     }
@@ -164,19 +164,85 @@ impl fmt::Display for TranslateError {
 
 impl std::error::Error for TranslateError {}
 
-/// Emits Metal Shading Language for a parsed program.
+/// The exact RDNA instruction stream of the first translated GTA VI shader: a 2D image copy
+/// from `shaders.rpf` stream 477. It is deliberately one recognised operation group, not a
+/// general RDNA decoder. Words are little-endian dwords and include `s_endpgm`.
+pub const GTA_IMAGE_COPY_WORDS: [u32; 16] = [
+    0xF410_0204, // s_load_dwordx16 s[8:23], s[8:9], null
+    0xFA00_0000, // scalar-address literal for the descriptor load
+    0xD746_0002, // v_lshl_add_u32 v2, s5, 3, v0
+    0x0401_0605,
+    0xD746_0003, // v_lshl_add_u32 v3, s6, 3, v1
+    0x0405_0606,
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF000_1108, // image_load v4, v[2:3], s[8:15], dim:2D, unorm
+    0x0002_0402,
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0x7E0A_0304, // v_mov_b32 v5, v4
+    0x7E0C_0304, // v_mov_b32 v6, v4
+    0x7E0E_0304, // v_mov_b32 v7, v4
+    0xF020_1F08, // image_store v[4:7], v[2:3], s[16:23], dmask:0xf, dim:2D, unorm
+    0x0004_0402,
+    S_ENDPGM,
+];
+
+/// Emits Metal Shading Language for the one GTA VI image-copy programme selected by Part 6.
 ///
-/// This translator does not decode RDNA instructions. A terminator-only program is rejected
-/// because it has no shader body to translate, and every real instruction is reported by index
+/// The guest programme loads an RGBA image component at a thread-relative coordinate, copies
+/// that component into all four VGPR channels, and stores it to the destination image. The
+/// descriptor-load and wait-count instructions are decoded as the fixed descriptor binding and
+/// implicit Metal ordering used by this path; every other instruction is rejected by index and
+/// word instead of being approximated. The source texture is `texture(0)`, the destination is
+/// `texture(1)`, and `s5`/`s6` are supplied as two zero `buffer` uniforms by the probe.
+pub fn translate_gta_image_copy(program: &RdnaProgram) -> Result<String, TranslateError> {
+    if program.instruction_count() == 0 {
+        return Err(TranslateError::NoInstructions);
+    }
+    if program.words() != GTA_IMAGE_COPY_WORDS {
+        let index = program
+            .words()
+            .iter()
+            .enumerate()
+            .find(|(index, word)| GTA_IMAGE_COPY_WORDS.get(*index) != Some(*word))
+            .map(|(index, _)| index)
+            .unwrap_or(program.words().len());
+        return Err(TranslateError::Unsupported {
+            index,
+            word: program.words().get(index).copied().unwrap_or(0),
+        });
+    }
+    Ok(String::from(
+        "#include <metal_stdlib>\n\
+         using namespace metal;\n\n\
+         // GTA VI shaders.rpf stream 477: 2D image copy.\n\
+         // image_load is unorm component 0; the three v_mov instructions replicate it.\n\
+         kernel void arcane_gta_image_copy(\n\
+         \x20   texture2d<float, access::read> source [[texture(0)]],\n\
+         \x20   texture2d<float, access::write> destination [[texture(1)]],\n\
+         \x20   constant uint &s5 [[buffer(0)]],\n\
+         \x20   constant uint &s6 [[buffer(1)]],\n\
+         \x20   uint2 gid [[thread_position_in_grid]]) {\n\
+         \x20   // v_lshl_add_u32 v2, s5, 3, v0; v3, s6, 3, v1\n\
+         \x20   uint2 coord = uint2((s5 << 3) + gid.x, (s6 << 3) + gid.y);\n\
+         \x20   // image_load v4, v[2:3], s[8:15] (unorm component 0)\n\
+         \x20   float v4 = source.read(coord).x;\n\
+         \x20   float v5 = v4; // v_mov_b32 v5, v4\n\
+         \x20   float v6 = v4; // v_mov_b32 v6, v4\n\
+         \x20   float v7 = v4; // v_mov_b32 v7, v4\n\
+         \x20   // image_store v[4:7], v[2:3], s[16:23] (dmask 0xf)\n\
+         \x20   destination.write(float4(v4, v5, v6, v7), coord);\n\
+         }\n",
+    ))
+}
+
+/// Emits Metal Shading Language for a parsed program. The first genuine RDNA path supports the
+/// selected GTA VI image-copy operation group; every other real instruction is reported by index
 /// and word value instead of being approximated.
 pub fn translate_to_msl(program: &RdnaProgram) -> Result<String, TranslateError> {
     if program.instruction_count() == 0 {
         return Err(TranslateError::NoInstructions);
     }
-    Err(TranslateError::Unsupported {
-        index: 0,
-        word: program.words[0],
-    })
+    translate_gta_image_copy(program)
 }
 
 /// A tiny, explicit scalar shader: operations applied to the red channel of the input colour.
@@ -303,7 +369,53 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        assert!(error.to_string().contains("no Metal lowering"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("outside the one GTA VI image-copy"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn translates_the_real_gta_image_copy_words_to_metal() {
+        let program = RdnaProgram::parse(&GTA_IMAGE_COPY_WORDS).expect("real image-copy words");
+        let msl = translate_gta_image_copy(&program).expect("image-copy translation");
+        assert!(msl.contains("kernel void arcane_gta_image_copy"));
+        assert!(msl.contains("texture2d<float, access::read> source [[texture(0)]]"));
+        assert!(msl.contains("texture2d<float, access::write> destination [[texture(1)]]"));
+        assert!(msl.contains("uint2 coord = uint2((s5 << 3) + gid.x, (s6 << 3) + gid.y);"));
+        assert!(msl.contains("float v4 = source.read(coord).x;"));
+        assert!(msl.contains("destination.write(float4(v4, v5, v6, v7), coord);"));
+        assert_eq!(msl.matches('{').count(), msl.matches('}').count());
+    }
+
+    #[test]
+    fn refuses_an_unselected_rdna_operation_with_its_index_and_word() {
+        let mut words = GTA_IMAGE_COPY_WORDS;
+        words[7] = 0xdead_beef;
+        let program = RdnaProgram::parse(&words).expect("terminated programme");
+        match translate_gta_image_copy(&program) {
+            Err(TranslateError::Unsupported { index, word }) => {
+                assert_eq!(index, 7);
+                assert_eq!(word, 0xdead_beef);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refuses_a_truncated_image_copy_with_the_first_missing_index() {
+        let mut words = GTA_IMAGE_COPY_WORDS;
+        words[15] = S_ENDPGM;
+        // Replace the real final instructions with an earlier terminator so the prefix ends
+        // before the selected 16-word body is complete.
+        words[7] = S_ENDPGM;
+        let program = RdnaProgram::parse(&words).expect("terminated prefix");
+        match translate_gta_image_copy(&program) {
+            Err(TranslateError::Unsupported { index, .. }) => assert_eq!(index, 7),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

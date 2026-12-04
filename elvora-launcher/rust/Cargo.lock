@@ -150,6 +150,7 @@ dependencies = [
  "arcane-cpu",
  "arcane-mem",
  "arcane-platform",
+ "binary-reader",
  "metal",
  "xbox-detect",
 ]

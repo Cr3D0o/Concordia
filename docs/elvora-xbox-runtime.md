@@ -165,31 +165,38 @@ boundary, an allocation past it is `OutOfMemory`, and the region's protection is
 space records. `HeapStats` reports free fragments, largest free run, peak use, requests and
 failures. The detached `xbox-map` path still uses the conventional base `0x7f00_0000_0000`.
 
-## 4. D3D12.X command lowering, shader IR and Metal status (`arcane-xbox::graphics`)
+## 4. D3D12.X command lowering, RDNA shader path and Metal status (`arcane-xbox::graphics`)
 
 Implemented and tested:
 
 * A D3D12.X-shaped command list (`Clear`, `Draw`) lowers onto the engine's software `GpuBackend`,
   so a translated stream produces real CPU pixels (`lower` is covered by a rasterisation test).
   This is not a guest D3D12 command stream. The separate D3D12.X device path now has a real Metal
-  buffer/texture backend, real DIRECT/COMPUTE/COPY command queues and real Metal fences; command-list
-  execution remains outside the current part.
+  buffer/texture backend, real DIRECT/COMPUTE/COPY command queues, real Metal fences and a real
+  compute pipeline created from a translated GTA VI shader; command-list execution remains
+  outside the current part.
 * An RDNA program container parses up to `s_endpgm` (`0xBF81_0000`) with a bounded scan and
   explicit empty/unterminated/oversized errors.
-* A scalar shader IR emits Metal Shading Language text; the test checks structure, not compilation
-  or execution by a Metal pipeline.
+* `shader::read_gta_shader` extracts the bounded real image-copy body from `shaders.rpf` stream
+  477. `translate_gta_image_copy` decodes that exact 16-word operation group and emits MSL;
+  Apple's Metal compiler builds a genuine `MTLComputePipelineState`, and the app probe dispatches
+  it and reads back the texture. The real shader accepts zero and synthetic nonzero `s5`/`s6`
+  coordinate offsets; its full test output is in the Part 6 release notes.
+* A scalar shader IR still emits Metal Shading Language text for the software path; its test
+  checks structure, not compilation.
 
-Not implemented, and refused rather than approximated: decoding RDNA ALU instructions, resource
-binding, root signatures and Metal pipeline creation. `translate_to_msl` therefore rejects any program with
-real instructions and names the first word it cannot lower:
+Not implemented, and refused rather than approximated: general RDNA decoding, descriptor/root
+state reconstruction, a title-requested shader path, graphics pipeline creation and a Metal
+presenter. `translate_to_msl` accepts only the selected GTA VI image-copy operation group and
+names the first word outside it:
 
 ```text
-RDNA instruction 0 (0x7e020a00) has no Metal lowering; this translator implements MSL emission
-for the scalar IR, not RDNA decoding
+RDNA instruction 0 (0x7e020a00) is outside the one GTA VI image-copy operation group translated
+by Part 6; no guessed Metal lowering was emitted
 ```
 
-That is the current hard boundary of the shader path: the emission half exists, the decoder does
-not.
+That is the current boundary of the shader path: one real compute operation group is translated,
+compiled and dispatched; the rest of the ISA is not decoded.
 
 ## 5. Audio and input backends (`elvora-platform`)
 
@@ -409,7 +416,9 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
 5. `d3d12_xs` has a genuine device, real buffer/texture creation and five live DIRECT/COMPUTE
    queues and fences in the current title run, but command lists and a presenter are missing, so no
    frame is ever produced by the title.
-6. RDNA decoding and resource binding do not exist, so no title shader can be translated.
+6. One real GTA VI image-copy operation group is decoded and dispatched, but general RDNA
+   decoding and title resource/root binding do not exist, so no title-requested shader path is
+   available yet.
 
 ## Next gates
 
@@ -422,7 +431,7 @@ the implemented scalar conversions, packed double precision, x87, `SYSCALL`, exc
 4. Extend per-thread TEB/TLS attach callbacks, `ExitThread`/exit-code exports and APC delivery.
 5. Add command-list execution and a swap chain over the existing Metal device, queue, fence and
    resource backend, then connect the translated pipeline to that path.
-6. Decode the RDNA instruction subset needed by the first translated shader with an authoritative
-   ISA reference, then bind resources and root signatures.
+6. Extend the image-copy path with the next RDNA instruction group needed by a title-requested
+   shader, using an authoritative ISA reference; then bind guest descriptors and root signatures.
 7. Wire output audio to `WavSink` and a CoreAudio unit, and poll a GameController source in the
    engine loop.

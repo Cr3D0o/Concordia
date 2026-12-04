@@ -44,8 +44,8 @@ Everything in the launcher and ARCANE is native: no Electron and no bundled Wind
 | Area | State |
 | --- | --- |
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
-| ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. The D3D12.X device, Metal-backed buffer/texture resources, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences exist; command lists, RDNA decoding, most AVX-256 arithmetic and the full GDK surface are not implemented. |
-| Xbox runtime | **Native start, no frame.** The launcher's Xbox action runs `arcane xbox-start`: ARCANE maps the title, installs its host dispatch, runs TLS and the real guest entry for a bounded instruction budget, then reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` and the exact stop. Unresolved imports are explicit diagnostic traps. The read-only tools still carve archives, decode meshes and plan PE memory, and never modify a game file. ARCANE has a genuine D3D12.X device, real Metal resources, live DIRECT/COMPUTE queues and real fences with guest event notification, but no command lists, Metal presenter, frame or gameplay, and never falls back to VIctory. |
+| ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. The D3D12.X device, Metal-backed buffer/texture resources, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences exist; command lists, general RDNA decoding, most AVX-256 arithmetic and the full GDK surface are not implemented. |
+| Xbox runtime | **Native start, no frame.** The launcher's Xbox action runs `arcane xbox-start`: ARCANE maps the title, installs its host dispatch, runs TLS and the real guest entry for a bounded instruction budget, then reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` and the exact stop. Unresolved imports are explicit diagnostic traps. The read-only tools still carve archives, decode meshes and plan PE memory, and never modify a game file. ARCANE has a genuine D3D12.X device, real Metal resources, live DIRECT/COMPUTE queues, real fences with guest event notification, and a first real GTA VI RDNA image-copy shader translated through Apple's Metal compiler into a working compute pipeline probe; it has no command lists, title-requested shader path, Metal presenter, frame or gameplay, and never falls back to VIctory. |
 | Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
 
 The launcher's unlock pipeline uses a relinker/kernel toolkit that is not bundled in this
@@ -121,7 +121,7 @@ Implemented and tested:
 - TLS: callbacks run in order before entry with `DLL_PROCESS_ATTACH`; the main thread and `CreateThread` workers get their own TEB and zero-filled TLS block from the template.
 - CPU: CMOVcc, SETcc, SHLD/SHRD, BSWAP, a verified SSE/SSE2 subset (`movups`, `movaps`, `movdqa`, `xorps`/`pxor`, `addps`, `ucomiss`/`comiss`), string operations with REP/REPE/REPNE and DF, `CPUID`, `RDTSC`, and the earlier interpreter subset.
 
-Not implemented yet: command-list execution, RDNA decoding, most AVX-256 arithmetic, SSE3+, x87, and the Metal presenter. The D3D12.X device, its Metal buffer/texture backend, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences are implemented. See [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) for the exact boundary.
+Not implemented yet: command-list execution, general RDNA decoding, most AVX-256 arithmetic, SSE3+, x87, and the Metal presenter. The D3D12.X device, its Metal buffer/texture backend, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences are implemented. See [docs/elvora-xbox-runtime.md](docs/elvora-xbox-runtime.md) for the exact boundary.
 
 ## Architecture
 
@@ -165,6 +165,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/releases/0.6.3-part-03-metal-resources.md](docs/releases/0.6.3-part-03-metal-resources.md) | 0.6.3 Part 3 release notes: genuine Metal buffers/textures, resource lifetime and the command-queue boundary |
 | [docs/releases/0.6.4-part-04-metal-queues.md](docs/releases/0.6.4-part-04-metal-queues.md) | 0.6.4 Part 4 release notes: real Metal command queues and submission diagnostics |
 | [docs/releases/0.6.5-part-05-metal-sync.md](docs/releases/0.6.5-part-05-metal-sync.md) | 0.6.5 Part 5 release notes: real Metal fences, queue signal/wait, guest event notification and the command-allocator boundary |
+| [docs/releases/0.6.6-part-06-rdna2-shader.md](docs/releases/0.6.6-part-06-rdna2-shader.md) | 0.6.6 Part 6 release notes: a real GTA VI RDNA image-copy shader translated to MSL and dispatched through a genuine Metal compute pipeline |
 | [docs/releases/0.6.0.md](docs/releases/0.6.0.md) | 0.6.0 release notes: ASTRIX Vision experimental Metal frame generation and the exact ARCANE qsort stop |
 | [docs/releases/0.5.0.md](docs/releases/0.5.0.md) | 0.5.0 release notes: the bounded native ARCANE Xbox start and its measured stop |
 | [docs/releases/0.4.0.md](docs/releases/0.4.0.md) | 0.4.0 release notes: the native ARCANE Xbox check gate and its measured blockers |

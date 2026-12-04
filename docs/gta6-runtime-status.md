@@ -3,9 +3,33 @@
 This is an evidence report for the read-only package at
 `/Volumes/T7 Shield/PS5/GTA6`. It records what the runtime actually did and where it stopped. It
 does not claim that GTA VI is playable or that Xbox services are emulated. A genuine Metal-backed
-D3D12.X device, real buffer/texture resources, real DIRECT/COMPUTE/COPY command queues and real
-`MTLSharedEvent`-backed fences now exist on the native ARCANE path; command-list execution, a swap
-chain and a presented frame do not.
+D3D12.X device, real buffer/texture resources, real DIRECT/COMPUTE/COPY command queues, real
+`MTLSharedEvent`-backed fences and one real GTA VI RDNA image-copy shader compiled and dispatched
+through Metal now exist on the native ARCANE path; command-list execution, a title-requested
+shader path, a swap chain and a presented frame do not.
+
+## Part 6 real RDNA2 image copy (2026-12-04)
+
+ARCANE now reads the actual GTA VI shader page `shaders.rpf` stream 477 at archive offset
+`0x10892FC0`, bounds-checks the page and extracts the 64-byte RDNA code body at inflated `0x35C`
+(`0x338` record plus the known `0x24` byte prefix), and translates the exact 16-word image-copy
+operation group to Metal Shading Language. Apple's Metal compiler compiles the emitted kernel, ARCANE creates a real
+`MTLComputePipelineState`, dispatches it on a shared RGBA8Unorm source/destination pair and reads
+back the grayscale replication:
+
+```text
+S SHADER: READY — source=shaders.rpf shader=gta6-shaders-stream477-0x338 hash=0x542262d9f1424282 stage=compute record=0x338 code=0x35C words=16 msl=Compiled pipeline=Created queue=Created dispatch=Completed pixel=[1, 1, 1, 1] second=[36, 36, 36, 36] offset=Completed offset_pixel=[137, 137, 137, 137]
+S FENCE: READY — real Metal fence initial=0 value=1 event=Notified queue_wait=Completed value=2 resource_guard=refused_then_released fences_created=1 signals=2 waits=2 live=0; guest_event=Signaled; guest_wait=WAIT_OBJECT_0
+```
+
+The app-level negative run prints
+`S SHADER: REJECTED — index=7 word=0xdeadbeef msl=NotCompiled pipeline=NotCreated` for the same
+real shader with one mutated image-load word. The title still stops at device slot 9
+(`CreateCommandAllocator`), so this is an actual GTA VI **asset** shader exercised through Elvora,
+not a title-requested shader. Only this exact image-copy operation group is translated; other
+RDNA words are refused with index and value. The probes are opt-in with
+`ELVORA_ARCANE_SHADER_PROBE=1` and `ELVORA_ARCANE_SHADER_PROBE_UNSUPPORTED=1`. See
+[0.6.6 Part 6 release notes](releases/0.6.6-part-06-rdna2-shader.md).
 
 ## Part 5 Metal fences (2026-12-04)
 
@@ -703,6 +727,6 @@ PE32+ parse
 | Xbox GDK modules | PARTIAL | `xgameruntime` now includes the six API-impl exports, an `XThreadingImpl` object and task-queue lifecycle; `xmem` and the `d3d12_xs` virtual-memory policy remain; most title imports missing |
 | D3D12.X | PARTIAL | Genuine Metal-backed device created and released; seven device methods implemented; command queue returns `E_NOTIMPL` |
 | Metal | READY | Part 1 backend; ARCANE initialises and owns the single `MTLDevice`; no second GPU manager |
-| RDNA2 translation | BLOCKED | No instruction decoder |
+| RDNA2 translation | PARTIAL | One real GTA VI image-copy operation group (`s_load_dwordx16`, `v_lshl_add_u32`, `image_load`, `v_mov_b32`, `image_store`, waits, `s_endpgm`) translated to MSL, compiled and dispatched; no general decoder, title-requested path or graphics PSO |
 | Input/audio devices | PARTIAL | Legacy v0 GameInput object with an empty device list; no GameController/CoreAudio device backend; callback tokens are real but cannot fire |
 | Asset reading | PARTIAL | RPF9/read-only; no BCn/BCPack/TTPF/ADAT/AWC decode |

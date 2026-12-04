@@ -2,9 +2,11 @@
 //!
 //! This owns the one `MTLDevice` the engine will use. Part 2 builds the D3D12.X device on top of
 //! it; Part 3 adds real buffers and textures; Part 4 adds a real command queue and command-buffer
-//! submission. Nothing here creates a second device, a shader library or a drawable.
+//! submission; Part 6 adds the real Metal compiler, compute pipelines and texture readback. No
+//! second device or software shader substitute exists here.
 
 use crate::gpu::GpuError;
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,6 +61,10 @@ impl MetalBuffer {
 
     pub fn is_shared(&self) -> bool {
         self.storage == MetalResourceStorage::Shared
+    }
+
+    pub(crate) fn buffer_ref(&self) -> &metal::BufferRef {
+        &self.buffer
     }
 }
 
@@ -126,6 +132,88 @@ impl MetalTexture {
 
     pub fn storage(&self) -> MetalResourceStorage {
         self.storage
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.storage == MetalResourceStorage::Shared
+    }
+
+    pub(crate) fn texture_ref(&self) -> &metal::TextureRef {
+        &self.texture
+    }
+
+    /// Upload tightly packed RGBA8 pixels to a shared texture. The region is the whole texture,
+    /// and the length is checked before Metal sees the pointer.
+    pub fn upload_rgba8(&self, pixels: &[u8]) -> Result<(), GpuError> {
+        let (width, height) = self.rgba8_region("upload")?;
+        let expected = usize::try_from(width)
+            .ok()
+            .and_then(|width| {
+                usize::try_from(height)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height))
+            })
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| GpuError::Resource("RGBA8 texture size overflowed".to_owned()))?;
+        if pixels.len() != expected {
+            return Err(GpuError::Resource(format!(
+                "RGBA8 upload has {} bytes; the {}x{} texture needs {expected}",
+                pixels.len(),
+                width,
+                height
+            )));
+        }
+        let region = metal::MTLRegion::new_2d(0, 0, u64::from(width), u64::from(height));
+        self.texture
+            .replace_region(region, 0, pixels.as_ptr().cast(), u64::from(width) * 4);
+        Ok(())
+    }
+
+    /// Read tightly packed RGBA8 pixels back from a shared texture.
+    pub fn read_rgba8(&self, pixels: &mut [u8]) -> Result<(), GpuError> {
+        let (width, height) = self.rgba8_region("readback")?;
+        let expected = usize::try_from(width)
+            .ok()
+            .and_then(|width| {
+                usize::try_from(height)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height))
+            })
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| GpuError::Resource("RGBA8 texture size overflowed".to_owned()))?;
+        if pixels.len() != expected {
+            return Err(GpuError::Resource(format!(
+                "RGBA8 readback buffer has {} bytes; the {}x{} texture needs {expected}",
+                pixels.len(),
+                width,
+                height
+            )));
+        }
+        let region = metal::MTLRegion::new_2d(0, 0, u64::from(width), u64::from(height));
+        self.texture
+            .get_bytes(pixels.as_mut_ptr().cast(), u64::from(width) * 4, region, 0);
+        Ok(())
+    }
+
+    fn rgba8_region(&self, operation: &str) -> Result<(u32, u32), GpuError> {
+        if self.storage != MetalResourceStorage::Shared {
+            return Err(GpuError::Resource(format!(
+                "RGBA8 {operation} requires a shared texture, not {:?}",
+                self.storage
+            )));
+        }
+        if self.pixel_format() != metal::MTLPixelFormat::RGBA8Unorm {
+            return Err(GpuError::Resource(format!(
+                "RGBA8 {operation} requires RGBA8Unorm, not {:?}",
+                self.pixel_format()
+            )));
+        }
+        if self.width() == 0 || self.height() == 0 {
+            return Err(GpuError::Resource(
+                "RGBA8 texture has a zero dimension".to_owned(),
+            ));
+        }
+        Ok((self.width(), self.height()))
     }
 }
 
@@ -406,6 +494,12 @@ pub struct MetalCommandQueue {
 }
 
 impl MetalCommandQueue {
+    /// The genuine native queue owned by this command-queue object. A compute submission uses
+    /// this object rather than creating a parallel queue subsystem.
+    pub(crate) fn raw(&self) -> &metal::CommandQueue {
+        &self.queue
+    }
+
     /// Number of committed fence command buffers whose Metal completion handler has not run.
     /// A zero value means no asynchronous queue work is outstanding on this queue.
     pub fn pending_submissions(&self) -> u64 {
@@ -536,10 +630,50 @@ impl MetalCommandQueue {
     }
 }
 
+/// A real compiled Metal compute pipeline. The source identity is retained so diagnostics can
+/// distinguish a cached pipeline from a fresh compiler result.
+pub struct MetalComputePipeline {
+    pipeline: metal::ComputePipelineState,
+    entry: String,
+    source: String,
+}
+
+impl std::fmt::Debug for MetalComputePipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalComputePipeline")
+            .field("entry", &self.entry)
+            .field("source_len", &self.source.len())
+            .finish()
+    }
+}
+
+impl MetalComputePipeline {
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn max_total_threads_per_threadgroup(&self) -> u64 {
+        self.pipeline.max_total_threads_per_threadgroup()
+    }
+}
+
+/// Result of one real compute dispatch. `pixel` is the top-left RGBA8 texel read back from the
+/// destination texture after Metal reports Completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalComputeRun {
+    pub status: MetalCommandStatus,
+    pub pixel: [u8; 4],
+}
+
 /// The engine's genuine Metal device. It is created once through [`MetalBackend::initialize`] and
 /// retained for the lifetime of the process that uses it.
 pub struct MetalBackend {
     device: metal::Device,
+    shader_cache: Mutex<HashMap<String, Arc<MetalComputePipeline>>>,
 }
 
 impl MetalBackend {
@@ -556,7 +690,212 @@ impl MetalBackend {
                     .to_owned(),
             )
         })?;
-        Ok(Self { device })
+        Ok(Self {
+            device,
+            shader_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Compile one MSL source string with Apple's Metal compiler and build a real compute
+    /// pipeline. The cache is in-process and keyed by entry point plus source; a compiler or
+    /// pipeline failure is returned, never replaced by a placeholder pipeline.
+    pub fn compile_compute_pipeline(
+        &self,
+        source: &str,
+        entry: &str,
+    ) -> Result<Arc<MetalComputePipeline>, GpuError> {
+        if source.trim().is_empty() {
+            return Err(GpuError::Shader("empty Metal shader source".to_owned()));
+        }
+        if entry.trim().is_empty() {
+            return Err(GpuError::Shader("empty Metal entry point".to_owned()));
+        }
+        let key = format!("{entry}\0{source}");
+        let mut cache = self
+            .shader_cache
+            .lock()
+            .map_err(|_| GpuError::Shader("the Metal shader cache is poisoned".to_owned()))?;
+        if let Some(pipeline) = cache.get(&key) {
+            return Ok(Arc::clone(pipeline));
+        }
+
+        let options = metal::CompileOptions::new();
+        let library = self
+            .device
+            .new_library_with_source(source, &options)
+            .map_err(|error| {
+                GpuError::Shader(format!(
+                    "Metal compiler rejected shader entry {entry}: {error}"
+                ))
+            })?;
+        let function = library.get_function(entry, None).map_err(|error| {
+            GpuError::Shader(format!("Metal library has no function {entry}: {error}"))
+        })?;
+        let pipeline = self
+            .device
+            .new_compute_pipeline_state_with_function(&function)
+            .map_err(|error| {
+                GpuError::Shader(format!(
+                    "Metal could not create a compute pipeline for {entry}: {error}"
+                ))
+            })?;
+        let pipeline = Arc::new(MetalComputePipeline {
+            pipeline,
+            entry: entry.to_owned(),
+            source: source.to_owned(),
+        });
+        cache.insert(key, Arc::clone(&pipeline));
+        Ok(pipeline)
+    }
+
+    /// Dispatch a compiled compute pipeline over `width` x `height` threads with zero scalar
+    /// coordinate offsets. This is the convenience form used by the standalone Metal tests; the
+    /// Elvora probe uses [`Self::run_compute_image_copy_on`] with a real queue and explicit
+    /// offsets.
+    pub fn run_compute_image_copy(
+        &self,
+        pipeline: &MetalComputePipeline,
+        source: &MetalTexture,
+        destination: &MetalTexture,
+        width: u32,
+        height: u32,
+    ) -> Result<MetalComputeRun, GpuError> {
+        let queue = self.create_command_queue()?;
+        self.run_compute_image_copy_on(
+            &queue,
+            pipeline,
+            source,
+            destination,
+            (width, height),
+            (0, 0),
+        )
+    }
+
+    /// Dispatch the translated image-copy pipeline on an existing ARCANE command queue. The two
+    /// bound textures are read/write RGBA8Unorm textures and `s5`/`s6` are the scalar tile offsets
+    /// in the guest coordinate expression. Bounds are checked before submission; the command
+    /// buffer is committed and waited on, and its real status is returned. `offsets` carries the
+    /// guest `s5`/`s6` scalar values in that order.
+    pub fn run_compute_image_copy_on(
+        &self,
+        queue: &MetalCommandQueue,
+        pipeline: &MetalComputePipeline,
+        source: &MetalTexture,
+        destination: &MetalTexture,
+        dispatch: (u32, u32),
+        offsets: (u32, u32),
+    ) -> Result<MetalComputeRun, GpuError> {
+        let (width, height) = dispatch;
+        let (s5, s6) = offsets;
+        if width == 0 || height == 0 {
+            return Err(GpuError::Submission(
+                "compute dispatch dimensions must be non-zero".to_owned(),
+            ));
+        }
+        if source.width() < width || source.height() < height {
+            return Err(GpuError::Submission(format!(
+                "source texture {}x{} is smaller than the {width}x{height} dispatch",
+                source.width(),
+                source.height()
+            )));
+        }
+        if destination.width() < width || destination.height() < height {
+            return Err(GpuError::Submission(format!(
+                "destination texture {}x{} is smaller than the {width}x{height} dispatch",
+                destination.width(),
+                destination.height()
+            )));
+        }
+        if source.pixel_format() != metal::MTLPixelFormat::RGBA8Unorm
+            || destination.pixel_format() != metal::MTLPixelFormat::RGBA8Unorm
+        {
+            return Err(GpuError::Submission(
+                "compute image copy requires RGBA8Unorm source and destination textures".to_owned(),
+            ));
+        }
+        if !source.is_shared() || !destination.is_shared() {
+            return Err(GpuError::Submission(
+                "compute image copy requires shared textures for CPU upload and readback"
+                    .to_owned(),
+            ));
+        }
+        let offset_x = s5.checked_shl(3).ok_or_else(|| {
+            GpuError::Submission("scalar s5 coordinate offset overflowed".to_owned())
+        })?;
+        let offset_y = s6.checked_shl(3).ok_or_else(|| {
+            GpuError::Submission("scalar s6 coordinate offset overflowed".to_owned())
+        })?;
+        if offset_x
+            .checked_add(width)
+            .is_none_or(|end| end > source.width() || end > destination.width())
+            || offset_y
+                .checked_add(height)
+                .is_none_or(|end| end > source.height() || end > destination.height())
+        {
+            return Err(GpuError::Submission(format!(
+                "coordinate offset ({s5} << 3, {s6} << 3) with a {width}x{height} dispatch is outside the {}x{} source or {}x{} destination",
+                source.width(),
+                source.height(),
+                destination.width(),
+                destination.height()
+            )));
+        }
+
+        let uniforms = self.allocate_buffer(8, MetalResourceStorage::Shared)?;
+        let contents = uniforms
+            .contents()
+            .ok_or_else(|| {
+                GpuError::Resource("shared uniform buffer has no CPU pointer".to_owned())
+            })?
+            .cast::<u32>();
+        unsafe {
+            contents.write(s5);
+            contents.add(1).write(s6);
+        }
+
+        let command_buffer = queue.raw().new_command_buffer();
+        let encoder = command_buffer.new_compute_command_encoder();
+        encoder.set_compute_pipeline_state(&pipeline.pipeline);
+        encoder.set_texture(0, Some(source.texture_ref()));
+        encoder.set_texture(1, Some(destination.texture_ref()));
+        encoder.set_buffer(0, Some(uniforms.buffer_ref()), 0);
+        encoder.set_buffer(1, Some(uniforms.buffer_ref()), 4);
+        encoder.dispatch_threads(
+            metal::MTLSize::new(u64::from(width), u64::from(height), 1),
+            metal::MTLSize::new(1, 1, 1),
+        );
+        encoder.end_encoding();
+        command_buffer.commit();
+        command_buffer.wait_until_completed();
+        let status = MetalCommandStatus::from(command_buffer.status());
+        if status != MetalCommandStatus::Completed {
+            return Err(GpuError::Submission(format!(
+                "compute command buffer finished with status {}",
+                status.label()
+            )));
+        }
+        let destination_width = destination.width();
+        let destination_height = destination.height();
+        let mut pixels = vec![
+            0_u8;
+            usize::try_from(destination_width)
+                .ok()
+                .and_then(|width| usize::try_from(destination_height)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height)))
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or_else(|| GpuError::Submission(
+                    "compute readback size overflowed".to_owned()
+                ))?
+        ];
+        destination.read_rgba8(&mut pixels)?;
+        let pixel = pixels
+            .get(0..4)
+            .ok_or_else(|| GpuError::Submission("compute readback returned no pixel".to_owned()))?;
+        Ok(MetalComputeRun {
+            status,
+            pixel: [pixel[0], pixel[1], pixel[2], pixel[3]],
+        })
     }
 
     /// The real Metal device. The D3D12.X device and every resource must use this object rather
@@ -963,6 +1302,90 @@ mod tests {
             backend.allocate_texture(&spec),
             Err(GpuError::Resource(_))
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compiles_a_real_msl_compute_pipeline() {
+        let backend = backend();
+        let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void arcane_copy(texture2d<float, access::read> src [[texture(0)]],
+                        texture2d<float, access::write> dst [[texture(1)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    dst.write(src.read(gid), gid);
+}
+"#;
+        let pipeline = backend
+            .compile_compute_pipeline(source, "arcane_copy")
+            .expect("real MSL compilation");
+        assert_eq!(pipeline.entry(), "arcane_copy");
+        assert!(pipeline.source().contains("kernel void arcane_copy"));
+        assert!(pipeline.max_total_threads_per_threadgroup() >= 1);
+        let cached = backend
+            .compile_compute_pipeline(source, "arcane_copy")
+            .expect("cached pipeline");
+        assert!(Arc::ptr_eq(&pipeline, &cached), "pipeline was not cached");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rejects_malformed_msl_at_the_metal_compiler() {
+        let backend = backend();
+        let error = backend
+            .compile_compute_pipeline("kernel void broken(", "broken")
+            .expect_err("malformed MSL must not compile");
+        assert!(matches!(error, GpuError::Shader(_)), "{error:?}");
+        assert!(error.to_string().contains("Metal compiler"), "{error}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dispatches_a_real_compute_copy_and_reads_back_the_texture() {
+        let backend = backend();
+        let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void arcane_copy(texture2d<float, access::read> src [[texture(0)]],
+                        texture2d<float, access::write> dst [[texture(1)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    dst.write(src.read(gid), gid);
+}
+"#;
+        let pipeline = backend
+            .compile_compute_pipeline(source, "arcane_copy")
+            .expect("compute pipeline");
+        let mut source_spec = rgba8_spec();
+        source_spec.width = 4;
+        source_spec.height = 4;
+        source_spec.storage = MetalResourceStorage::Shared;
+        let mut destination_spec = source_spec;
+        destination_spec.shader_write = true;
+        let source_texture = backend
+            .allocate_texture(&source_spec)
+            .expect("source texture");
+        let destination_texture = backend
+            .allocate_texture(&destination_spec)
+            .expect("destination texture");
+        let mut pixels = vec![0_u8; 4 * 4 * 4];
+        pixels[0..4].copy_from_slice(&[10, 20, 30, 255]);
+        pixels[4..8].copy_from_slice(&[40, 50, 60, 255]);
+        source_texture
+            .upload_rgba8(&pixels)
+            .expect("upload source pixels");
+        let run = backend
+            .run_compute_image_copy(&pipeline, &source_texture, &destination_texture, 4, 4)
+            .expect("real compute dispatch");
+        assert_eq!(run.status, MetalCommandStatus::Completed);
+        assert_eq!(run.pixel, [10, 20, 30, 255]);
+        let mut readback = vec![0_u8; 4 * 4 * 4];
+        destination_texture
+            .read_rgba8(&mut readback)
+            .expect("readback destination");
+        assert_eq!(&readback[4..8], &[40, 50, 60, 255]);
     }
 
     #[cfg(target_os = "macos")]

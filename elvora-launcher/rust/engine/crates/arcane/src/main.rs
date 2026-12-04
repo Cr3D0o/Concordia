@@ -818,6 +818,26 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         installed.registered
     );
 
+    if std::env::var_os("ELVORA_ARCANE_SHADER_PROBE").is_some() {
+        let unsupported = std::env::var_os("ELVORA_ARCANE_SHADER_PROBE_UNSUPPORTED").is_some();
+        let outcome = dispatch
+            .gdk()
+            .lock()
+            .map_err(|_| "the GDK state is poisoned".to_owned())
+            .and_then(|mut gdk| {
+                if unsupported {
+                    gdk.d3d12_shader_probe_unsupported()
+                } else {
+                    gdk.d3d12_shader_probe()
+                }
+            });
+        match outcome {
+            Ok(report) if unsupported => println!("S SHADER: REJECTED — {report}"),
+            Ok(report) => println!("S SHADER: READY — {report}"),
+            Err(error) => println!("S SHADER: BLOCKED — {error}"),
+        }
+    }
+
     if std::env::var_os("ELVORA_ARCANE_FENCE_PROBE").is_some() {
         if let Some(event) = dispatch.create_probe_event(true, false) {
             let outcome = dispatch

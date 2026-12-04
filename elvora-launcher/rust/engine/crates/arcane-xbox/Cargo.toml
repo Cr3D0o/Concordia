@@ -10,6 +10,7 @@ description = "Read-only Xbox/GTA VI compatibility and memory-plan bridge for El
 arcane-cpu = { path = "../arcane-cpu" }
 arcane-mem = { path = "../arcane-mem" }
 arcane-platform = { path = "../arcane-platform" }
+binary-reader = { path = "../../../xbox/crates/binary-reader" }
 xbox-detect = { path = "../../../xbox/crates/xbox-detect" }
 
 [target.'cfg(target_os = "macos")'.dependencies]

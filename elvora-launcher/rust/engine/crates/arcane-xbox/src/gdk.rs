@@ -3494,6 +3494,43 @@ impl Gdk {
         result
     }
 
+    /// App-level negative Part 6 diagnostic. It extracts the real shader, mutates one image-load
+    /// word, and verifies the translator refuses it rather than emitting MSL.
+    #[cfg(target_os = "macos")]
+    pub fn d3d12_shader_probe_unsupported(&mut self) -> Result<String, String> {
+        let root = self
+            .game_root
+            .clone()
+            .ok_or_else(|| "the title's game root is unavailable".to_owned())?;
+        let archive = root.join("shaders.rpf");
+        if !archive.is_file() {
+            return Err(format!("{} is unavailable", archive.display()));
+        }
+        crate::shader_probe::run_unsupported(&archive)
+    }
+
+    /// App-level Part 6 diagnostic. It reads the real `shaders.rpf` beneath the title's game
+    /// root, extracts the selected GTA VI RDNA code, translates it to MSL, compiles and runs a
+    /// real Metal compute pipeline, then reads the destination texture back. It uses the same
+    /// `Arc<MetalBackend>` retained by the D3D12.X device; it never creates a second device.
+    #[cfg(target_os = "macos")]
+    pub fn d3d12_shader_probe(&mut self) -> Result<String, String> {
+        let root = self
+            .game_root
+            .clone()
+            .ok_or_else(|| "the title's game root is unavailable".to_owned())?;
+        let metal = self
+            .d3d12
+            .metal
+            .clone()
+            .ok_or_else(|| "the shared Metal backend is unavailable".to_owned())?;
+        let archive = root.join("shaders.rpf");
+        if !archive.is_file() {
+            return Err(format!("{} is unavailable", archive.display()));
+        }
+        crate::shader_probe::run(&metal, &archive)
+    }
+
     /// App-level Part 5 diagnostic. It creates a real guest fence and guest event, registers a
     /// completion notification, signals the fence through a real Metal queue, waits for the
     /// actual shared-event value, then checks that the guest event table was notified. It uses
