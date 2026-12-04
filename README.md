@@ -161,6 +161,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
+| [docs/releases/0.6.1.md](docs/releases/0.6.1.md) | 0.6.1 release notes: ARCANE window, UCRT, virtual-memory and interpreter compatibility, and the exact D3D12.X device stop |
 | [docs/releases/0.6.0.md](docs/releases/0.6.0.md) | 0.6.0 release notes: ASTRIX Vision experimental Metal frame generation and the exact ARCANE qsort stop |
 | [docs/releases/0.5.0.md](docs/releases/0.5.0.md) | 0.5.0 release notes: the bounded native ARCANE Xbox start and its measured stop |
 | [docs/releases/0.4.0.md](docs/releases/0.4.0.md) | 0.4.0 release notes: the native ARCANE Xbox check gate and its measured blockers |
