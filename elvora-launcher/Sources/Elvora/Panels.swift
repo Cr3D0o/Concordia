@@ -184,9 +184,9 @@ extension AppModel {
         }
     }
 
-    /// The bundled `xbox-compat`'s report on the selected Xbox title, the native ARCANE
-    /// capability check, a copy button and a retry. Nothing here maps, patches, stages or starts
-    /// the image; Play only runs ARCANE's read-only stages report.
+    /// The bundled `xbox-compat`'s report on the selected Xbox title, ARCANE's bounded native
+    /// start, a copy button and a retry. The start maps and executes the image but stages no game
+    /// file and presents no frame; the report names the exact stop.
     func xboxReportRows() -> [PanelRow] {
         guard let report = xboxReport else { return [] }
         let body: String

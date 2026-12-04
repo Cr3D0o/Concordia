@@ -209,7 +209,7 @@ struct XboxReportState: Equatable {
     var isReading: Bool { text == nil && failure == nil }
 }
 
-/// One ARCANE inspection of an Xbox title: the native stages it reported, or why it could not.
+/// One ARCANE native start of an Xbox title: the stages and stop it reported, or why it could not.
 struct XboxArcaneState: Equatable {
     let gameID: String
     var status: String
@@ -620,12 +620,12 @@ final class AppModel: ObservableObject {
     @Published var toast: Toast?
     /// The Xbox title's preflight report, while its panel is open.
     @Published var xboxReport: XboxReportState?
-    /// Why the last ARCANE inspection could not start the title, shown in that panel.
+    /// Why the last ARCANE native start could not reach a frame, shown in that panel.
     @Published var xboxPlayFailure: String?
     var xboxPlayFailureGameID: String?
     private var xboxReportTask: Task<Void, Never>?
     private var xboxReportRun: XboxPreflight.Run?
-    /// The ARCANE inspection of the selected Xbox title, while its panel is open.
+    /// The ARCANE native-start report of the selected Xbox title, while its panel is open.
     @Published var xboxArcane: XboxArcaneState?
     private var xboxArcaneTask: Task<Void, Never>?
     private var xboxArcaneRun: ArcanePlay.Run?
@@ -4025,8 +4025,9 @@ final class AppModel: ObservableObject {
 
     // MARK: Xbox preflight
 
-    /// Inspects an Xbox title with the bundled ARCANE engine. The Xbox action runs the read-only
-    /// native capability check; it never starts a game, stages game files, or falls back to VIctory.
+    /// Starts an Xbox title with the bundled ARCANE engine for a bounded guest-instruction budget.
+    /// This executes the real entry and TLS path, reports the exact stop, and never claims a frame.
+    /// It stages no game file and never falls back to VIctory.
     func playViaArcane(_ game: Game) {
         guard let image = game.xbox else {
             xboxPlayFailure = "The image has no readable executable for ARCANE to inspect."
@@ -4036,7 +4037,7 @@ final class AppModel: ObservableObject {
             return
         }
         let id = game.id
-        // A second press while the same title is being read must not start a second engine.
+        // A second press while the same title is starting must not start a second engine.
         guard xboxArcane?.isInspecting != true || xboxArcane?.gameID != id else { return }
         let title = image.path
         xboxArcaneTask?.cancel()
@@ -4050,7 +4051,7 @@ final class AppModel: ObservableObject {
         xboxArcaneTask = Task { [weak self] in
             let outcome = await Task.detached(priority: .userInitiated) { () -> XboxArcaneOutcome in
                 do {
-                    return .report(try ArcanePlay.inspect(title: title, run: run))
+                    return .report(try ArcanePlay.start(title: title, run: run))
                 } catch {
                     let message = (error as? ArcanePlay.Failure)?.message ?? error.localizedDescription
                     return .failure(message)
@@ -4088,7 +4089,7 @@ final class AppModel: ObservableObject {
         playViaArcane(game)
     }
 
-    /// Stops the read-only check, including its `xbox-stages` child, when the launcher quits.
+    /// Stops the native start, including its `xbox-start` child, when the launcher quits.
     func cancelArcaneInspection() {
         xboxArcaneRun?.cancel()
         xboxArcaneRun = nil

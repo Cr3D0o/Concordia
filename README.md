@@ -35,9 +35,9 @@ downloads: they are Rust crates in the launcher's workspace, built by the launch
 | --- | --- | --- |
 | 🖥 | **[Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
 | ⚙️ | **ARCANE engine**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. |
-| 🔎 | **Xbox tools**, built in | Read-only identification, decoding and extraction of Xbox files, including the compatibility preflight the launcher runs on an Xbox Series title. |
+| 🔎 | **Xbox runtime and tools**, built in | Read-only identification and decoding, plus the launcher's bounded native start on an Xbox Series title. |
 
-Everything in the launcher and ARCANE is native: no Electron and no bundled Windows runtime. Xbox titles are not an exception: their action invokes the bundled ARCANE native capability gate, `arcane xbox-stages <title>`. That read-only gate reports `F ENTRY`, `H GFX` and `J RENDER` and currently stops at the exact blocker; ARCANE has no D3D12.X device, Metal presenter, frame or gameplay. VIctory is no longer the launcher's play path; the separate VIctory/Wine runtime and its verified Account Picker frame remain historical external evidence only.
+Everything in the launcher and ARCANE is native: no Electron and no bundled Windows runtime. Xbox titles are not an exception: their action invokes the bundled ARCANE native start, `arcane xbox-start <title>`. It maps and executes the real entry for a fixed instruction budget, reports `F ENTRY`, `H GFX`, `J RENDER` and `K START`, and stops at the exact runtime stop. Unresolved imports are diagnostic traps, not providers. ARCANE has no D3D12.X device, Metal presenter, frame or gameplay. VIctory is no longer the launcher's play path; the separate VIctory/Wine runtime and its verified Account Picker frame remain historical external evidence only.
 
 ## Current status
 
@@ -45,7 +45,7 @@ Everything in the launcher and ARCANE is native: no Electron and no bundled Wind
 | --- | --- |
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
 | ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. D3D12.X device objects, RDNA decoding, most AVX-256 arithmetic and the full GDK surface are not implemented. |
-| Xbox tools | **Working.** Read-only reports, archive carving, mesh decoding and PE memory plans; the launcher runs the compatibility preflight on an Xbox title and shows its report. They never modify a game file. An Xbox title's action invokes ARCANE's read-only `xbox-stages` capability gate and shows `F ENTRY`/`H GFX`/`J RENDER`; it starts no game process and never falls back to VIctory. ARCANE still has no D3D12.X device, Metal presenter, frame or gameplay. |
+| Xbox runtime | **Native start, no frame.** The launcher's Xbox action runs `arcane xbox-start`: ARCANE maps the title, installs its host dispatch, runs TLS and the real guest entry for a bounded instruction budget, then reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` and the exact stop. Unresolved imports are explicit diagnostic traps. The read-only tools still carve archives, decode meshes and plan PE memory, and never modify a game file. ARCANE still has no D3D12.X device, Metal presenter, frame or gameplay, and never falls back to VIctory. |
 | Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
 
 The launcher's unlock pipeline uses a relinker/kernel toolkit that is not bundled in this
@@ -107,6 +107,7 @@ cargo run -q -p arcane -- xbox <dump-folder-or-image>
 cargo run -q -p arcane -- xbox-map <dump> [--execute <n>]
 cargo run -q -p arcane -- xbox-load <dump> [--execute <n>]
 cargo run -q -p arcane -- xbox-stages <dump-folder-or-image>
+cargo run -q -p arcane -- xbox-start <dump-folder-or-image> [--execute <n>]
 cargo run -q -p arcane -- run <elf> [--root <game-root>] [--frames <n>]
 ```
 
@@ -160,6 +161,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
+| [docs/releases/0.5.0.md](docs/releases/0.5.0.md) | 0.5.0 release notes: the bounded native ARCANE Xbox start and its measured stop |
 | [docs/releases/0.4.0.md](docs/releases/0.4.0.md) | 0.4.0 release notes: the native ARCANE Xbox check gate and its measured blockers |
 | [docs/releases/0.3.0.md](docs/releases/0.3.0.md) | 0.3.0 release notes: VIctory readiness, APFS symlink staging and the verified Account Picker frame |
 | [docs/releases/0.2.0.md](docs/releases/0.2.0.md) | 0.2.0 release notes: the labelled Xbox play-through-VIctory action and its limits |

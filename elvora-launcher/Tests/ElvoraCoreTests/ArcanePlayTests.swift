@@ -105,6 +105,55 @@ final class ArcanePlayTests: XCTestCase {
         XCTAssertTrue(report.summary.contains("verdict: execution has not reached game startup"))
     }
 
+    func testStartRunsXboxStartWithTheInstructionBudget() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let title = root.appendingPathComponent("game.exe")
+        try Data("MZ".utf8).write(to: title)
+        let engine = root.appendingPathComponent("arcane")
+        let script = """
+        #!/bin/sh
+        if [ "$1" != "xbox-start" ]; then
+            echo "wrong command: $1" >&2
+            exit 9
+        fi
+        if [ "$2" != "\(title.path)" ] || [ "$3" != "--execute" ] || [ "$4" != "12345" ]; then
+            echo "wrong arguments: $2 $3 $4" >&2
+            exit 10
+        fi
+        cat <<'EOF'
+        image: /tmp/game.exe
+        F ENTRY: PARTIAL — executed 12345 instruction(s), imports_resolved=false, unresolved=507
+        H GFX: BLOCKED — no D3D12.X device; 0 frame(s)
+        J RENDER: BLOCKED — depends on H; 0 frame(s)
+        K START: STOPPED — instruction budget 12345 reached; no sustained startup; 0 frame(s)
+        verdict: native start attempted; instruction budget 12345 reached; no frame presented
+        EOF
+        """
+        try script.write(to: engine, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+
+        let report = try ArcanePlay.start(title: title, engine: engine, instructions: 12_345, timeout: 5)
+        XCTAssertFalse(report.isPlayable)
+        XCTAssertEqual(report.stage("F")?.state, "PARTIAL")
+        XCTAssertEqual(report.stage("K")?.name, "START")
+        XCTAssertEqual(report.stage("K")?.state, "STOPPED")
+        XCTAssertTrue(report.summary.contains("K START: STOPPED"))
+        XCTAssertTrue(report.summary.contains("no frame presented"))
+    }
+
+    func testStartNeedsAPositiveBudget() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let title = root.appendingPathComponent("game.exe")
+        try Data("MZ".utf8).write(to: title)
+        XCTAssertThrowsError(try ArcanePlay.start(title: title,
+                                                  engine: root.appendingPathComponent("missing-arcane"),
+                                                  instructions: 0, timeout: 1)) { error in
+            XCTAssertEqual((error as? ArcanePlay.Failure)?.title, "ARCANE start needs an instruction budget")
+        }
+    }
+
     func testMissingEngineThrows() throws {
         let root = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }

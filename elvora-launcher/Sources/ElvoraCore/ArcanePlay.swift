@@ -1,9 +1,10 @@
 import Darwin
 import Foundation
 
-/// The native Xbox path: ARCANE's read-only `xbox-stages` report. It loads and maps the title,
-/// binds what it can and names the first stages that stop a real run. It executes no guest code,
-/// writes no game file and never starts VIctory.
+/// The native Xbox path: ARCANE's read-only `xbox-stages` report and its bounded native
+/// `xbox-start` attempt. The start maps and binds the title, runs its TLS callbacks and guest entry
+/// for a fixed instruction budget, and reports the first exact stop. It creates no graphics device,
+/// presents no frame, writes no game file and never starts VIctory.
 public enum ArcanePlay {
     /// A report is text on a pipe: anything past this is not a report, and is cut rather than
     /// held in memory whole.
@@ -12,6 +13,9 @@ public enum ArcanePlay {
     /// The three stages that decide whether this title can start. The other stages are useful
     /// context but do not make a blocked entry, graphics device or renderer playable.
     public static let playableStages = ["F", "H", "J"]
+
+    /// The first native-start milestone runs the real entry for this many guest instructions.
+    public static let defaultStartInstructions = 10_000_000
 
     public struct Stage: Equatable, Sendable {
         public let code: String
@@ -62,11 +66,16 @@ public enum ArcanePlay {
             }
         }
 
-        /// The exact blocked stages, plus ARCANE's own verdict when it printed one.
+        /// The exact blocked stages, plus the bounded start result and ARCANE's own verdict when
+        /// it printed one. `K START` is deliberately not a playability pass: it can be STOPPED at
+        /// the instruction budget while H and J remain blocked.
         public var summary: String {
             if isPlayable { return "ARCANE passed its Xbox checks." }
             var lines = ["ARCANE cannot start this title yet."]
             lines.append(contentsOf: blockers.map(\.line))
+            if let launch = stage("K"), !launch.isReady {
+                lines.append(launch.line)
+            }
             if let verdict = output
                 .split(separator: "\n", omittingEmptySubsequences: false)
                 .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
@@ -89,8 +98,8 @@ public enum ArcanePlay {
         public var errorDescription: String? { "\(title). \(message)" }
     }
 
-    /// One bounded `xbox-stages` run the caller can stop. Cancelling terminates the engine, not only
-    /// the waiting Swift task, so a recheck or quit cannot leave a 120-second check behind.
+    /// One bounded ARCANE run the caller can stop. Cancelling terminates the engine, not only the
+    /// waiting Swift task, so a restart or quit cannot leave a child behind.
     public final class Run: @unchecked Sendable {
         private let lock = NSLock()
         private var process: Process?
@@ -282,6 +291,117 @@ public enum ArcanePlay {
         return parse(text)
     }
 
+    /// Runs `arcane xbox-start <title> --execute <n>`: the first bounded native-start milestone.
+    /// It executes real guest code and returns the exact budget, TLS failure or runtime stop. It
+    /// never claims a frame; H and J stay blocked until the engine has a device and presenter.
+    public static func start(title: URL, engine: URL? = nil,
+                             instructions: Int = defaultStartInstructions,
+                             timeout: TimeInterval = 180, run: Run? = nil) throws -> Report {
+        guard instructions > 0 else {
+            throw Failure("ARCANE start needs an instruction budget",
+                          "The native start needs at least one guest instruction.")
+        }
+        let manager = FileManager.default
+        guard let tool = engine ?? ArcaneEngine.locate() else {
+            throw Failure("ARCANE is missing",
+                          "Build the engine with scripts/build-rust.sh or set ELVORA_ENGINE.")
+        }
+        guard manager.fileExists(atPath: tool.path) else {
+            throw Failure("ARCANE is missing",
+                          "No engine was found at \(tool.path).")
+        }
+        guard manager.isExecutableFile(atPath: tool.path) else {
+            throw Failure("ARCANE is not executable",
+                          "The engine at \(tool.path) is not executable.")
+        }
+        guard manager.fileExists(atPath: title.path) else {
+            throw Failure("The Xbox title cannot be read",
+                          "The image at \(title.path) is no longer there.")
+        }
+        guard manager.isReadableFile(atPath: title.path) else {
+            throw Failure("The Xbox title cannot be read",
+                          "The image at \(title.path) is not readable.")
+        }
+
+        let process = Process()
+        process.executableURL = tool
+        process.arguments = ["xbox-start", title.path, "--execute", String(instructions)]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+
+        do {
+            try process.run()
+        } catch {
+            throw Failure("ARCANE could not start",
+                          "\(tool.path): \(error.localizedDescription)")
+        }
+
+        let state = run ?? Run()
+        guard state.attach(process) else {
+            state.detach()
+            stop(process)
+            process.waitUntilExit()
+            throw Failure("ARCANE start was stopped",
+                          "The native start was cancelled before it could read the title.")
+        }
+        let watchdog = DispatchWorkItem { state.timeOut() }
+        DispatchQueue.global(qos: .utility)
+            .asyncAfter(deadline: .now() + max(0.1, timeout), execute: watchdog)
+        defer {
+            watchdog.cancel()
+            state.detach()
+        }
+
+        var data = Data()
+        let handle = output.fileHandleForReading
+        while !state.didTimeOut, !state.didOverflow, !state.wasCancelled {
+            let chunk: Data
+            do {
+                guard let read = try handle.read(upToCount: 64 * 1024), !read.isEmpty else { break }
+                chunk = read
+            } catch {
+                state.failedToRead()
+                break
+            }
+            data.append(chunk)
+            if data.count > largestReport {
+                data = Data(data.prefix(largestReport))
+                state.reachedLimit()
+                break
+            }
+        }
+        process.waitUntilExit()
+
+        let text = String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if state.didReadFail {
+            throw Failure("ARCANE output could not be read", "The engine's report pipe failed before it finished.")
+        }
+        if state.wasCancelled {
+            throw Failure("ARCANE start was stopped", "The native start was cancelled.")
+        }
+        if state.didTimeOut {
+            let seconds = max(1, Int(timeout.rounded()))
+            throw Failure("ARCANE took too long",
+                          "The native start took longer than \(seconds) seconds and was stopped"
+                          + (text.isEmpty ? "." : ":\n\n\(text)"))
+        }
+        if state.didOverflow {
+            throw Failure("ARCANE printed too much",
+                          "The native start's report was larger than \(largestReport / (1 << 20)) MB and was stopped.")
+        }
+        guard process.terminationStatus == 0 else {
+            throw Failure("ARCANE could not run this title",
+                          text.isEmpty ? "ARCANE stopped with status \(process.terminationStatus)." : text)
+        }
+        guard !text.isEmpty else {
+            throw Failure("ARCANE said nothing",
+                          "The native start exited without a report.")
+        }
+        return parse(text)
+    }
+
     /// Parses the stage lines and ignores `image:`, `verdict:` and other free-form lines.
     public static func parse(_ output: String) -> Report {
         var stages: [String: Stage] = [:]
@@ -320,6 +440,7 @@ public enum ArcanePlay {
         case "F": return "ENTRY"
         case "H": return "GFX"
         case "J": return "RENDER"
+        case "K": return "START"
         default: return "STAGE"
         }
     }

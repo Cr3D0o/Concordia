@@ -33,6 +33,7 @@ fn main() -> ExitCode {
         [command, path] if command == "xbox" => xbox(Path::new(path)),
         [command, path, rest @ ..] if command == "xbox-map" => xbox_map(Path::new(path), rest),
         [command, path, rest @ ..] if command == "xbox-load" => xbox_load(Path::new(path), rest),
+        [command, path, rest @ ..] if command == "xbox-start" => xbox_start(Path::new(path), rest),
         [command, path, rest @ ..] if command == "xbox-apis" => xbox_apis(Path::new(path), rest),
         [command, path, rest @ ..] if command == "xbox-stages" => {
             xbox_stages(Path::new(path), rest)
@@ -53,6 +54,7 @@ fn usage() -> ExitCode {
          arcane xbox-map <dump-folder-or-image> [--execute <n>] [--allow-shared-wx]\n       \
          arcane xbox-load <dump-folder-or-image> [--execute <n>] [--allow-unsupported-relocations]\n       \
          [--base <hex>] [--probe-unresolved] [--support-tls] [--victory]\n       \
+         arcane xbox-start <dump-folder-or-image> [--execute <n>]   (bounded native start)\n       \
          arcane xbox-apis <dump-folder-or-image> [--probe-unresolved] [--support-dir <dir>]\n       \
          [--no-support-dlls]   (read-only TSV import inventory)\n       \
          arcane xbox-stages <dump-folder-or-image>\n       \
@@ -609,6 +611,199 @@ fn xbox_load(path: &Path, options: &[String]) -> ExitCode {
             }
         }
     }
+}
+
+/// One bounded native start. This is deliberately not a compatibility report: it maps the title,
+/// installs the real host dispatch, runs the guest TLS callbacks and executes the guest entry for
+/// `--execute` instructions (default 10,000,000). An unresolved import is a diagnostic trap at its
+/// call site, never a provider. The command reports the first exact stop and always states that no
+/// graphics device or frame exists.
+fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
+    let mut limit = 10_000_000_u64;
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--execute" => {
+                index += 1;
+                let Some(value) = options.get(index) else {
+                    eprintln!("ARCANE: --execute needs a positive instruction count");
+                    return ExitCode::from(2);
+                };
+                match value.parse::<u64>() {
+                    Ok(parsed) if parsed > 0 => limit = parsed,
+                    _ => {
+                        eprintln!("ARCANE: --execute needs a positive instruction count");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other => {
+                eprintln!("ARCANE: xbox-start does not take {other}");
+                return ExitCode::from(2);
+            }
+        }
+        index += 1;
+    }
+
+    let image_path = match locate_title_image(path) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("ARCANE: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "image: {}",
+        arcane_xbox::clean(&image_path.display().to_string())
+    );
+
+    let load_options = arcane_xbox::loader::LoadOptions {
+        support_search: default_support_dirs(&image_path),
+        // An unresolved import gets a token that stops with its exact identity if the guest calls
+        // it. It is a diagnostic trap, not a binding: `imports_resolved` stays false.
+        probe_unresolved: true,
+        ..Default::default()
+    };
+    let mut loaded = match arcane_xbox::loader::load_path(&image_path, load_options) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            println!("F ENTRY: BLOCKED — load failed: {error}");
+            println!("H GFX: BLOCKED — no device was created");
+            println!("J RENDER: BLOCKED — no frame was presented");
+            println!("K START: BLOCKED — load failed before guest execution");
+            println!("verdict: native start did not run; no frame presented");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let stack = match loaded.allocate_stack(16) {
+        Ok(stack) => stack,
+        Err(error) => {
+            println!("F ENTRY: BLOCKED — cannot allocate a guest stack: {error}");
+            println!("H GFX: BLOCKED — no device was created");
+            println!("J RENDER: BLOCKED — no frame was presented");
+            println!("K START: BLOCKED — cannot allocate a guest stack");
+            println!("verdict: native start did not run; no frame presented");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut gdk = arcane_xbox::gdk::Gdk::new(
+        0,
+        loaded.heap.start,
+        usize::try_from(loaded.heap.len).unwrap_or(usize::MAX),
+    );
+    gdk.set_command_line(image_path.display().to_string());
+    gdk.set_image_path(image_path.display().to_string());
+    if let Some(root) = locate_package_root(&image_path) {
+        gdk.set_game_root(root);
+    }
+    let mut dispatch = arcane_xbox::dispatch::XboxDispatch::new(gdk);
+    let entry = loaded.entry;
+    let mut interpreter = Interpreter::new()
+        .with_instruction_limit(limit)
+        .with_stack_top(stack)
+        .with_gs_base(loaded.teb);
+    let installed = dispatch.install(&loaded, &mut interpreter);
+    println!(
+        "start: entry 0x{:x}, {} bound, {} partial, {} unresolved ({} trap(s)); {} host handler(s); unresolved imports are traps, not providers",
+        entry,
+        loaded.imports.bound,
+        loaded.imports.partial,
+        loaded.unresolved_imports(),
+        loaded.imports.probes
+            + loaded
+                .support
+                .images
+                .iter()
+                .map(|image| image.imports.probes)
+                .sum::<usize>(),
+        installed.registered
+    );
+
+    let mut tls_failure = None;
+    if let Some(tls) = &loaded.tls {
+        println!("tls: {} callback(s) installed", tls.callbacks.len());
+    }
+    match loaded.run_tls_callbacks(&mut interpreter, stack) {
+        Ok(runs) => {
+            for run in runs {
+                println!(
+                    "tls callback: 0x{:x} rax=0x{:x} instructions={}",
+                    run.address, run.rax, run.instructions
+                );
+            }
+        }
+        Err(error) => {
+            tls_failure = Some(error.to_string());
+            println!("tls callbacks: {error}");
+        }
+    }
+
+    let result = if tls_failure.is_some() {
+        None
+    } else {
+        Some(interpreter.execute(&mut loaded, entry))
+    };
+    let executed = interpreter.last_instructions();
+    let (entry_state, start_state, detail) = match result {
+        None => (
+            "BLOCKED",
+            "BLOCKED",
+            format!(
+                "TLS callback failed before the entry: {}",
+                tls_failure.as_deref().unwrap_or("unknown TLS failure")
+            ),
+        ),
+        Some(Ok(run)) => (
+            if run.instructions > 0 { "PARTIAL" } else { "BLOCKED" },
+            "STOPPED",
+            format!(
+                "entry returned after {} instruction(s); no completed game startup",
+                run.instructions
+            ),
+        ),
+        Some(Err(CpuError::InstructionLimit(budget))) => (
+            "PARTIAL",
+            "STOPPED",
+            format!(
+                "instruction budget {budget} reached after {executed} instruction(s); no sustained startup"
+            ),
+        ),
+        Some(Err(CpuError::Host(message))) if message.contains("unresolved import") => {
+            ("PARTIAL", "BLOCKED", format!("unresolved import trap: {message}"))
+        }
+        Some(Err(error)) => ("BLOCKED", "BLOCKED", error.to_string()),
+    };
+
+    println!(
+        "F ENTRY: {entry_state} — entry 0x{:x}, executed {executed} instruction(s), imports_resolved={}, unresolved={}; diagnostic traps are not providers",
+        loaded.entry,
+        loaded.all_imports_resolved(),
+        loaded.unresolved_imports()
+    );
+    println!("H GFX: BLOCKED — no D3D12.X device or Metal presenter; 0 frame(s)");
+    println!("J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)");
+    println!("K START: {start_state} — {detail}; 0 frame(s)");
+    println!("frame: none — this start created no graphics device and presented no frame");
+    println!("verdict: native start attempted; {detail}; no frame presented");
+
+    let unsupported = dispatch
+        .calls()
+        .iter()
+        .filter(|call| call.status.reason().is_some())
+        .count();
+    println!(
+        "gdk: {} retained call(s), {} unsupported/not-implemented call(s); {} record(s) dropped",
+        dispatch.calls().len(),
+        unsupported,
+        dispatch
+            .gdk()
+            .lock()
+            .map(|gdk| gdk.calls_dropped())
+            .unwrap_or(0)
+    );
+    ExitCode::SUCCESS
 }
 
 fn locate_title_image(path: &Path) -> Result<PathBuf, String> {
