@@ -372,6 +372,8 @@ final class AppModel: ObservableObject {
             apply()
         }
     }
+    /// The genuine Metal device ARCANE created at launcher startup (Settings → Engine).
+    @Published private(set) var arcaneGraphics: ArcaneEngine.GraphicsInfo?
     /// Off for the offscreen previews, which must not touch the user's settings.
     let persists: Bool
     /// Elvora is local-only: there is no account, sign-in or online profile mode.
@@ -845,7 +847,11 @@ final class AppModel: ObservableObject {
             MainActor.assumeIsolated { self?.objectWillChange.send() }
         }
         startPowerWatch()
-        if persists { loadEngines(); loadProfilePicture(); watchFullScreen(); watchLauncher() }
+        if persists {
+            // Initialise ARCANE's real Metal device at startup, not only when Settings is opened.
+            arcaneGraphics = ArcaneEngine.graphics
+            loadEngines(); loadProfilePicture(); watchFullScreen(); watchLauncher()
+        }
         if persists {
             // Away from the launcher with no game, the card's words go to Notification Center.
             SystemNotices.shared.start(gamePlaying: { [weak self] in self?.playing ?? false }, opened: { [weak self] in self?.bringLauncherFront() })

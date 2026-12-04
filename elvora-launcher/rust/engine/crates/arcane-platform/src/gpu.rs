@@ -6,6 +6,9 @@
 
 use std::fmt;
 
+#[cfg(target_os = "macos")]
+pub use crate::metal_backend::{MetalBackend, MetalInfo};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgba8 {
     pub r: u8,
@@ -109,6 +112,8 @@ pub trait GpuBackend {
 pub enum GpuError {
     InvalidSize(u32, u32),
     Present(String),
+    /// Metal has no usable system device. This is never replaced by a software GPU.
+    Unavailable(String),
 }
 
 impl fmt::Display for GpuError {
@@ -118,6 +123,7 @@ impl fmt::Display for GpuError {
                 write!(f, "invalid framebuffer size {width}x{height}")
             }
             Self::Present(message) => f.write_str(message),
+            Self::Unavailable(message) => f.write_str(message),
         }
     }
 }

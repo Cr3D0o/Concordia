@@ -68,6 +68,19 @@ extension AppModel {
     func engineRows() -> [PanelRow] {
         var rows = [PanelRow(id: "engineArcane", title: "ARCANE", detail: TE.text(.engineArcaneDetail), symbol: "gearshape.2",
                              kind: .info(ArcaneEngine.version ?? "—"))]
+        if let graphics = arcaneGraphics {
+            let detail: String
+            if graphics.available {
+                let memory = graphics.maxBufferLength.map { "\($0 / 1_073_741_824) GiB max buffer" } ?? "unknown buffer limit"
+                detail = "\(graphics.backend.capitalized) · unified memory \(graphics.unifiedMemory == true ? "yes" : "no") · \(memory)"
+            } else {
+                detail = graphics.error ?? "Metal is unavailable"
+            }
+            rows.append(PanelRow(id: "engineMetal", title: "Metal GPU", detail: detail,
+                                 symbol: graphics.available ? "cpu" : "exclamationmark.triangle",
+                                 kind: .info(graphics.available ? (graphics.device ?? "Metal") : "Unavailable"),
+                                 wraps: !graphics.available))
+        }
         let toolkit = defaultToolkit
         rows.append(PanelRow(id: "engineToolkit", title: T.text(.toolkitVersion),
                              detail: toolkit == nil ? T.text(.noToolkit) : nil,

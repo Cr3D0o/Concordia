@@ -29,6 +29,7 @@ fn main() -> ExitCode {
     match arguments.as_slice() {
         [command] if command == "hello" => hello(),
         [command] if command == "selftest" => selftest(),
+        [command] if command == "gpu-info" => gpu_info(),
         [command, path] if command == "inspect" => inspect(Path::new(path)),
         [command, path] if command == "xbox" => xbox(Path::new(path)),
         [command, path, rest @ ..] if command == "xbox-map" => xbox_map(Path::new(path), rest),
@@ -49,6 +50,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: arcane hello\n       \
          arcane selftest\n       \
+         arcane gpu-info   (initialise ARCANE's Metal device and report it)\n       \
          arcane inspect <elf>\n       \
          arcane xbox <dump-folder-or-image>\n       \
          arcane xbox-map <dump-folder-or-image> [--execute <n>] [--allow-shared-wx]\n       \
@@ -73,6 +75,56 @@ fn engine_info() -> EngineInfo {
         build_id: format!("{}-{}", env::consts::ARCH, env::consts::OS),
         arch: env::consts::ARCH.to_owned(),
     }
+}
+
+/// Create ARCANE's real Metal device and report what the driver says. This is the engine-side
+/// entry point the launcher calls at startup; it never substitutes a software GPU.
+#[cfg(target_os = "macos")]
+fn gpu_info() -> ExitCode {
+    match arcane_platform::gpu::MetalBackend::initialize() {
+        Ok(backend) => {
+            let info = backend.info();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": true,
+                    "backend": "metal",
+                    "device": info.name,
+                    "unified_memory": info.unified_memory,
+                    "low_power": info.low_power,
+                    "removable": info.removable,
+                    "headless": info.headless,
+                    "max_buffer_length": info.max_buffer_length,
+                    "recommended_max_working_set_size": info.recommended_max_working_set_size,
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": false,
+                    "backend": "metal",
+                    "error": error.to_string(),
+                })
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpu_info() -> ExitCode {
+    println!(
+        "{}",
+        serde_json::json!({
+            "available": false,
+            "backend": "metal",
+            "error": "Metal is only available on macOS",
+        })
+    );
+    ExitCode::FAILURE
 }
 
 fn hello() -> ExitCode {
@@ -657,6 +709,36 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         arcane_xbox::clean(&image_path.display().to_string())
     );
 
+    // The real Metal device is created here, once, and kept alive for the duration of the start.
+    // D3D12.X objects are not created yet; this is the backend Part 2 will build on.
+    let metal = arcane_platform::gpu::MetalBackend::initialize();
+    let metal_info = match &metal {
+        Ok(backend) => {
+            let info = backend.info();
+            println!(
+                "metal: {} (unified_memory={}, low_power={}, max_buffer_length={}, recommended_max_working_set_size={})",
+                info.name,
+                info.unified_memory,
+                info.low_power,
+                info.max_buffer_length,
+                info.recommended_max_working_set_size
+            );
+            Some(info)
+        }
+        Err(error) => {
+            println!("metal: unavailable — {error}");
+            None
+        }
+    };
+    let _metal = metal;
+    let gfx_line = match &metal_info {
+        Some(info) => format!(
+            "H GFX: BLOCKED — Metal device \"{}\" initialized; D3D12.X device not implemented; 0 frame(s)",
+            info.name
+        ),
+        None => "H GFX: BLOCKED — Metal device unavailable; 0 frame(s)".to_owned(),
+    };
+
     let load_options = arcane_xbox::loader::LoadOptions {
         support_search: default_support_dirs(&image_path),
         // An unresolved import gets a token that stops with its exact identity if the guest calls
@@ -668,7 +750,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         Ok(loaded) => loaded,
         Err(error) => {
             println!("F ENTRY: BLOCKED — load failed: {error}");
-            println!("H GFX: BLOCKED — no device was created");
+            println!("{gfx_line}");
             println!("J RENDER: BLOCKED — no frame was presented");
             println!("K START: BLOCKED — load failed before guest execution");
             println!("verdict: native start did not run; no frame presented");
@@ -680,7 +762,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         Ok(stack) => stack,
         Err(error) => {
             println!("F ENTRY: BLOCKED — cannot allocate a guest stack: {error}");
-            println!("H GFX: BLOCKED — no device was created");
+            println!("{gfx_line}");
             println!("J RENDER: BLOCKED — no frame was presented");
             println!("K START: BLOCKED — cannot allocate a guest stack");
             println!("verdict: native start did not run; no frame presented");
@@ -793,7 +875,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         loaded.all_imports_resolved(),
         loaded.unresolved_imports()
     );
-    println!("H GFX: BLOCKED — no D3D12.X device or Metal presenter; 0 frame(s)");
+    println!("{gfx_line}");
     println!("J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)");
     println!("K START: {start_state} — {detail}; 0 frame(s)");
     if let Some(stop) = stop_line {
@@ -802,7 +884,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             print_start_guest_state(state);
         }
     }
-    println!("frame: none — this start created no graphics device and presented no frame");
+    println!("frame: none — this start presented no frame");
     println!("verdict: native start attempted; {detail}; no frame presented");
 
     let unsupported = dispatch
@@ -1363,7 +1445,7 @@ fn xbox_stages(path: &Path, _options: &[String]) -> ExitCode {
         .filter(|symbol| symbol.status == arcane_xbox::imports::ImportStatus::Bound)
         .count();
     println!(
-        "H GFX: BLOCKED — {} d3d12_xs import(s), {d3d_bound} policy-only handler(s), {} unresolved; no device exists and Metal device creation is not wired",
+        "H GFX: BLOCKED — {} d3d12_xs import(s), {d3d_bound} policy-only handler(s), {} unresolved; Metal device creation is available, D3D12.X is not wired",
         d3d_symbols.len(),
         d3d_symbols.len().saturating_sub(d3d_bound)
     );

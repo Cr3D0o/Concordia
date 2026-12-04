@@ -8,3 +8,6 @@ pub mod audio;
 pub mod fs;
 pub mod gpu;
 pub mod input;
+
+#[cfg(target_os = "macos")]
+mod metal_backend;
