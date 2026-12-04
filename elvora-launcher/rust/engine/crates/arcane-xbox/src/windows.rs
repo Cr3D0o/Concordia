@@ -79,10 +79,7 @@ fn crt_srand(seed: u32) -> u64 {
 /// `rand()`: the UCRT LCG `state = state * 214013 + 2531011`, returning bits 16..30.
 fn crt_rand() -> u64 {
     CRT_RAND_STATE.with(|state| {
-        let next = state
-            .get()
-            .wrapping_mul(214_013)
-            .wrapping_add(2_531_011);
+        let next = state.get().wrapping_mul(214_013).wrapping_add(2_531_011);
         state.set(next);
         u64::from((next >> 16) & 0x7fff)
     })
@@ -685,11 +682,7 @@ pub fn call(
             argument(arguments, 2),
         )?,
         "wcslen" => wide_strlen(memory, argument(arguments, 0))?,
-        "wcscmp" => wide_compare(
-            memory,
-            argument(arguments, 0),
-            argument(arguments, 1),
-        )?,
+        "wcscmp" => wide_compare(memory, argument(arguments, 0), argument(arguments, 1))?,
         "wcsrchr" => wide_character_search(
             memory,
             argument(arguments, 0),
@@ -2626,11 +2619,7 @@ fn wide_strlen(memory: &dyn Memory, pointer: u64) -> Result<(u64, GdkStatus), Gd
 /// signed `int`-style difference, so a caller that examines only its sign observes the documented
 /// ordering. Surrogate pairs are compared as their constituent code units, exactly as UCRT does
 /// for `wchar_t` strings; decoding them as Unicode scalar values would change the ordering.
-fn wide_compare(
-    memory: &dyn Memory,
-    left: u64,
-    right: u64,
-) -> Result<(u64, GdkStatus), GdkError> {
+fn wide_compare(memory: &dyn Memory, left: u64, right: u64) -> Result<(u64, GdkStatus), GdkError> {
     if left == 0 || right == 0 {
         return Ok((0, GdkStatus::InvalidParameter));
     }
@@ -3721,16 +3710,7 @@ mod tests {
         assert_eq!(argument_count("wcscmp"), Some(2));
         let mut memory = Buffer(vec![0_u8; 0x200]);
         let values = [
-            "same",
-            "same",
-            "abc",
-            "abd",
-            "z",
-            "a",
-            "abc",
-            "abcd",
-            "π😀",
-            "π😁",
+            "same", "same", "abc", "abd", "z", "a", "abc", "abcd", "π😀", "π😁",
         ];
         let mut pointers = Vec::new();
         for (index, value) in values.iter().enumerate() {
@@ -3753,8 +3733,14 @@ mod tests {
         assert_eq!(compare(&mut memory, 0), 0);
         assert!(compare(&mut memory, 2) < 0);
         assert!(compare(&mut memory, 4) > 0);
-        assert!(compare(&mut memory, 6) < 0, "the shorter prefix sorts first");
-        assert!(compare(&mut memory, 8) < 0, "surrogate code units are ordered");
+        assert!(
+            compare(&mut memory, 6) < 0,
+            "the shorter prefix sorts first"
+        );
+        assert!(
+            compare(&mut memory, 8) < 0,
+            "surrogate code units are ordered"
+        );
 
         let (result, status) = call(&mut memory, module, "wcscmp", &[0, pointers[1]])
             .expect("null call")
@@ -3790,14 +3776,22 @@ mod tests {
         assert_eq!(lookup(&mut memory, 0x30, 0), 0x0809);
         assert_eq!(lookup(&mut memory, 0x50, 0), 0x0c0c);
         assert_eq!(lookup(&mut memory, 0x70, 0), 0x0407);
-        assert_eq!(lookup(&mut memory, 0x90, 0), 0, "unknown names fail honestly");
+        assert_eq!(
+            lookup(&mut memory, 0x90, 0),
+            0,
+            "unknown names fail honestly"
+        );
         assert_eq!(
             lookup(&mut memory, 0x90, 0x0800_0000),
             0,
             "allowing neutral names does not invent an unknown locale"
         );
         write_wide(&mut memory, 0xb0, &"en".encode_utf16().collect::<Vec<_>>());
-        assert_eq!(lookup(&mut memory, 0xb0, 0), 0, "neutral name needs its flag");
+        assert_eq!(
+            lookup(&mut memory, 0xb0, 0),
+            0,
+            "neutral name needs its flag"
+        );
         assert_eq!(lookup(&mut memory, 0xb0, 0x0800_0000), 0x0409);
         assert_eq!(lookup(&mut memory, 0, 0), 0);
         assert_eq!(lookup(&mut memory, 0x10, 1), 0, "unknown flags fail");
@@ -3823,7 +3817,9 @@ mod tests {
             b"2147483648\0",
         ];
         for (index, value) in values.iter().enumerate() {
-            memory.write(0x10 + index as u64 * 0x20, value).expect("string");
+            memory
+                .write(0x10 + index as u64 * 0x20, value)
+                .expect("string");
         }
         let value = |memory: &mut Buffer, pointer: u64| {
             call(memory, module, "atoi", &[pointer])
@@ -3833,11 +3829,23 @@ mod tests {
         };
         assert_eq!(value(&mut memory, 0x10), 42);
         assert_eq!(value(&mut memory, 0x30), -17);
-        assert_eq!(value(&mut memory, 0x50), 42, "leading C whitespace and sign");
+        assert_eq!(
+            value(&mut memory, 0x50),
+            42,
+            "leading C whitespace and sign"
+        );
         assert_eq!(value(&mut memory, 0x70), 0, "no digits is zero");
         assert_eq!(value(&mut memory, 0x90), 7);
-        assert_eq!(value(&mut memory, 0xb0), i32::MAX, "positive overflow saturates");
-        assert_eq!(value(&mut memory, 0xd0), i32::MIN, "negative overflow saturates");
+        assert_eq!(
+            value(&mut memory, 0xb0),
+            i32::MAX,
+            "positive overflow saturates"
+        );
+        assert_eq!(
+            value(&mut memory, 0xd0),
+            i32::MIN,
+            "negative overflow saturates"
+        );
         assert_eq!(value(&mut memory, 0xf0), i32::MAX);
         let (result, status) = call(&mut memory, module, "atoi", &[0])
             .expect("null")
@@ -4158,11 +4166,15 @@ mod tests {
         }
         assert_eq!(values, [41, 18_467, 6_334, 26_500, 19_169, 15_724]);
 
-        call(&mut memory, module, "srand", &[42]).expect("reseed").expect("implemented");
+        call(&mut memory, module, "srand", &[42])
+            .expect("reseed")
+            .expect("implemented");
         let (first, _) = call(&mut memory, module, "rand", &[])
             .expect("rand")
             .expect("implemented");
-        call(&mut memory, module, "srand", &[42]).expect("reseed").expect("implemented");
+        call(&mut memory, module, "srand", &[42])
+            .expect("reseed")
+            .expect("implemented");
         let (repeat, _) = call(&mut memory, module, "rand", &[])
             .expect("rand")
             .expect("implemented");
@@ -4177,7 +4189,11 @@ mod tests {
             crt_srand(1);
             (0..3).map(|_| crt_rand()).collect::<Vec<_>>()
         });
-        assert_eq!(crt_rand(), 18_467, "the worker must not advance this thread");
+        assert_eq!(
+            crt_rand(),
+            18_467,
+            "the worker must not advance this thread"
+        );
         assert_eq!(worker.join().expect("worker"), [41, 18_467, 6_334]);
     }
 

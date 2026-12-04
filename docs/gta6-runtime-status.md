@@ -3,11 +3,41 @@
 This is an evidence report for the read-only package at
 `/Volumes/T7 Shield/PS5/GTA6`. It records what the runtime actually did and where it stopped. It
 does not claim that GTA VI is playable or that Xbox services are emulated. A genuine Metal-backed
-D3D12.X device, real buffer/texture resources and real DIRECT/COMPUTE/COPY command queues now exist on
-the native ARCANE path; fences, command-list execution, a swap chain and a presented frame do
-not.
+D3D12.X device, real buffer/texture resources, real DIRECT/COMPUTE/COPY command queues and real
+`MTLSharedEvent`-backed fences now exist on the native ARCANE path; command-list execution, a swap
+chain and a presented frame do not.
 
-## Part 4 command queues (2026-12-04)
+## Part 5 Metal fences (2026-12-04)
+
+The native D3D12.X path now creates genuine `ID3D12Fence` objects over `MTLSharedEvent`. GTA VI
+creates **five shared fences** successfully after its five queues. CPU and queue signals, completed
+values, non-blocking guest event notification, queue `Signal`/`Wait` ordering and a conservative
+resource-release guard are implemented. The title's next unsupported device call is slot **9**
+(`CreateCommandAllocator`), not a fence method:
+
+```text
+D3D12CreateFence initial=0 flags=0x1 iid=[cf, 3d, 75, a, d8, c4, 91, 4b, ad, f6, be, 5a, 60, d9, 5a, 76]
+D3D12CreateFence args=[14b1c0000, 0, 1, 1461e0618, a0f9f7920] -> value=0x0 status=success
+... four more D3D12CreateFence calls -> value=0x0 status=success
+D3D12DeviceUnsupported args=[14b1c0000, 0, 1461e0658, a0f9f7a08, 42404, 80000000, 780, 900000438] -> value=0x80004001 status=success
+```
+
+No title-level guest `D3D12CommandQueueSignal`, `Wait` or `ExecuteCommandLists` call is observed
+because the title stops before creating a command allocator. The application-level `S FENCE` probe
+(`ELVORA_ARCANE_FENCE_PROBE=1`) drives the same guest vtable and event table and reports:
+
+```text
+S FENCE: READY — real Metal fence initial=0 value=1 event=Notified queue_wait=Completed value=2 resource_guard=refused_then_released fences_created=1 signals=2 waits=2 live=0; guest_event=Signaled; guest_wait=WAIT_OBJECT_0
+```
+
+That probe creates a real shared fence and queue through the guest ABI, registers a guest event for
+value 1, submits a real Metal queue signal, observes completion at value 1, waits on the guest event
+with `WAIT_OBJECT_0`, then submits a queue wait and a second signal and observes value 2. The
+same probe holds an asynchronous queue wait outstanding, receives `E_FAIL` from a premature
+resource release, verifies the resource remains live, signals the wait, and then releases the
+resource successfully. See [0.6.5 Part 5 release notes](releases/0.6.5-part-05-metal-sync.md).
+
+## Part 4 command queues (historical, 2026-12-04)
 
 The native D3D12.X device now creates real command queues backed by one `MTLCommandQueue` per
 guest queue. Both the desktop device slot 8 and the console slot 48 are implemented. The console

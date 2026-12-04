@@ -100,7 +100,7 @@ applies the Microsoft x64 calling convention.
 | `vcruntime140` / CRT string | `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strchr`, `strtok_s` | 3/1/2/3 | `windows` | bounded/chunked guest-memory semantics; `strchr` reports the first matching byte; `strtok_s` updates the guest context and writes token terminators; explicit refusal beyond the 1 MiB scan limit | yes | unit + real-title trace |
 | `advapi32` | `RegOpenKeyW`, `RegQueryValueExW`, `RegCloseKey` | 3, 6, 1 | `GdkImport` | synthetic monotonic handles for predefined hives; HKLM OEM `ConsoleMode` is a synthetic `0x60` DWORD (the lowest value whose returned status the caller accepts; zero trips its assertion), every other value is `ERROR_FILE_NOT_FOUND`, a closed handle is invalid | yes | unit |
 | `d3d12_xs` | `D3D12ConfigureVirtualMemoryX` | 1 | `GdkImport` | policy validation only; no device | no | unit |
-| `d3d12_xs` | `D3D12XboxCreateDevice` | 4 | `GdkImport` | genuine Metal-backed `ID3D12Device11` guest COM object; implemented device slots 0–2, 7, 13, 26, 27, 37 and queue slots 8/48; slot 27 creates real Metal buffer/texture `ID3D12Resource` objects; slot 8 and console slot 48 create real DIRECT/COMPUTE/COPY `MTLCommandQueue` objects; slot 36 (`CreateFence`) is an explicit `E_NOTIMPL` refusal; swap chains remain unimplemented | yes for graphics | unit + GTA VI real-title trace + app resource/queue probes |
+| `d3d12_xs` | `D3D12XboxCreateDevice` | 4 | `GdkImport` | genuine Metal-backed `ID3D12Device11` guest COM object; implemented device slots 0–2, 7, 13, 26, 27, 36, 37 and queue slots 8/48; slot 27 creates real Metal buffer/texture `ID3D12Resource` objects; slot 8 and console slot 48 create real DIRECT/COMPUTE/COPY `MTLCommandQueue` objects; slot 36 creates a real `MTLSharedEvent`-backed `ID3D12Fence` with CPU signals, queue signal/wait and guest event notification; swap chains remain unimplemented | yes for graphics | unit + GTA VI real-title trace + app resource/queue/fence probes |
 | `d3d12_xs` | `D3D12SerializeVersionedRootSignature` | 0 (see note) | `GdkImport` | **unresolved**, direct call is an explicit `NotSupported`; no fake object | yes for graphics | refusal test |
 
 `D3D12SerializeVersionedRootSignature` is not in the `D3D12X*` prefix group in
@@ -114,8 +114,8 @@ device pointer is returned. Device slot 27 (`D3D12CreateCommittedResource`) vali
 dispatches to the real Metal buffer/texture backend. Device slot 8 creates a desktop
 `ID3D12CommandQueue`; console slot 48 creates its 32-byte-description queue variant (type `0x10`
 maps to COPY `3`). A non-empty `ExecuteCommandLists` is still an explicit refusal until command lists
-exist. The title's current out-of-scope boundary is device slot 36 (`CreateFence`), not queue
-creation.
+exist. The title's current out-of-scope boundary is device slot 9 (`CreateCommandAllocator`), not queue
+or fence creation.
 
 Other `xgameruntime` or `xmem` exports remain `Unresolved` at load time rather than bound to a
 guess. The resolver's `XThreadingImpl` object and task-queue lifecycle are implemented; of the
@@ -175,8 +175,8 @@ stack must not decommit a neighbour that shares its 16 KiB host page.
   the RPF9 table-of-contents decryption/mount path, not another import binding. The real
   empty-device legacy-v0 `IGameInput` object is implemented and covered by unit and synthetic-guest
   tests, and the current run exercises it.
-- D3D12.X command queues, command lists, resources, descriptors, fences, root signatures and the
-  swap chain/presenter (Part 3 onward).
+- D3D12.X command allocators, command lists, descriptors, root signatures and the swap
+  chain/presenter (Part 6 onward); queues, resources and fences already exist.
 - More kernel32 exports (`ExitThread`, `GetExitCodeThread`, mutexes as guest handles) and per-thread
   TEB/TLS attach callbacks for guest threads.
 - The rest of the interpreter (AVX-256 arithmetic, SSE3+, x87, exceptions) and the RDNA decoder.

@@ -818,6 +818,45 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         installed.registered
     );
 
+    if std::env::var_os("ELVORA_ARCANE_FENCE_PROBE").is_some() {
+        if let Some(event) = dispatch.create_probe_event(true, false) {
+            let outcome = dispatch
+                .gdk()
+                .lock()
+                .map_err(|_| "the GDK state is poisoned".to_owned())
+                .and_then(|mut gdk| gdk.d3d12_fence_probe(&mut loaded, event));
+            match outcome {
+                Ok(report) => {
+                    let guest_event = dispatch.probe_event_signaled(event);
+                    let guest_wait = dispatch.wait_probe_event(event, 1000);
+                    let wait_label = match guest_wait {
+                        Some(0) => "WAIT_OBJECT_0",
+                        Some(0x102) => "WAIT_TIMEOUT",
+                        Some(_) => "UNEXPECTED",
+                        None => "ERROR",
+                    };
+                    if guest_event && guest_wait == Some(0) {
+                        println!(
+                            "S FENCE: READY — {report}; guest_event=Signaled; guest_wait={wait_label}"
+                        );
+                    } else {
+                        println!(
+                            "S FENCE: BLOCKED — {report}; guest_event={}; guest_wait={wait_label}",
+                            if guest_event {
+                                "Signaled"
+                            } else {
+                                "NotSignalled"
+                            }
+                        );
+                    }
+                }
+                Err(error) => println!("S FENCE: BLOCKED — {error}"),
+            }
+        } else {
+            println!("S FENCE: BLOCKED — the guest event table is unavailable");
+        }
+    }
+
     let mut tls_failure = None;
     if let Some(tls) = &loaded.tls {
         println!("tls: {} callback(s) installed", tls.callbacks.len());
@@ -843,11 +882,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         Some(interpreter.execute(&mut loaded, entry))
     };
     let executed = interpreter.last_instructions();
-    let d3d12_status = dispatch
-        .gdk()
-        .lock()
-        .ok()
-        .map(|gdk| gdk.d3d12_status());
+    let d3d12_status = dispatch.gdk().lock().ok().map(|gdk| gdk.d3d12_status());
     if let Some(status) = &d3d12_status {
         let unsupported = if status.unsupported_slots.is_empty() {
             "none".to_owned()
@@ -864,6 +899,23 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.textures_live,
                 status.live_native_bytes,
                 status.resource_failures
+            )
+        };
+        let fences = if status.fences_created == 0 {
+            "; no fence was created".to_owned()
+        } else {
+            format!(
+                "; fences created={} shared_created={} live={} shared_live={} cpu_signals={} queue_signals={} queue_waits={} event_registrations={} last_value={} error={}",
+                status.fences_created,
+                status.shared_fences_created,
+                status.fences_live,
+                status.shared_fences_live,
+                status.fence_signals,
+                status.fence_queue_signals,
+                status.fence_queue_waits,
+                status.fence_notifications,
+                status.last_fence_value.map_or_else(|| "none".to_owned(), |value| value.to_string()),
+                status.last_fence_error.as_deref().unwrap_or("none")
             )
         };
         let queues = if status.queues_created == 0 {
@@ -894,7 +946,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 None => "H GFX: BLOCKED — Metal device unavailable; 0 frame(s)".to_owned(),
             },
             (_, true, Some(0)) => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}; fences and a presented frame are not implemented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}{fences}; a swap chain and presented frame are not implemented",
                 status.create_calls,
                 status.object.unwrap_or(0),
                 status.device.as_deref().unwrap_or("unknown"),
@@ -902,7 +954,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.last_method_hresult.unwrap_or(0)
             ),
             (_, false, Some(0)) if status.created_any => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}; no frame is presented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}{fences}; no frame is presented",
                 status.create_calls,
                 status.last_method.as_deref().unwrap_or("none"),
                 status.last_method_hresult.unwrap_or(0)

@@ -276,6 +276,7 @@ impl HostCall for GdkImport {
             }
             if gdk::normalize_module(&self.module) == "d3d12_xs"
                 && self.function == "D3D12DeviceUnsupported"
+                && std::env::var_os("ARCANE_TRACE_D3D12").is_some()
             {
                 let slot = token.saturating_sub(gdk::D3D12_TOKEN_BASE) / 0x10;
                 eprintln!("[D3D12] unverified device vtable slot {slot} token=0x{token:x}");
@@ -656,11 +657,13 @@ impl GdkImport {
                 "qsort: element count {count} exceeds the {QSORT_MAX_ELEMENTS}-element bound"
             )));
         }
-        let bytes = count.checked_mul(width).ok_or_else(|| {
-            CpuError::Host("qsort: the array byte length overflows".to_owned())
-        })?;
+        let bytes = count
+            .checked_mul(width)
+            .ok_or_else(|| CpuError::Host("qsort: the array byte length overflows".to_owned()))?;
         base.checked_add(bytes).ok_or_else(|| {
-            CpuError::Host("qsort: the array address range wraps the guest address space".to_owned())
+            CpuError::Host(
+                "qsort: the array address range wraps the guest address space".to_owned(),
+            )
         })?;
         if count > 1 && comparator == 0 {
             return Err(CpuError::Host(
@@ -691,7 +694,9 @@ impl GdkImport {
                 Ok(region) => region,
                 Err(error) => {
                     let _ = space.unmap(stack.start);
-                    return Err(format!("cannot allocate the comparator return page: {error}"));
+                    return Err(format!(
+                        "cannot allocate the comparator return page: {error}"
+                    ));
                 }
             };
             // The caller's shadow space sits above the return address. RSP % 16 == 8 is the
@@ -702,11 +707,7 @@ impl GdkImport {
                     .write(sentinel.start, &[0xf4])
                     .map_err(|error| format!("cannot write the comparator sentinel: {error}"))?;
                 space
-                    .protect(
-                        sentinel.start,
-                        sentinel.len,
-                        Protection::ReadExecute,
-                    )
+                    .protect(sentinel.start, sentinel.len, Protection::ReadExecute)
                     .map_err(|error| format!("cannot protect the comparator sentinel: {error}"))?;
                 space
                     .write(return_slot, &sentinel.start.to_le_bytes())
@@ -728,7 +729,12 @@ impl GdkImport {
             .with_instruction_limit(QSORT_COMPARE_LIMIT)
             .with_gs_base(state.gs_base)
             .with_fs_base(state.fs_base);
-        register_routes(&mut interpreter, &self.routes, &self.gdk, self.runtime.as_ref());
+        register_routes(
+            &mut interpreter,
+            &self.routes,
+            &self.gdk,
+            self.runtime.as_ref(),
+        );
         let mut sorter = QsortGuest {
             memory,
             base,
@@ -783,9 +789,9 @@ impl QsortGuest<'_> {
                 "qsort: element index {index} is outside the array"
             )));
         }
-        let offset = index.checked_mul(self.width).ok_or_else(|| {
-            CpuError::Host("qsort: an element offset overflows".to_owned())
-        })?;
+        let offset = index
+            .checked_mul(self.width)
+            .ok_or_else(|| CpuError::Host("qsort: an element offset overflows".to_owned()))?;
         self.base.checked_add(offset).ok_or_else(|| {
             CpuError::Host("qsort: an element address wraps the guest address space".to_owned())
         })
@@ -832,9 +838,8 @@ impl QsortGuest<'_> {
             .interpreter
             .execute_state(self.memory, child)
             .map_err(|error| {
-                error.with_context(|| {
-                    format!("qsort comparator at 0x{:x} stopped", self.comparator)
-                })
+                error
+                    .with_context(|| format!("qsort comparator at 0x{:x} stopped", self.comparator))
             })?;
         self.comparisons += 1;
         Ok(run.state.rax() as u32 as i32)
@@ -857,20 +862,16 @@ impl QsortGuest<'_> {
                     "qsort: cannot read element {right} at 0x{right_pointer:x}"
                 ))
             })?;
-        self.memory
-            .write(left_pointer, &self.right)
-            .map_err(|_| {
-                CpuError::Host(format!(
-                    "qsort: cannot write element {left} at 0x{left_pointer:x}"
-                ))
-            })?;
-        self.memory
-            .write(right_pointer, &self.left)
-            .map_err(|_| {
-                CpuError::Host(format!(
-                    "qsort: cannot write element {right} at 0x{right_pointer:x}"
-                ))
-            })?;
+        self.memory.write(left_pointer, &self.right).map_err(|_| {
+            CpuError::Host(format!(
+                "qsort: cannot write element {left} at 0x{left_pointer:x}"
+            ))
+        })?;
+        self.memory.write(right_pointer, &self.left).map_err(|_| {
+            CpuError::Host(format!(
+                "qsort: cannot write element {right} at 0x{right_pointer:x}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -958,6 +959,9 @@ fn register_routes(
 pub struct XboxDispatch {
     gdk: Arc<Mutex<Gdk>>,
     report: DispatchReport,
+    /// Retained so the app-level fence probe can create and inspect a real guest event after
+    /// installation, while the same table is already wired into `SetEventOnCompletion`.
+    runtime: Option<Arc<ThreadRuntime>>,
 }
 
 impl fmt::Debug for XboxDispatch {
@@ -974,11 +978,36 @@ impl XboxDispatch {
         Self {
             gdk: Arc::new(Mutex::new(gdk)),
             report: DispatchReport::default(),
+            runtime: None,
         }
     }
 
     pub fn gdk(&self) -> Arc<Mutex<Gdk>> {
         Arc::clone(&self.gdk)
+    }
+
+    /// Creates a real runtime event for the app-level fence probe. It returns `None` before
+    /// `install`, because no event table exists yet.
+    pub fn create_probe_event(&self, manual: bool, signaled: bool) -> Option<u64> {
+        self.runtime
+            .as_ref()
+            .and_then(|runtime| runtime.create_event_handle(manual, signaled).ok())
+    }
+
+    /// Reads the same guest event table that `WaitForSingleObject` observes.
+    pub fn probe_event_signaled(&self, handle: u64) -> bool {
+        self.runtime
+            .as_ref()
+            .map(|runtime| runtime.event_signaled(handle))
+            .unwrap_or(false)
+    }
+
+    /// Waits on a real guest event through the runtime's blocking event path. Used by the
+    /// app-level fence probe to prove that a guest CPU wait unblocks after Metal completion.
+    pub fn wait_probe_event(&self, handle: u64, timeout_ms: u32) -> Option<u64> {
+        self.runtime
+            .as_ref()
+            .and_then(|runtime| runtime.wait_event(handle, timeout_ms).ok())
     }
 
     pub fn report(&self) -> &DispatchReport {
@@ -1148,11 +1177,29 @@ impl XboxDispatch {
                 probe: false,
             });
         }
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::FENCE_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "d3d12_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::d3d12_fence_token(index),
+                probe: false,
+            });
+        }
         if let Ok(mut gdk) = self.gdk.lock() {
             gdk.set_dynamic_exports(dynamic_exports);
         }
         let routes = Arc::new(routes);
         let runtime = Arc::new(ThreadRuntime::new(Arc::clone(&routes)).with_tls_registry(tls));
+        // The fence completion callback must never take the GDK mutex. It receives only the
+        // runtime's independent event table, so a Metal completion thread can signal an event
+        // while a guest thread is waiting for it without creating a lock cycle.
+        if let Ok(mut gdk) = self.gdk.lock() {
+            gdk.set_guest_event_signal(Arc::new(RuntimeEventSink {
+                runtime: Arc::clone(&runtime),
+            }));
+        }
+        self.runtime = Some(Arc::clone(&runtime));
         let mut report = DispatchReport::default();
         for symbol in reports.iter().flat_map(|report| report.symbols.iter()) {
             let function = symbol.display_name();
@@ -1345,6 +1392,23 @@ fn release_thread_tls(
     }
     for block in blocks {
         let _ = space.unmap(block.start);
+    }
+}
+
+/// Adapter from the dispatcher's event table to the fence layer's narrow sink. The adapter is
+/// deliberately independent of `XboxDispatch` and `Gdk` so a completion thread cannot acquire
+/// the GDK mutex.
+struct RuntimeEventSink {
+    runtime: Arc<ThreadRuntime>,
+}
+
+impl crate::gdk::GuestEventSink for RuntimeEventSink {
+    fn contains(&self, handle: u64) -> bool {
+        self.runtime.event_exists(handle)
+    }
+
+    fn signal(&self, handle: u64) -> bool {
+        self.runtime.set_event_handle(handle)
     }
 }
 
@@ -2074,8 +2138,13 @@ impl ThreadRuntime {
                 "kernel32!CreateEventW: named events are not implemented".to_owned(),
             ));
         }
-        let manual = arguments.get(1).copied().unwrap_or(0) != 0;
-        let signaled = arguments.get(2).copied().unwrap_or(0) != 0;
+        self.create_event_handle(
+            arguments.get(1).copied().unwrap_or(0) != 0,
+            arguments.get(2).copied().unwrap_or(0) != 0,
+        )
+    }
+
+    fn create_event_handle(&self, manual: bool, signaled: bool) -> Result<u64, CpuError> {
         let handle = self.next_event_handle.fetch_add(1, Ordering::Relaxed);
         self.events
             .lock()
@@ -2358,21 +2427,45 @@ impl ThreadRuntime {
         }
     }
 
+    /// Signals a guest event by handle without taking the GDK lock. A fence completion thread
+    /// uses this path; an event closed before completion is a harmless no-op.
+    pub(crate) fn set_event_handle(&self, handle: u64) -> bool {
+        let Ok(mut events) = self.events.lock() else {
+            return false;
+        };
+        let Some(event) = events.iter_mut().find(|event| event.handle == handle) else {
+            return false;
+        };
+        event.signaled = true;
+        self.event_condition.notify_all();
+        true
+    }
+
+    pub(crate) fn event_signaled(&self, handle: u64) -> bool {
+        self.events
+            .lock()
+            .map(|events| {
+                events
+                    .iter()
+                    .find(|event| event.handle == handle)
+                    .is_some_and(|event| event.signaled)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn event_exists(&self, handle: u64) -> bool {
+        self.events
+            .lock()
+            .map(|events| events.iter().any(|event| event.handle == handle))
+            .unwrap_or(false)
+    }
+
     fn set_event(&self, arguments: &[u64]) -> Result<u64, CpuError> {
         let handle = arguments.first().copied().unwrap_or(0);
         if trace_enabled() {
             eprintln!("[EVENT] SetEvent handle=0x{:x}", handle);
         }
-        let mut events = self
-            .events
-            .lock()
-            .map_err(|_| CpuError::Host("the guest event table is poisoned".to_owned()))?;
-        let Some(event) = events.iter_mut().find(|event| event.handle == handle) else {
-            return Ok(0);
-        };
-        event.signaled = true;
-        self.event_condition.notify_all();
-        Ok(1)
+        Ok(u64::from(self.set_event_handle(handle)))
     }
 
     fn reset_event(&self, arguments: &[u64]) -> Result<u64, CpuError> {
@@ -3076,7 +3169,9 @@ mod tests {
     fn qsort_keys(loaded: &LoadedXbox, base: u64, count: usize) -> Vec<(u32, u32)> {
         let mut raw = vec![0_u8; count * 16];
         loaded.read(base, &mut raw).expect("read sorted array");
-        raw.as_chunks::<16>().0.iter()
+        raw.as_chunks::<16>()
+            .0
+            .iter()
             .map(|element| {
                 assert_eq!(&element[8..16], &[0x5a; 8], "the full element moved");
                 (
@@ -3087,11 +3182,7 @@ mod tests {
             .collect()
     }
 
-    fn write_qsort_keys(
-        loaded: &mut LoadedXbox,
-        base: u64,
-        keys: &[u32],
-    ) {
+    fn write_qsort_keys(loaded: &mut LoadedXbox, base: u64, keys: &[u32]) {
         let mut raw = Vec::with_capacity(keys.len() * 16);
         for (index, key) in keys.iter().enumerate() {
             raw.extend_from_slice(&key.to_le_bytes());
@@ -3159,10 +3250,7 @@ mod tests {
             routes: Arc::new(Vec::<Route>::new()),
         };
         assert!(
-            crate::windows::resolve_export(
-                "api-ms-win-crt-utility-l1-1-0.dll",
-                "qsort"
-            ),
+            crate::windows::resolve_export("api-ms-win-crt-utility-l1-1-0.dll", "qsort"),
             "qsort must bind as a provider"
         );
 
@@ -3176,7 +3264,10 @@ mod tests {
             (0..4096).rev().collect(),
         ];
         for keys in &cases {
-            let before = loaded.space.with(|space| space.regions().len()).expect("space");
+            let before = loaded
+                .space
+                .with(|space| space.regions().len())
+                .expect("space");
             write_qsort_keys(&mut loaded, array.start, keys);
             call_qsort(
                 &mut handler,
@@ -3198,18 +3289,27 @@ mod tests {
                 assert_eq!(key, keys[original], "the element kept its payload");
             }
             assert_eq!(
-                loaded.space.with(|space| space.regions().len()).expect("space"),
+                loaded
+                    .space
+                    .with(|space| space.regions().len())
+                    .expect("space"),
                 before,
                 "qsort releases its temporary comparator stack and sentinel"
             );
         }
 
-        let before = loaded.space.with(|space| space.regions().len()).expect("space");
+        let before = loaded
+            .space
+            .with(|space| space.regions().len())
+            .expect("space");
         call_qsort(&mut handler, &mut loaded, stack, 0, 0, 0, 0).expect("empty");
         call_qsort(&mut handler, &mut loaded, stack, array.start, 1, 16, 0)
             .expect("single element");
         assert_eq!(
-            loaded.space.with(|space| space.regions().len()).expect("space"),
+            loaded
+                .space
+                .with(|space| space.regions().len())
+                .expect("space"),
             before,
             "no temporary regions are left after empty and single-element calls"
         );
@@ -3243,7 +3343,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let before = loaded.space.with(|space| space.regions().len()).expect("space");
+            let before = loaded
+                .space
+                .with(|space| space.regions().len())
+                .expect("space");
             let error = call_qsort(
                 &mut handler,
                 &mut loaded,
@@ -3261,7 +3364,10 @@ mod tests {
                 "the failure names qsort: {error}"
             );
             assert_eq!(
-                loaded.space.with(|space| space.regions().len()).expect("space"),
+                loaded
+                    .space
+                    .with(|space| space.regions().len())
+                    .expect("space"),
                 before,
                 "a failed qsort still releases its temporary regions"
             );

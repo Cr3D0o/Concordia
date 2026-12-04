@@ -3,11 +3,12 @@
 //! The guest sees a real COM interface: a guest-allocated vtable whose entries are host-call
 //! tokens interpreted by the existing ARCADE interpreter. The object owns the genuine Metal
 //! device created by Part 1; it is not a dummy pointer and it creates no second GPU manager.
-//! Part 4 adds genuine `ID3D12CommandQueue` objects over Metal command queues. Fences, swap
-//! chains, command lists and shader execution remain explicit refusals rather than fabricated
-//! success.
+//! Part 4 adds genuine `ID3D12CommandQueue` objects over Metal command queues. Part 5 adds
+//! genuine `ID3D12Fence` objects over `MTLSharedEvent`, including CPU signals, queue signals and
+//! waits, and completion notifications. Swap chains, command lists and shader execution remain
+//! explicit refusals rather than fabricated success.
 
-use arcane_platform::gpu::{MetalBackend, MetalInfo};
+use arcane_platform::gpu::{MetalBackend, MetalFence, MetalInfo};
 pub(crate) use arcane_platform::gpu::{
     MetalBuffer, MetalCommandQueue, MetalResourceStorage, MetalSubmission, MetalTexture,
     MetalTextureSpec, MetalTextureType,
@@ -46,6 +47,48 @@ pub(crate) const ID3D12_COMMAND_QUEUE: [u8; 16] = [
     0xa6, 0x70, 0xc8, 0x0e, 0x7e, 0x5d, 0x22, 0x4c, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed,
 ];
 
+/// `ID3D12Fence`, the base fence interface GTA VI requests after device creation.
+pub(crate) const ID3D12_FENCE: [u8; 16] = [
+    0xcf, 0x3d, 0x75, 0x0a, 0xd8, 0xc4, 0x91, 0x4b, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76,
+];
+/// The base `ID3D12Fence` table has eleven entries: IUnknown, four object methods, then
+/// `GetCompletedValue`, `SetEventOnCompletion` and `Signal`.
+pub(crate) const FENCE_SLOT_COUNT: usize = 11;
+pub(crate) const FENCE_METHODS: [&str; FENCE_SLOT_COUNT] = [
+    "D3D12FenceQueryInterface",
+    "D3D12FenceAddRef",
+    "D3D12FenceRelease",
+    "D3D12FenceSetPrivateData",
+    "D3D12FenceSetPrivateDataInterface",
+    "D3D12FenceGetPrivateData",
+    "D3D12FenceSetName",
+    "D3D12FenceGetDevice",
+    "D3D12FenceGetCompletedValue",
+    "D3D12FenceSetEventOnCompletion",
+    "D3D12FenceSignal",
+];
+
+pub(crate) fn fence_argument_count(function: &str) -> Option<usize> {
+    Some(match function {
+        "D3D12FenceQueryInterface" => 3,
+        "D3D12FenceAddRef" | "D3D12FenceRelease" | "D3D12FenceGetCompletedValue" => 1,
+        "D3D12FenceSetPrivateData" | "D3D12FenceGetPrivateData" => 4,
+        "D3D12FenceSetPrivateDataInterface" => 3,
+        "D3D12FenceSetName" | "D3D12FenceSignal" => 2,
+        "D3D12FenceGetDevice" => 3,
+        "D3D12FenceSetEventOnCompletion" => 3,
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_fence_method(function: &str) -> bool {
+    FENCE_METHODS.contains(&function)
+}
+
+/// `D3D12_FENCE_FLAG_SHARED`: the only fence flag GTA VI has requested. A non-shared fence is
+/// still backed by a local `MTLSharedEvent`; no cross-process handle is fabricated.
+pub(crate) const FENCE_FLAG_SHARED: u32 = 0x1;
+
 /// The desktop `ID3D12CommandQueue` table has nineteen entries through `GetDesc`.
 pub(crate) const QUEUE_SLOT_COUNT: usize = 19;
 pub(crate) const QUEUE_METHODS: [&str; QUEUE_SLOT_COUNT] = [
@@ -76,14 +119,17 @@ pub(crate) fn queue_argument_count(function: &str) -> Option<usize> {
         "D3D12CommandQueueAddRef" | "D3D12CommandQueueRelease" => 1,
         "D3D12CommandQueueSetPrivateData" | "D3D12CommandQueueGetPrivateData" => 4,
         "D3D12CommandQueueSetPrivateDataInterface" => 3,
-        "D3D12CommandQueueSetName" | "D3D12CommandQueueGetDesc"
+        "D3D12CommandQueueSetName"
+        | "D3D12CommandQueueGetDesc"
         | "D3D12CommandQueueGetTimestampFrequency" => 2,
         "D3D12CommandQueueGetDevice" => 3,
         "D3D12CommandQueueExecuteCommandLists" => 3,
         "D3D12CommandQueueUpdateTileMappings" => 9,
         "D3D12CommandQueueCopyTileMappings" => 7,
-        "D3D12CommandQueueSetMarker" | "D3D12CommandQueueBeginEvent"
-        | "D3D12CommandQueueSignal" | "D3D12CommandQueueWait"
+        "D3D12CommandQueueSetMarker"
+        | "D3D12CommandQueueBeginEvent"
+        | "D3D12CommandQueueSignal"
+        | "D3D12CommandQueueWait"
         | "D3D12CommandQueueGetClockCalibration" => 3,
         "D3D12CommandQueueEndEvent" => 1,
         _ => return None,
@@ -169,7 +215,11 @@ impl QueueDesc {
         // Console descriptors use the same bit 0 for the timeout policy as the canonical
         // D3D12 value. Drop every other bit without inventing native state.
         let timeout = desc.flags & COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT != 0;
-        desc.flags = if timeout { COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT } else { 0 };
+        desc.flags = if timeout {
+            COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT
+        } else {
+            0
+        };
         if !matches!(desc.priority, 0 | 100 | 10_000) {
             desc.priority = 0;
         }
@@ -202,8 +252,7 @@ pub(crate) const RESOURCE_METHODS: [&str; RESOURCE_SLOT_COUNT] = [
 pub(crate) fn resource_argument_count(function: &str) -> Option<usize> {
     Some(match function {
         "D3D12ResourceQueryInterface" => 3,
-        "D3D12ResourceAddRef" | "D3D12ResourceRelease"
-        | "D3D12ResourceGetGPUVirtualAddress" => 1,
+        "D3D12ResourceAddRef" | "D3D12ResourceRelease" | "D3D12ResourceGetGPUVirtualAddress" => 1,
         "D3D12ResourceGetDevice" => 3,
         "D3D12ResourceSetName" | "D3D12ResourceGetDesc" => 2,
         "D3D12ResourceMap" => 4,
@@ -375,9 +424,20 @@ pub(crate) struct ResourceRecord {
 pub(crate) struct QueueRecord {
     pub refs: u32,
     pub desc: QueueDesc,
-    pub native: MetalCommandQueue,
+    /// Shared so a pending Metal completion handler can keep the native queue alive without
+    /// holding the GDK lock. Queue order remains the single `MTLCommandQueue`'s order.
+    pub native: Arc<MetalCommandQueue>,
     pub submissions: u64,
     pub last_submission: Option<MetalSubmission>,
+}
+
+/// One guest-visible `ID3D12Fence` and its real shared event. The Arc is also retained by every
+/// pending queue signal or event waiter, so releasing the guest reference cannot free a native
+/// event that Metal will still signal.
+pub(crate) struct FenceRecord {
+    pub refs: u32,
+    pub flags: u32,
+    pub native: Arc<MetalFence>,
 }
 
 impl ResourceRecord {
@@ -548,6 +608,21 @@ pub(crate) struct State {
     pub(crate) last_queue_type: Option<u32>,
     pub(crate) last_queue_submission: Option<String>,
     pub(crate) last_queue_error: Option<String>,
+    pub(crate) fences: HashMap<u64, FenceRecord>,
+    pub(crate) free_fence_objects: Vec<u64>,
+    pub(crate) fence_creates: u64,
+    pub(crate) shared_fence_creates: u64,
+    pub(crate) fence_releases: u64,
+    pub(crate) fence_signals: u64,
+    pub(crate) fence_queue_signals: u64,
+    pub(crate) fence_queue_waits: u64,
+    pub(crate) fence_notifications: u64,
+    pub(crate) last_fence_value: Option<u64>,
+    pub(crate) last_fence_error: Option<String>,
+    /// A native Metal command-buffer failure, separate from a rejected API value. This drives
+    /// `GetDeviceRemovedReason`; a lower fence value or a bad handle must not look like a lost
+    /// device.
+    pub(crate) fence_device_failure: Option<String>,
 }
 
 impl State {
@@ -581,6 +656,18 @@ impl State {
             last_queue_type: None,
             last_queue_submission: None,
             last_queue_error: None,
+            fences: HashMap::new(),
+            free_fence_objects: Vec::new(),
+            fence_creates: 0,
+            shared_fence_creates: 0,
+            fence_releases: 0,
+            fence_signals: 0,
+            fence_queue_signals: 0,
+            fence_queue_waits: 0,
+            fence_notifications: 0,
+            last_fence_value: None,
+            last_fence_error: None,
+            fence_device_failure: None,
         }
     }
 
@@ -693,6 +780,34 @@ impl State {
         Some(record)
     }
 
+    pub(crate) fn fence(&self, storage: u64) -> Option<&FenceRecord> {
+        self.fences.get(&storage)
+    }
+
+    pub(crate) fn fence_mut(&mut self, storage: u64) -> Option<&mut FenceRecord> {
+        self.fences.get_mut(&storage)
+    }
+
+    pub(crate) fn add_fence(&mut self, storage: u64, record: FenceRecord) {
+        self.fence_creates = self.fence_creates.saturating_add(1);
+        if record.flags & FENCE_FLAG_SHARED != 0 {
+            self.shared_fence_creates = self.shared_fence_creates.saturating_add(1);
+        }
+        self.last_fence_value = Some(record.native.initial_value());
+        self.fences.insert(storage, record);
+    }
+
+    pub(crate) fn take_fence(&mut self, storage: u64) -> Option<FenceRecord> {
+        let record = self.fences.remove(&storage)?;
+        self.fence_releases = self.fence_releases.saturating_add(1);
+        self.free_fence_objects.push(storage);
+        Some(record)
+    }
+
+    pub(crate) fn note_fence_error(&mut self, message: impl Into<String>) {
+        self.last_fence_error = Some(message.into());
+    }
+
     pub(crate) fn status(&self) -> Status {
         Status {
             create_calls: self.create_calls,
@@ -726,6 +841,21 @@ impl State {
             last_queue_type: self.last_queue_type,
             last_queue_submission: self.last_queue_submission.clone(),
             last_queue_error: self.last_queue_error.clone(),
+            fences_created: self.fence_creates,
+            shared_fences_created: self.shared_fence_creates,
+            fences_live: self.fences.len() as u64,
+            shared_fences_live: self
+                .fences
+                .values()
+                .filter(|record| record.flags & FENCE_FLAG_SHARED != 0)
+                .count() as u64,
+            fence_releases: self.fence_releases,
+            fence_signals: self.fence_signals,
+            fence_queue_signals: self.fence_queue_signals,
+            fence_queue_waits: self.fence_queue_waits,
+            fence_notifications: self.fence_notifications,
+            last_fence_value: self.last_fence_value,
+            last_fence_error: self.last_fence_error.clone(),
         }
     }
 }
@@ -756,6 +886,17 @@ pub struct Status {
     pub last_queue_type: Option<u32>,
     pub last_queue_submission: Option<String>,
     pub last_queue_error: Option<String>,
+    pub fences_created: u64,
+    pub shared_fences_created: u64,
+    pub fences_live: u64,
+    pub shared_fences_live: u64,
+    pub fence_releases: u64,
+    pub fence_signals: u64,
+    pub fence_queue_signals: u64,
+    pub fence_queue_waits: u64,
+    pub fence_notifications: u64,
+    pub last_fence_value: Option<u64>,
+    pub last_fence_error: Option<String>,
 }
 
 #[cfg(test)]
@@ -773,11 +914,25 @@ mod tests {
         assert_eq!(
             ID3D12_DEVICE11,
             [
-                0x44, 0xc3, 0x05, 0x54, 0x57, 0xd4, 0x4e, 0x44, 0xb4, 0xdd, 0x23, 0x66, 0xe4,
-                0x5a, 0xee, 0x39,
+                0x44, 0xc3, 0x05, 0x54, 0x57, 0xd4, 0x4e, 0x44, 0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a,
+                0xee, 0x39,
             ]
         );
         assert_eq!(ID3D12_DEVICE[0..4], [0xf1, 0x19, 0x98, 0x18]);
+        assert_eq!(
+            ID3D12_COMMAND_QUEUE,
+            [
+                0xa6, 0x70, 0xc8, 0x0e, 0x7e, 0x5d, 0x22, 0x4c, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76,
+                0x16, 0xed,
+            ]
+        );
+        assert_eq!(
+            ID3D12_FENCE,
+            [
+                0xcf, 0x3d, 0x75, 0x0a, 0xd8, 0xc4, 0x91, 0x4b, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9,
+                0x5a, 0x76,
+            ]
+        );
         assert_eq!(IID_IUNKNOWN[8..], [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
     }
 
@@ -787,7 +942,9 @@ mod tests {
         bytes[0..4].copy_from_slice(&SDK_VERSION.to_le_bytes());
         assert_eq!(
             CreateParameters::parse(&bytes),
-            CreateParameters { version: SDK_VERSION }
+            CreateParameters {
+                version: SDK_VERSION
+            }
         );
     }
 

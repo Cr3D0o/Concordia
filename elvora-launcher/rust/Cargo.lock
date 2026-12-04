@@ -101,6 +101,7 @@ dependencies = [
 name = "arcane-platform"
 version = "0.1.0"
 dependencies = [
+ "block",
  "metal",
 ]
 

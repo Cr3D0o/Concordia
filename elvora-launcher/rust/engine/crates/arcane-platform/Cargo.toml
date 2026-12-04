@@ -7,4 +7,5 @@ repository.workspace = true
 description = "Native platform services for the Elvora engine: sandboxed files, graphics, audio and input"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block = "0.1"
 metal = "0.29"

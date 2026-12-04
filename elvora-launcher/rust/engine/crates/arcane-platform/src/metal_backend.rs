@@ -5,6 +5,8 @@
 //! submission. Nothing here creates a second device, a shader library or a drawable.
 
 use crate::gpu::GpuError;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// The storage mode requested for a native resource. D3D12 DEFAULT heaps map to `Private`;
 /// UPLOAD and READBACK heaps map to `Shared` so the CPU can address them.
@@ -186,13 +188,223 @@ impl MetalSubmission {
     }
 }
 
+struct FenceWaiter {
+    value: u64,
+    callback: Box<dyn FnOnce() + Send + 'static>,
+}
+
+/// A real `MTLSharedEvent` fence. The event is the native completion object; the value is read
+/// back from Metal and is never advanced by a failed command buffer. Waiters are registered
+/// without polling and run exactly once when the event reaches their requested value.
+pub struct MetalFence {
+    event: metal::SharedEvent,
+    initial_value: u64,
+    shared: bool,
+    error: Mutex<Option<String>>,
+    waiters: Mutex<Vec<FenceWaiter>>,
+    wait_lock: Mutex<()>,
+    wait_condition: Condvar,
+}
+
+impl MetalFence {
+    pub fn initial_value(&self) -> u64 {
+        self.initial_value
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// The value currently published by the real shared event. CPU and GPU signals both update
+    /// this value; a failed Metal submission is recorded separately and never advances it.
+    pub fn completed_value(&self) -> u64 {
+        self.event.signaled_value()
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|error| error.clone())
+    }
+
+    /// Signal from the CPU. Fence values are monotonic: a lower value is refused and an equal
+    /// value is a harmless no-op that still lets already-registered waiters run.
+    pub fn signal_cpu(&self, value: u64) -> Result<u64, GpuError> {
+        if let Some(error) = self.error() {
+            return Err(GpuError::Synchronization(error));
+        }
+        let current = self.completed_value();
+        if value < current {
+            return Err(GpuError::Synchronization(format!(
+                "fence value {value} is lower than the completed value {current}"
+            )));
+        }
+        // Publish the event and wake `wait_until` under the same mutex it holds while checking
+        // the predicate. Without that serialization a completion between its check and its
+        // `wait_timeout` call could be lost until the timeout expired.
+        {
+            let _guard = self.wait_lock.lock().map_err(|_| {
+                GpuError::Synchronization("the fence wait lock is poisoned".to_owned())
+            })?;
+            if value > current {
+                self.event.set_signaled_value(value);
+            }
+            self.wait_condition.notify_all();
+        }
+        self.notify_waiters();
+        Ok(value)
+    }
+
+    /// Register a non-blocking completion callback. The callback is invoked immediately when the
+    /// value is already reached, and exactly once otherwise. It is never called for an error.
+    pub fn register_waiter(
+        &self,
+        value: u64,
+        callback: impl FnOnce() + Send + 'static,
+    ) -> Result<(), GpuError> {
+        if let Some(error) = self.error() {
+            return Err(GpuError::Synchronization(error));
+        }
+        let mut waiters = self.waiters.lock().map_err(|_| {
+            GpuError::Synchronization("the fence waiter table is poisoned".to_owned())
+        })?;
+        if self.completed_value() >= value {
+            drop(waiters);
+            callback();
+            return Ok(());
+        }
+        waiters.push(FenceWaiter {
+            value,
+            callback: Box::new(callback),
+        });
+        // A Metal completion can race the first check between taking the lock and pushing the
+        // waiter. Re-check after the push; `notify_waiters` either drains this waiter or the
+        // completion handler will observe it on its next pass.
+        let reached = self.completed_value() >= value;
+        drop(waiters);
+        if reached {
+            self.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// Block until the real event reaches `value`, or the timeout expires. The condvar is
+    /// notified by CPU signals and by Metal completion handlers; this does not spin.
+    pub fn wait_until(&self, value: u64, timeout: Duration) -> Result<bool, GpuError> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .wait_lock
+            .lock()
+            .map_err(|_| GpuError::Synchronization("the fence wait lock is poisoned".to_owned()))?;
+        loop {
+            if self.completed_value() >= value {
+                return Ok(true);
+            }
+            if let Some(error) = self.error() {
+                return Err(GpuError::Synchronization(error));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next, _) = self
+                .wait_condition
+                .wait_timeout(guard, remaining)
+                .map_err(|_| {
+                    GpuError::Synchronization("the fence wait lock is poisoned".to_owned())
+                })?;
+            guard = next;
+        }
+    }
+
+    fn event(&self) -> &metal::SharedEvent {
+        &self.event
+    }
+
+    fn record_error(&self, message: impl Into<String>) {
+        // Keep the wait-lock -> error-lock order used by `wait_until`; this prevents a lock
+        // inversion while still waking a waiter after publishing the failure.
+        if let Ok(_guard) = self.wait_lock.lock() {
+            if let Ok(mut error) = self.error.lock() {
+                if error.is_none() {
+                    *error = Some(message.into());
+                }
+            }
+            self.wait_condition.notify_all();
+        }
+    }
+
+    /// Called from a real Metal completion handler. The native event must already have reached
+    /// `value`; otherwise the submission is treated as a synchronization failure.
+    fn mark_gpu_completed(&self, value: u64, status: MetalCommandStatus) {
+        if status != MetalCommandStatus::Completed {
+            self.record_error(format!(
+                "Metal command buffer finished with status {} instead of Completed",
+                status.label()
+            ));
+            return;
+        }
+        let reached = {
+            let Ok(_guard) = self.wait_lock.lock() else {
+                self.record_error("the fence wait lock is poisoned".to_owned());
+                return;
+            };
+            let actual = self.completed_value();
+            if actual < value {
+                drop(_guard);
+                self.record_error(format!(
+                    "Metal completed but the shared event is {actual}, below the requested fence value {value}"
+                ));
+                return;
+            }
+            self.wait_condition.notify_all();
+            true
+        };
+        if reached {
+            self.notify_waiters();
+        }
+    }
+
+    fn notify_waiters(&self) {
+        let completed = self.completed_value();
+        let mut ready = Vec::new();
+        if let Ok(mut waiters) = self.waiters.lock() {
+            let pending = std::mem::take(&mut *waiters);
+            let mut remaining = Vec::with_capacity(pending.len());
+            for waiter in pending {
+                if waiter.value <= completed {
+                    ready.push(waiter.callback);
+                } else {
+                    remaining.push(waiter);
+                }
+            }
+            *waiters = remaining;
+        }
+        if let Ok(_guard) = self.wait_lock.lock() {
+            self.wait_condition.notify_all();
+        }
+        for callback in ready {
+            callback();
+        }
+    }
+}
+
 /// A genuine `MTLCommandQueue` created from the backend's one system device. D3D12 queue types
 /// are guest metadata: Metal has one queue object regardless of DIRECT/COMPUTE/COPY.
 pub struct MetalCommandQueue {
     queue: metal::CommandQueue,
+    /// Asynchronous fence command buffers that have not yet reached a Metal completion
+    /// handler. This is used to refuse premature guest resource destruction while GPU work is
+    /// still outstanding; it is not a fabricated fence value.
+    pending: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl MetalCommandQueue {
+    /// Number of committed fence command buffers whose Metal completion handler has not run.
+    /// A zero value means no asynchronous queue work is outstanding on this queue.
+    pub fn pending_submissions(&self) -> u64 {
+        self.pending.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Submit an empty command buffer and wait for completion. This is a real Metal submission,
     /// not a synthetic success; callers must inspect the returned status.
     pub fn submit_empty(&self) -> Result<MetalSubmission, GpuError> {
@@ -229,6 +441,88 @@ impl MetalCommandQueue {
         encoder.end_encoding();
         command_buffer.commit();
         command_buffer.wait_until_completed();
+        Ok(MetalSubmission {
+            status: command_buffer.status().into(),
+        })
+    }
+
+    /// Enqueue a real shared-event signal on this Metal queue and return after commit. The
+    /// completion handler only advances the fence when Metal reports `Completed`; a failed
+    /// command buffer records an error and never invents a completion value. The handler keeps
+    /// this queue and the fence alive until Metal has finished.
+    pub fn signal_fence(
+        self: &Arc<Self>,
+        fence: &Arc<MetalFence>,
+        value: u64,
+    ) -> Result<MetalSubmission, GpuError> {
+        let current = fence.completed_value();
+        if value < current {
+            return Err(GpuError::Synchronization(format!(
+                "queue signal value {value} is lower than the completed value {current}"
+            )));
+        }
+        if value == current {
+            fence.signal_cpu(value)?;
+            return Ok(MetalSubmission {
+                status: MetalCommandStatus::Completed,
+            });
+        }
+
+        let command_buffer = self.queue.new_command_buffer();
+        command_buffer.encode_signal_event(fence.event(), value);
+        let fence = Arc::clone(fence);
+        let queue = Arc::clone(self);
+        let pending = Arc::clone(&self.pending);
+        pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let handler = block::ConcreteBlock::new(move |command_buffer: &metal::CommandBufferRef| {
+            let status = MetalCommandStatus::from(command_buffer.status());
+            fence.mark_gpu_completed(value, status);
+            // Keep the native queue alive until Metal has invoked this handler.
+            let _ = &queue;
+            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .copy();
+        command_buffer.add_completed_handler(&handler);
+        command_buffer.commit();
+        Ok(MetalSubmission {
+            status: command_buffer.status().into(),
+        })
+    }
+
+    /// Enqueue a real shared-event wait on this queue and return after commit. Metal orders this
+    /// command buffer after every earlier submission on the same queue, and later submissions
+    /// remain behind it. No host thread blocks and no fence value is fabricated.
+    pub fn wait_fence(
+        &self,
+        fence: &Arc<MetalFence>,
+        value: u64,
+    ) -> Result<MetalSubmission, GpuError> {
+        let current = fence.completed_value();
+        if value <= current {
+            return Ok(MetalSubmission {
+                status: MetalCommandStatus::Completed,
+            });
+        }
+        let command_buffer = self.queue.new_command_buffer();
+        command_buffer.encode_wait_for_event(fence.event(), value);
+        let fence = Arc::clone(fence);
+        let queue = self.queue.clone();
+        let pending = Arc::clone(&self.pending);
+        pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let handler = block::ConcreteBlock::new(move |command_buffer: &metal::CommandBufferRef| {
+            let status = MetalCommandStatus::from(command_buffer.status());
+            if status != MetalCommandStatus::Completed {
+                fence.record_error(format!(
+                    "Metal queue wait finished with status {} instead of Completed",
+                    status.label()
+                ));
+            }
+            let _ = &queue;
+            pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .copy();
+        command_buffer.add_completed_handler(&handler);
+        command_buffer.commit();
         Ok(MetalSubmission {
             status: command_buffer.status().into(),
         })
@@ -283,7 +577,31 @@ impl MetalBackend {
     /// command-buffer ordering within that queue.
     pub fn create_command_queue(&self) -> Result<MetalCommandQueue, GpuError> {
         let queue = self.device.new_command_queue();
-        Ok(MetalCommandQueue { queue })
+        Ok(MetalCommandQueue {
+            queue,
+            pending: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        })
+    }
+
+    /// Create a real `MTLSharedEvent` for a D3D12 fence. A non-shared fence still uses the
+    /// shared-event implementation locally; the flag is retained as guest-visible metadata and
+    /// no cross-process handle is created here.
+    pub fn create_fence(
+        &self,
+        initial_value: u64,
+        shared: bool,
+    ) -> Result<Arc<MetalFence>, GpuError> {
+        let event = self.device.new_shared_event();
+        event.set_signaled_value(initial_value);
+        Ok(Arc::new(MetalFence {
+            event,
+            initial_value,
+            shared,
+            error: Mutex::new(None),
+            waiters: Mutex::new(Vec::new()),
+            wait_lock: Mutex::new(()),
+            wait_condition: Condvar::new(),
+        }))
     }
 
     /// Allocate a real Metal buffer. A zero or over-device-size request is refused before Metal is
@@ -519,6 +837,7 @@ fn validate_texture(spec: &MetalTextureSpec) -> Result<(), GpuError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn backend() -> MetalBackend {
         MetalBackend::initialize().expect("the test Mac has a Metal device")
@@ -673,8 +992,16 @@ mod tests {
 
         let contents = buffer.contents().expect("shared buffer contents");
         let bytes = unsafe { std::slice::from_raw_parts(contents.cast::<u8>(), 16) };
-        assert_eq!(&bytes[..8], &[0x22; 8], "later command won the overlapping range");
-        assert_eq!(&bytes[8..16], &[0x11; 8], "earlier command remained in order");
+        assert_eq!(
+            &bytes[..8],
+            &[0x22; 8],
+            "later command won the overlapping range"
+        );
+        assert_eq!(
+            &bytes[8..16],
+            &[0x11; 8],
+            "earlier command remained in order"
+        );
 
         assert!(matches!(
             queue.submit_fill(&buffer, 0..65, 0x33),
@@ -684,5 +1011,135 @@ mod tests {
             queue.submit_fill(&buffer, 8..8, 0x33),
             Err(GpuError::Submission(_))
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn creates_a_real_shared_fence_and_signals_from_cpu() {
+        let backend = backend();
+        let fence = backend.create_fence(5, true).expect("real shared fence");
+        assert!(fence.is_shared());
+        assert_eq!(fence.initial_value(), 5);
+        assert_eq!(fence.completed_value(), 5);
+        assert_eq!(fence.signal_cpu(5).expect("equal signal"), 5);
+        assert_eq!(fence.signal_cpu(9).expect("higher signal"), 9);
+        assert_eq!(fence.completed_value(), 9);
+        assert!(matches!(
+            fence.signal_cpu(8),
+            Err(GpuError::Synchronization(_))
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fence_waiters_run_once_and_immediately_when_already_complete() {
+        let backend = backend();
+        let fence = backend.create_fence(0, false).expect("real fence");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let pending = Arc::clone(&hits);
+        fence
+            .register_waiter(2, move || {
+                pending.fetch_add(1, Ordering::SeqCst);
+            })
+            .expect("pending waiter");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        fence.signal_cpu(1).expect("below waiter");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        fence.signal_cpu(2).expect("waiter value");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        fence.signal_cpu(3).expect("later signal");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "waiter ran twice");
+
+        let immediate = Arc::clone(&hits);
+        fence
+            .register_waiter(3, move || {
+                immediate.fetch_add(1, Ordering::SeqCst);
+            })
+            .expect("immediate waiter");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wait_until_does_not_lose_a_concurrent_cpu_signal() {
+        let backend = backend();
+        for _ in 0..100 {
+            let fence = backend.create_fence(0, false).expect("real fence");
+            let signal_fence = Arc::clone(&fence);
+            let signal_thread = std::thread::spawn(move || {
+                std::thread::yield_now();
+                signal_fence.signal_cpu(1).expect("concurrent CPU signal");
+            });
+            assert!(
+                fence
+                    .wait_until(1, Duration::from_secs(2))
+                    .expect("fence wait"),
+                "a concurrent CPU signal was lost"
+            );
+            signal_thread.join().expect("signal thread");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_metal_completion_never_advances_the_fence() {
+        let backend = backend();
+        let fence = backend.create_fence(0, true).expect("fence");
+        fence.mark_gpu_completed(4, MetalCommandStatus::Error);
+        assert_eq!(fence.completed_value(), 0);
+        assert!(fence.error().is_some());
+        assert!(matches!(
+            fence.signal_cpu(4),
+            Err(GpuError::Synchronization(_))
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_queue_signal_advances_the_fence_after_metal_completes() {
+        let backend = backend();
+        let queue = Arc::new(backend.create_command_queue().expect("queue"));
+        let fence = backend.create_fence(0, true).expect("fence");
+        queue.signal_fence(&fence, 1).expect("queue signal");
+        assert_eq!(queue.pending_submissions(), 1);
+        assert!(
+            fence
+                .wait_until(1, Duration::from_secs(2))
+                .expect("fence wait"),
+            "Metal did not complete the signal"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while queue.pending_submissions() != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(queue.pending_submissions(), 0);
+        assert_eq!(fence.completed_value(), 1);
+        assert!(fence.error().is_none());
+        assert!(matches!(
+            queue.signal_fence(&fence, 0),
+            Err(GpuError::Synchronization(_))
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_queue_wait_is_unblocked_by_a_signal_on_another_queue() {
+        let backend = backend();
+        let waiting = Arc::new(backend.create_command_queue().expect("waiting queue"));
+        let signalling = Arc::new(backend.create_command_queue().expect("signal queue"));
+        let fence = backend.create_fence(0, true).expect("fence");
+        waiting.wait_fence(&fence, 1).expect("queued Metal wait");
+        assert!(!fence
+            .wait_until(1, Duration::from_millis(30))
+            .expect("early wait"));
+        signalling
+            .signal_fence(&fence, 1)
+            .expect("queued Metal signal");
+        assert!(
+            fence
+                .wait_until(1, Duration::from_secs(2))
+                .expect("fence wait"),
+            "the waiting queue never observed the signal"
+        );
     }
 }
