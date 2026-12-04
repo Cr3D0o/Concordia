@@ -216,7 +216,8 @@ impl MetalFence {
     }
 
     /// The value currently published by the real shared event. CPU and GPU signals both update
-    /// this value; a failed Metal submission is recorded separately and never advances it.
+    /// this value; a failed native submission records an error and publishes the terminal D3D12
+    /// device-removal value (`UINT64_MAX`) so waiters are released.
     pub fn completed_value(&self) -> u64 {
         self.event.signaled_value()
     }
