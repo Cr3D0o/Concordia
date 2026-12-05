@@ -266,4 +266,159 @@ final class PerformanceLabTests: XCTestCase {
         XCTAssertEqual(comparison.verdict, .inconclusive)
         XCTAssertTrue(comparison.reasons.contains("unverified Elvora capture token"))
     }
+
+    private let measuredFrameLine = "2026-12-05T14:37:43.714057Z  INFO victory_gpu::host: 30.0 fps, 33.4 ms/frame (0.8 preparing: copies 0.3 ms 1.6 MB, textures 0.0 ms 0.0 MB; 7.7 on the GPU; 0.0 copying back 0.0 MB), 11 draws/frame, dropped 0 without a host pipeline"
+
+    func testAVXFrameLineParsesEveryMeasuredField() throws {
+        let sample = try XCTUnwrap(VXFrameSample.parse(measuredFrameLine))
+        XCTAssertEqual(sample.frameTimeMS, 33.4)
+        XCTAssertEqual(sample.preparingMS, 0.8)
+        XCTAssertEqual(sample.gpuMS, 7.7)
+        XCTAssertEqual(sample.drawsPerFrame, 11)
+    }
+
+    func testALogWithoutAFrameReportYieldsNoSamples() {
+        let text = "image: game.exe\nmetal: Apple M3\ntls: 1 callback(s) installed\n"
+        XCTAssertTrue(VXFrameLog.samples(in: text).isEmpty)
+        XCTAssertNil(VXFrameLog.summarize(VXFrameLog.samples(in: text), warmupFrames: 0))
+    }
+
+    func testVXFrameSummaryUsesNearestRankPercentilesAndDropsWarmup() throws {
+        let samples = zip([10.0, 20.0, 30.0, 40.0], [7, 9, 11, 13]).map { frame, draws in
+            VXFrameSample(frameTimeMS: frame, preparingMS: 1, gpuMS: 4, drawsPerFrame: draws)
+        }
+        let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
+        XCTAssertEqual(summary.frames, 4)
+        XCTAssertEqual(summary.medianFrameTimeMS, 20)
+        XCTAssertEqual(summary.p95FrameTimeMS, 40)
+        XCTAssertEqual(summary.maxFrameTimeMS, 40)
+        XCTAssertEqual(summary.medianPreparingMS, 1)
+        XCTAssertEqual(summary.medianGPUMS, 4)
+        XCTAssertEqual(summary.medianDrawsPerFrame, 9)
+        XCTAssertEqual(summary.medianFPS, 50)
+
+        let warmed = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 3))
+        XCTAssertEqual(warmed.frames, 1)
+        XCTAssertEqual(warmed.skippedWarmupFrames, 3)
+        XCTAssertEqual(warmed.medianFrameTimeMS, 40)
+        XCTAssertEqual(warmed.medianDrawsPerFrame, 13)
+        XCTAssertNil(VXFrameLog.summarize(samples, warmupFrames: 4))
+    }
+
+    func testAShortLogIsNotALogWithoutFrames() throws {
+        let short = "INFO victory_gpu::host: 30.0 fps, 33.3 ms/frame (0.8 preparing: copies 0.0 ms 0.0 MB; 7.9 on the GPU; 0.0 copying back 0.0 MB), 11 draws/frame"
+        let samples = VXFrameLog.samples(in: short)
+        XCTAssertEqual(samples.count, 1)
+        XCTAssertNil(VXFrameLog.summarize(samples, warmupFrames: 5))
+        XCTAssertEqual(refusal(of: short, warmup: 5),
+                       .nothingMeasurableAfterWarmup(path: "run.log", lines: 1, warmup: 5))
+        let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
+        XCTAssertEqual(summary.frames, 1)
+        XCTAssertEqual(summary.medianFrameTimeMS, 33.3)
+    }
+
+    func testAFrameWithoutAPositiveTimeIsNotCounted() throws {
+        let samples = [VXFrameSample(frameTimeMS: 0, preparingMS: 0, gpuMS: 0, drawsPerFrame: 0),
+                       VXFrameSample(frameTimeMS: 33.3, preparingMS: 1, gpuMS: 8, drawsPerFrame: 11)]
+        let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
+        XCTAssertEqual(summary.frames, 1)
+        XCTAssertEqual(summary.medianFrameTimeMS, 33.3)
+        XCTAssertEqual(summary.unmeasurableFrames, 1)
+    }
+
+    private func refusal(of text: String, warmup: Int = 0) -> VXFrameLogError? {
+        do {
+            _ = try VXFrameLog.summary(in: text, path: "run.log", warmupFrames: warmup)
+            return nil
+        } catch let error as VXFrameLogError {
+            return error
+        } catch {
+            return nil
+        }
+    }
+
+    func testALogWithoutFrameLinesIsRefusedWithItsPath() {
+        let error = refusal(of: "image: game.exe\nmetal: Apple M3\ntls: 1 callback(s) installed\n")
+        XCTAssertEqual(error, .noFrames(path: "run.log"))
+        XCTAssertEqual(error?.isNotFound, false)
+        XCTAssertEqual(error?.message.contains("this log has none"), true)
+    }
+
+    func testALogWhoseOnlyFramesHaveNoPositiveTimeIsRefusedWithItsLineCount() {
+        let zero = "INFO victory_gpu::host: 0.0 fps, 0.0 ms/frame (0.0 preparing: copies 0.0 ms 0.0 MB; 0.0 on the GPU; 0.0 copying back 0.0 MB), 0 draws/frame"
+        XCTAssertEqual(refusal(of: zero + "\n" + zero),
+                       .noPositiveFrameTime(path: "run.log", lines: 2))
+        XCTAssertEqual(refusal(of: zero)?.message.contains("none with a positive frame time"), true)
+    }
+
+    func testALogThatTheWarmupEmptiesNamesTheWarmupOption() {
+        let one = "INFO victory_gpu::host: 30.0 fps, 33.3 ms/frame (0.8 preparing: copies 0.0 ms 0.0 MB; 7.9 on the GPU; 0.0 copying back 0.0 MB), 11 draws/frame"
+        let error = refusal(of: one, warmup: 5)
+        XCTAssertEqual(error, .nothingMeasurableAfterWarmup(path: "run.log", lines: 1, warmup: 5))
+        XCTAssertEqual(error?.message.contains("--warmup 0"), true)
+    }
+
+    func testAMissingLogIsReportedAsNotFound() {
+        let path = NSTemporaryDirectory() + "elvora-missing-\(UUID().uuidString).log"
+        do {
+            _ = try VXFrameLog.read(path: path)
+            XCTFail("a missing log must not summarise")
+        } catch let error as VXFrameLogError {
+            XCTAssertEqual(error, .notFound(path: path))
+            XCTAssertTrue(error.isNotFound)
+            XCTAssertEqual(error.message, "VX log not found: \(path)")
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+    }
+
+    func testReadSummarisesARealLogFile() throws {
+        let path = NSTemporaryDirectory() + "elvora-log-\(UUID().uuidString).log"
+        try (measuredFrameLine + "\n" + measuredFrameLine + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let summary = try VXFrameLog.read(path: path, warmupFrames: 0)
+        XCTAssertEqual(summary.frames, 2)
+        XCTAssertEqual(summary.medianFrameTimeMS, 33.4)
+    }
+
+    func testALogThatIsNotUTF8IsNotReportedAsMissing() throws {
+        let path = NSTemporaryDirectory() + "elvora-binary-\(UUID().uuidString).log"
+        try Data([0xff, 0xfe, 0x00, 0x01]).write(to: URL(fileURLWithPath: path))
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        do {
+            _ = try VXFrameLog.read(path: path)
+            XCTFail("a binary file must not summarise")
+        } catch let error as VXFrameLogError {
+            XCTAssertEqual(error, .unreadable(path: path))
+            XCTAssertFalse(error.isNotFound)
+            XCTAssertEqual(error.message.contains("could not be read as UTF-8"), true)
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+    }
+
+    func testUnmeasurableFramesAreCountedAndNamed() throws {
+        let samples = [VXFrameSample(frameTimeMS: 33.3, preparingMS: 1, gpuMS: 8, drawsPerFrame: 11),
+                       VXFrameSample(frameTimeMS: 0, preparingMS: 0, gpuMS: 0, drawsPerFrame: 0),
+                       VXFrameSample(frameTimeMS: 33.5, preparingMS: 1, gpuMS: 8, drawsPerFrame: 11)]
+        let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
+        XCTAssertEqual(summary.frames, 2)
+        XCTAssertEqual(summary.unmeasurableFrames, 1)
+        XCTAssertEqual(summary.fields["unmeasurable_frames"] as? Int, 1)
+        XCTAssertEqual(summary.report.contains("1 unmeasurable left out"), true)
+    }
+
+    func testTheReportAndFieldsCarryTheSameNumbers() throws {
+        let samples = zip([10.0, 20.0, 30.0, 40.0], [7, 9, 11, 13]).map { frame, draws in
+            VXFrameSample(frameTimeMS: frame, preparingMS: 1, gpuMS: 4, drawsPerFrame: draws)
+        }
+        let summary = try XCTUnwrap(VXFrameLog.summarize(samples, warmupFrames: 0))
+        XCTAssertEqual(summary.report,
+                       "4 frames (first 0 skipped) · p50 20.00 ms (50.0 fps) · p95 40.00 ms · max 40.00 ms · prep 1.0 ms · GPU 4.0 ms · 9 draws/frame")
+        XCTAssertEqual(summary.fields.count, 10)
+        XCTAssertEqual(summary.fields["p95_frame_time_ms"] as? Double, 40)
+        XCTAssertEqual(summary.fields["median_draws_per_frame"] as? Int, 9)
+        XCTAssertNil(summary.fields["log"])
+        XCTAssertNil(summary.fields["recorded"])
+    }
 }

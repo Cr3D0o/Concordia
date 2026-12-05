@@ -746,6 +746,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         probe_unresolved: true,
         ..Default::default()
     };
+    let load_started = Instant::now();
     let mut loaded = match arcane_xbox::loader::load_path(&image_path, load_options) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -757,6 +758,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let load_time = load_started.elapsed();
 
     let stack = match loaded.allocate_stack(16) {
         Ok(stack) => stack,
@@ -801,7 +803,9 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
         .with_instruction_limit(limit)
         .with_stack_top(stack)
         .with_gs_base(loaded.teb);
+    let install_started = Instant::now();
     let installed = dispatch.install(&loaded, &mut interpreter);
+    let install_time = install_started.elapsed();
     println!(
         "start: entry 0x{:x}, {} bound, {} partial, {} unresolved ({} trap(s)); {} host handler(s); unresolved imports are traps, not providers",
         entry,
@@ -881,6 +885,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     if let Some(tls) = &loaded.tls {
         println!("tls: {} callback(s) installed", tls.callbacks.len());
     }
+    let tls_started = Instant::now();
     match loaded.run_tls_callbacks(&mut interpreter, stack) {
         Ok(runs) => {
             for run in runs {
@@ -895,12 +900,15 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
             println!("tls callbacks: {error}");
         }
     }
+    let tls_time = tls_started.elapsed();
 
+    let execute_started = Instant::now();
     let result = if tls_failure.is_some() {
         None
     } else {
         Some(interpreter.execute(&mut loaded, entry))
     };
+    let execute_time = execute_started.elapsed();
     let executed = interpreter.last_instructions();
     let d3d12_status = dispatch.gdk().lock().ok().map(|gdk| gdk.d3d12_status());
     if let Some(status) = &d3d12_status {
@@ -1068,6 +1076,17 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
     );
     println!("{gfx_line}");
     println!("J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)");
+    println!(
+        "{}",
+        format_run_metrics(&RunMetrics {
+            load: load_time,
+            install: install_time,
+            tls: tls_time,
+            execute: execute_time,
+            instructions: executed,
+            heap_peak: guest_heap_peak(&dispatch),
+        })
+    );
     println!("K START: {start_state} — {detail}; 0 frame(s)");
     if let Some(stop) = stop_line {
         println!("{stop}");

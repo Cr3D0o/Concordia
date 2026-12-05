@@ -752,6 +752,22 @@ PE32+ parse
        -> sustained frame loop
 ```
 
+## Measured interpreter throughput (2026-12-05)
+
+`xbox-start` now prints the same `astrix:` line as `xbox-load`, so the diagnostic's cost is
+measured instead of inferred. On the real title, three 20,000,000-instruction runs of the committed
+baseline took 8.925, 9.105 and 9.257 s of execute time (2,240,896 / 2,196,595 / 2,160,527
+instructions/second execute-only; the `astrix:` line prints 2,170,831 / 2,147,453 / 2,137,002 per
+second over the measured load+install+TLS+execute phases), and 290,000,000 took 59.833 s
+(4,846,824/second execute-only; 4,837,597/second over the measured phases). The 20 M spread is 3.7%
+across the three runs. The 290 M rate is more than twice the 20 M rate, and the two are not
+like-for-like: the 20 M runs stop at `H GFX: BLOCKED` before the guest creates the D3D12.X device,
+while the 290 M run reaches it (`H GFX: PARTIAL`, slots 78/79) and executes a different stretch of
+the program. Only the order of magnitude is stable. The stop is unchanged — slots 78/79 and 0
+frames — and no FPS is claimed. The same session's VX frame
+A/B, the title-requested 33.333 ms interval that caps the menu at 30 fps, and the measurement
+tooling are recorded in `docs/gta6-frame-measurement-2026-12-05.md`.
+
 ## Provider matrix (implemented status, not percentage)
 
 | Area | Status | Notes |

@@ -36,9 +36,20 @@ GTA VI A/B run is recorded.
   in the brief.
 
 `Settings → Performance lab` reads the local store and shows the honest state: recorded runs (or
-none), ARCANE's native frame path is diagnostic-only, and VX's profile effect is unmeasured.
-`elvora performance list`, `performance compare` and `performance import` expose the same evidence
-from the CLI; import copies a JSON run produced by an external sampler without changing its source.
+none), ARCANE's native frame path is diagnostic-only, and VX's profile effect is measured only in
+a present-capped menu scene (see `docs/gta6-frame-measurement-2026-12-05.md`).
+`elvora performance list`, `performance compare`, `performance frames` and `performance import`
+expose the same evidence from the CLI; import copies a JSON run produced by an external sampler
+without changing its source.
+
+`elvora performance frames <log>` reads the runtime's own host frame report out of a finished VX
+log (`N fps, M ms/frame (...)`, with its preparing and GPU shares), drops the first five frames
+(`--warmup <n>` changes that) and reports nearest-rank p50/p95/max plus median preparing time, GPU
+time and draws.
+It records nothing and refuses a log without a frame report; a log's numbers do not become a
+claimable GTA VI run by themselves. A log whose frame lines are all inside the warm-up is refused
+with its line count, not reported as a log without frames, and frame lines without a positive frame
+time are counted in `unmeasurable_frames` instead of being dropped silently.
 
 VX also records a small **partial host capture** for each launch: once every two seconds it sums
 the CPU% and resident memory of the shell/Wine/title process tree under the launch PID. It is
@@ -109,15 +120,16 @@ instruction-budget probe, not a VX performance run.
 | --- | --- |
 | ARCANE native Xbox diagnostic | Bounded instruction budget and exact stop; no frame |
 | VX external runtime | Real Account Picker frame on 2026-12-04 under VIctory/Wine; not produced by this profile |
-| VX checkout default | What VX now launches unless `VX_PERFORMANCE_MODE=optimised` is explicit; no A/B measured |
-| VX candidate profile | Opt-in launch configuration only; no A/B measured |
+| VX checkout default | Menu/loading A/B on 2026-12-05: p50 33.30 ms, p95/max 34.50 ms after the two startup frames (53.7 and 47.1 ms); 30.0 fps ceiling set by the title's 33.333 ms interval |
+| VX candidate profile | Same capped scene: p50 33.30 ms, p95/max 33.60 ms after its two startup frames (47.3 and 60.4 ms), FSR4 config mismatch removed; opt-in, not a gameplay result |
 | ASTRIX Vision | Host-side post-capture frame generation; menu/loading measurements only |
 | Real GTA VI gameplay A/B | **None** |
 
-Focused checks on 2026-12-05: `PerformanceLabTests` 17/17, `VXPlayTests` 28/28,
+Focused checks during this change: `PerformanceLabTests` 30/30, `VXPlayTests` 28/28,
 `ConsoleEngineTests` 3/3, `ElvoraTests` 246 with 8 skipped and 0 failures, `CLITests` 19/19.
-The full `swift test` run still has one unrelated `UnrealPakTests` fixture failure; it is not part of
-this work and is not hidden by the focused results.
+The full `swift test` run on the committed tree passed 1,735 cases with 33 skipped; one unrelated
+`RemoteServerTests` socket test failed in that run (a bind conflict) and passed 18/18 when re-run
+alone.
 
 The 8 GB M3 used for the earlier VX check is below the memory range VIctory's testers document.
 That makes it a setup/readiness machine, not a source of credible FPS claims.

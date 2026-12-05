@@ -160,7 +160,7 @@ struct ParsedArguments {
             index += 1
         }
         if let value = options["timeout"], (Double(value) ?? 0) <= 0 { throw CLIError.invalidArguments("--timeout must be a positive number of seconds") }
-        for key in ["lines", "limit", "offset"] {
+        for key in ["lines", "limit", "offset", "warmup"] {
             if let value = options[key], (Int(value) ?? -1) < 0 { throw CLIError.invalidArguments("--\(key) must be a non-negative integer") }
         }
     }
@@ -172,7 +172,7 @@ struct ParsedArguments {
     var timeout: TimeInterval? { double("timeout") }
 
     private func valueFlag(_ name: String) -> Bool {
-        ["output", "timeout", "limit", "offset", "since", "until", "filter", "search", "level", "lines", "game", "games", "directory", "channel", "file", "into", "destination", "path", "port", "devices", "pid", "operation", "error-code"].contains(name)
+        ["output", "timeout", "limit", "offset", "since", "until", "filter", "search", "level", "lines", "game", "games", "directory", "channel", "file", "into", "destination", "path", "port", "devices", "pid", "operation", "error-code", "warmup"].contains(name)
     }
 
     private func boolFlag(_ name: String) -> Bool {
@@ -293,6 +293,10 @@ struct CLICommandSpec: Sendable {
         .init(name: "performance compare", summary: "Compare three-or-more recorded runs from two profiles.", usage: "performance compare <before-profile> <after-profile>",
               arguments: [.init(name: "before-profile", type: "string", required: true, description: "baseline profile, usually checkout-default"),
                           .init(name: "after-profile", type: "string", required: true, description: "candidate profile, such as 16gb")],
+              readOnly: true),
+        .init(name: "performance frames", summary: "Summarize the host frame lines a finished VX log carries, without recording a run.", usage: "performance frames <log>",
+              arguments: [.init(name: "log", type: "path", required: true, description: "finished VX runtime log")],
+              options: [.init(name: "warmup", takesValue: true, description: "frames to drop before summarising (default \(VXFrameLog.defaultWarmupFrames))")],
               readOnly: true),
         .init(name: "performance import", summary: "Copy a PerformanceRun JSON file into the local performance store.", usage: "performance import <file> --yes",
               arguments: [.init(name: "file", type: "path", required: true, description: "PerformanceRun JSON document")],

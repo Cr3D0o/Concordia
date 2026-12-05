@@ -67,3 +67,19 @@ func performanceImport(context: Context) throws -> CLIOutcome {
                                 "schema_version": run.schemaVersion]
     return CLIOutcome(data: data, human: "Imported \(run.id.uuidString) · \(run.profile) · \(run.effectiveSamples.count) samples")
 }
+
+/// Reads the frame lines a finished VX log carries. It records nothing and refuses a log without
+/// the runtime's own frame report instead of summarising frames that were never measured.
+func performanceFrames(context: Context) throws -> CLIOutcome {
+    try requireArguments(context, 1, "performance frames needs a finished VX log")
+    let path = (context.arguments[0] as NSString).expandingTildeInPath
+    let warmup = context.options.int("warmup") ?? VXFrameLog.defaultWarmupFrames
+    let summary: VXFrameSummary
+    do {
+        summary = try VXFrameLog.read(path: path, warmupFrames: warmup)
+    } catch let error as VXFrameLogError {
+        throw error.isNotFound ? CLIError.notFound(error.message) : CLIError.compatibility(error.message)
+    }
+    let data = summary.fields.merging(["log": path, "recorded": false]) { _, new in new }
+    return CLIOutcome(data: data, human: (path as NSString).lastPathComponent + ": " + summary.report)
+}

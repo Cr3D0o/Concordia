@@ -38,6 +38,8 @@ func dispatch(context: inout Context) throws -> CLIOutcome {
         return try performanceCompare(context: context)
     case "performance import":
         return try performanceImport(context: context)
+    case "performance frames":
+        return try performanceFrames(context: context)
     case "game test-runtime":
         throw CLIError.unsupported("Runtime verification is not available: ARCANE does not expose a reliable game-start milestone for this build. Use `game test`, then `game launch` and observe `game status`.")
     case "library add-directory":

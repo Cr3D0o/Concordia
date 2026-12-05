@@ -141,8 +141,12 @@ Performance evidence is inspectable without inventing numbers:
 ```sh
 elvora performance list --json
 elvora performance compare checkout-default 16gb --json
+elvora performance frames ~/Library/Logs/Elvora/Victory/run.log --warmup 5
 elvora performance import ~/run.json --yes
 ```
+
+`performance frames` reads the frame lines a finished VX log already carries and reports
+nearest-rank percentiles; it records nothing and refuses a log without a frame report.
 
 `performance import` copies a `PerformanceRun` JSON document into Application Support; the run's
 own `source` and `provenance` fields are preserved. A comparison stays inconclusive unless both
