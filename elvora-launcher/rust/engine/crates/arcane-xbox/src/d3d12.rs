@@ -596,10 +596,8 @@ impl ConsoleCommandListDesc {
     }
 
     pub(crate) fn validate(self) -> Result<(), &'static str> {
-        if !matches!(self.list_type, 0 | 2 | 3) {
-            return Err(
-                "command-list type must be DIRECT, COMPUTE or COPY (BUNDLE is not a queue/list type)",
-            );
+        if !matches!(self.list_type, 0..=3) {
+            return Err("command-list type must be DIRECT, BUNDLE, COMPUTE or COPY");
         }
         if self.node_mask > 1 {
             return Err("command-list node mask must address node 0 or 1");
@@ -610,6 +608,7 @@ impl ConsoleCommandListDesc {
     pub(crate) fn type_name(self) -> &'static str {
         match self.list_type {
             0 => "DIRECT",
+            1 => "BUNDLE",
             2 => "COMPUTE",
             3 => "COPY",
             _ => "UNKNOWN",
@@ -778,6 +777,9 @@ pub(crate) struct State {
     /// The device-vtable slot for the next `D3D12DeviceUnsupported` call. Dispatch knows the
     /// slot from the host token; the shared fallback symbol does not.
     pub(crate) pending_device_unsupported_slot: Option<usize>,
+    /// The command-list slot for the next `D3D12CommandListUnsupported` call. Without this the
+    /// shared fallback symbol would hide which unobserved list method the title reached.
+    pub(crate) pending_command_list_unsupported_slot: Option<usize>,
     pub(crate) resources: HashMap<u64, ResourceRecord>,
     pub(crate) free_resource_objects: Vec<u64>,
     pub(crate) resource_creates: u64,
@@ -813,6 +815,9 @@ pub(crate) struct State {
     pub(crate) allocators: HashMap<u64, AllocatorRecord>,
     pub(crate) free_allocator_objects: Vec<u64>,
     pub(crate) allocator_creates: u64,
+    /// Guest `Release` calls that returned success. A release may only decrement the reference
+    /// count, so this is separate from object destruction.
+    pub(crate) allocator_release_calls: u64,
     pub(crate) allocator_releases: u64,
     pub(crate) allocator_resets: u64,
     pub(crate) command_lists: HashMap<u64, CommandListRecord>,
@@ -823,6 +828,7 @@ pub(crate) struct State {
     pub(crate) command_list_arena_next: u64,
     pub(crate) command_list_arena_end: u64,
     pub(crate) command_list_creates: u64,
+    pub(crate) command_list_release_calls: u64,
     pub(crate) command_list_releases: u64,
     pub(crate) command_list_closes: u64,
     pub(crate) command_list_resets: u64,
@@ -847,6 +853,7 @@ impl State {
             last_method_hresult: None,
             unsupported_slots: Vec::new(),
             pending_device_unsupported_slot: None,
+            pending_command_list_unsupported_slot: None,
             resources: HashMap::new(),
             free_resource_objects: Vec::new(),
             resource_creates: 0,
@@ -879,6 +886,7 @@ impl State {
             allocators: HashMap::new(),
             free_allocator_objects: Vec::new(),
             allocator_creates: 0,
+            allocator_release_calls: 0,
             allocator_releases: 0,
             allocator_resets: 0,
             command_lists: HashMap::new(),
@@ -886,6 +894,7 @@ impl State {
             command_list_arena_next: 0,
             command_list_arena_end: 0,
             command_list_creates: 0,
+            command_list_release_calls: 0,
             command_list_releases: 0,
             command_list_closes: 0,
             command_list_resets: 0,
@@ -959,6 +968,10 @@ impl State {
         if !self.unsupported_slots.contains(&slot) && self.unsupported_slots.len() < 32 {
             self.unsupported_slots.push(slot);
         }
+    }
+
+    pub(crate) fn note_command_list_unsupported(&mut self, slot: usize) {
+        self.pending_command_list_unsupported_slot = Some(slot);
     }
 
     pub(crate) fn note_resource_error(&mut self, message: impl Into<String>) {
@@ -1134,10 +1147,12 @@ impl State {
             last_fence_error: self.last_fence_error.clone(),
             allocators_created: self.allocator_creates,
             allocators_live: self.allocators.len() as u64,
+            allocator_release_calls: self.allocator_release_calls,
             allocator_releases: self.allocator_releases,
             allocator_resets: self.allocator_resets,
             command_lists_created: self.command_list_creates,
             command_lists_live: self.command_lists.len() as u64,
+            command_list_release_calls: self.command_list_release_calls,
             command_list_releases: self.command_list_releases,
             command_list_closes: self.command_list_closes,
             command_list_resets: self.command_list_resets,
@@ -1210,10 +1225,12 @@ pub struct Status {
     pub last_fence_error: Option<String>,
     pub allocators_created: u64,
     pub allocators_live: u64,
+    pub allocator_release_calls: u64,
     pub allocator_releases: u64,
     pub allocator_resets: u64,
     pub command_lists_created: u64,
     pub command_lists_live: u64,
+    pub command_list_release_calls: u64,
     pub command_list_releases: u64,
     pub command_list_closes: u64,
     pub command_list_resets: u64,
@@ -1326,6 +1343,10 @@ mod tests {
         assert_eq!(desc.type_name(), "DIRECT");
 
         bytes[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        let bundle = ConsoleCommandListDesc::parse(&bytes);
+        assert!(bundle.validate().is_ok());
+        assert_eq!(bundle.type_name(), "BUNDLE");
+        bytes[0..4].copy_from_slice(&4_u32.to_le_bytes());
         assert!(ConsoleCommandListDesc::parse(&bytes).validate().is_err());
         bytes[0..4].copy_from_slice(&2_u32.to_le_bytes());
         bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());

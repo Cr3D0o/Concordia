@@ -1001,6 +1001,13 @@ impl Gdk {
         self.d3d12.status()
     }
 
+    /// Records the command-list slot dispatch resolved from the host token, so a shared fallback
+    /// symbol still reports the exact unobserved method.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn note_command_list_unsupported(&mut self, slot: usize) {
+        self.d3d12.note_command_list_unsupported(slot);
+    }
+
     /// Sets the process command line returned by `GetCommandLineA`/`GetCommandLineW`. The loader
     /// passes the image path the host actually opened; the buffers are materialised lazily in
     /// guest memory on the first call, so a guest can read and modify them like any other buffer.
@@ -2738,7 +2745,7 @@ impl Gdk {
                 .note("D3D12CreateCommandAllocator", E_POINTER as u32);
             return Ok((E_POINTER, GdkStatus::Success));
         }
-        if !matches!(list_type, 0 | 2 | 3) {
+        if !matches!(list_type, 0..=3) {
             self.d3d12
                 .note("D3D12CreateCommandAllocator", E_INVALIDARG as u32);
             return Ok((E_INVALIDARG, GdkStatus::Success));
@@ -2812,7 +2819,6 @@ impl Gdk {
             },
         );
         self.d3d12.add_ref();
-        self.d3d12.last_command_list_error = None;
         self.d3d12.note("D3D12CreateCommandAllocator", 0);
         Ok((0, GdkStatus::Success))
     }
@@ -2904,6 +2910,14 @@ impl Gdk {
             self.d3d12.note(method, E_INVALIDARG as u32);
             return Ok((E_INVALIDARG, GdkStatus::Success));
         }
+        if allocator_record.open_lists != 0 {
+            self.d3d12.note_command_list_error(format!(
+                "allocator already has {} recording command list(s); D3D12 allows one",
+                allocator_record.open_lists
+            ));
+            self.d3d12.note(method, E_INVALIDARG as u32);
+            return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
         if initial_state != 0 {
             self.d3d12.note_command_list_error(
                 "a non-null initial pipeline state is not implemented; no PSO is fabricated"
@@ -2973,7 +2987,6 @@ impl Gdk {
             },
         );
         self.d3d12.add_ref();
-        self.d3d12.last_command_list_error = None;
         self.d3d12.note(method, 0);
         Ok((0, GdkStatus::Success))
     }
@@ -4488,6 +4501,8 @@ impl Gdk {
                 Ok((u64::from(refs), GdkStatus::Success))
             }
             "D3D12CommandAllocatorRelease" => {
+                self.d3d12.allocator_release_calls =
+                    self.d3d12.allocator_release_calls.saturating_add(1);
                 let refs = self.d3d12.allocator(this).expect("checked allocator").refs;
                 if refs > 1 {
                     self.d3d12
@@ -4661,6 +4676,8 @@ impl Gdk {
                 Ok((u64::from(refs), GdkStatus::Success))
             }
             "D3D12CommandListRelease" => {
+                self.d3d12.command_list_release_calls =
+                    self.d3d12.command_list_release_calls.saturating_add(1);
                 let (refs, allocator, was_open) = {
                     let record = self.d3d12.command_list(this).expect("checked command list");
                     (record.refs, record.allocator, !record.closed)
@@ -4742,8 +4759,11 @@ impl Gdk {
                     .expect("checked command list")
                     .closed
                 {
-                    self.d3d12.note(function, 0);
-                    return Ok((0, GdkStatus::Success));
+                    self.d3d12.note_command_list_error(
+                        "command-list Close was called on an already closed list".to_owned(),
+                    );
+                    self.d3d12.note(function, E_FAIL as u32);
+                    return Ok((E_FAIL, GdkStatus::Success));
                 }
                 let allocator = self
                     .d3d12
@@ -4802,6 +4822,14 @@ impl Gdk {
                     self.d3d12.note(function, E_INVALIDARG as u32);
                     return Ok((E_INVALIDARG, GdkStatus::Success));
                 }
+                if allocator_record.open_lists != 0 {
+                    self.d3d12.note_command_list_error(format!(
+                        "command-list Reset target allocator has {} recording command list(s)",
+                        allocator_record.open_lists
+                    ));
+                    self.d3d12.note(function, E_INVALIDARG as u32);
+                    return Ok((E_INVALIDARG, GdkStatus::Success));
+                }
                 let old_allocator = self
                     .d3d12
                     .command_list(this)
@@ -4840,13 +4868,18 @@ impl Gdk {
                 record.last_command = None;
                 record.resets = record.resets.saturating_add(1);
                 self.d3d12.command_list_resets = self.d3d12.command_list_resets.saturating_add(1);
-                self.d3d12.last_command_list_error = None;
                 self.d3d12.note(function, 0);
                 Ok((0, GdkStatus::Success))
             }
             "D3D12CommandListSlot131"
             | "D3D12CommandListSlot132"
             | "D3D12CommandListUnsupported" => {
+                let method = self
+                    .d3d12
+                    .pending_command_list_unsupported_slot
+                    .take()
+                    .map(|slot| format!("D3D12CommandListSlot{slot}"))
+                    .unwrap_or_else(|| function.to_owned());
                 if self
                     .d3d12
                     .command_list(this)
@@ -4859,11 +4892,11 @@ impl Gdk {
                     self.d3d12.note(function, E_FAIL as u32);
                     return Ok((E_FAIL, GdkStatus::Success));
                 }
-                self.record_command_list_call(this, function, arguments);
+                self.record_command_list_call(this, &method, arguments);
                 self.d3d12.note_command_list_error(format!(
-                    "{function} has no verified Metal lowering; no GPU work was submitted"
+                    "{method} has no verified Metal lowering; no GPU work was submitted"
                 ));
-                self.d3d12.note(function, E_NOTIMPL as u32);
+                self.d3d12.note(&method, E_NOTIMPL as u32);
                 Ok((E_NOTIMPL, GdkStatus::Success))
             }
             // Private data is not part of the observed lifecycle. It is refused explicitly rather
@@ -11679,6 +11712,22 @@ mod tests {
             d3d12_command_list_token(132),
             "the observed extension slot is present in the 133-entry table"
         );
+        image
+            .write(0x250, &0xdead_beef_u64.to_le_bytes())
+            .expect("second-list sentinel");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommandListX",
+                &[device, 0x240, allocator, 0, 0x260, 0x250]
+            )
+            .expect("second recording list on the same allocator")
+            .value,
+            E_INVALIDARG,
+            "an allocator can have only one recording command list"
+        );
+        assert_eq!(read_u64(&image, 0x250), 0);
         assert_eq!(
             gdk.call(
                 &mut image,
@@ -11741,6 +11790,13 @@ mod tests {
                 .expect("close list")
                 .value,
             0
+        );
+        assert_eq!(
+            gdk.call(&mut image, "d3d12_xs.dll", "D3D12CommandListClose", &[list])
+                .expect("double close")
+                .value,
+            E_FAIL,
+            "D3D12 Close on a closed list fails"
         );
         assert_eq!(
             gdk.call(
@@ -11817,6 +11873,23 @@ mod tests {
             .last_command_list_error
             .as_deref()
             .is_some_and(|error| error.contains("no verified Metal lowering")));
+        gdk.note_command_list_unsupported(130);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CommandListUnsupported",
+                &[list]
+            )
+            .expect("unobserved command-list slot")
+            .value,
+            E_NOTIMPL
+        );
+        assert!(gdk
+            .d3d12_status()
+            .last_unsupported_command
+            .as_deref()
+            .is_some_and(|command| command.contains("D3D12CommandListSlot130")));
         assert_eq!(
             gdk.call(&mut image, "d3d12_xs.dll", "D3D12CommandListClose", &[list])
                 .expect("close recorded list")
@@ -12038,6 +12111,52 @@ mod tests {
             gdk.call(
                 &mut image,
                 "d3d12_xs.dll",
+                "D3D12CreateCommandListX",
+                &[device, 0x240, third_allocator, 0, 0x260, 0x400]
+            )
+            .expect("busy reset target list")
+            .value,
+            0
+        );
+        let third_list = read_u64(&image, 0x400);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CommandListReset",
+                &[second_list, third_allocator, 0]
+            )
+            .expect("reset to an allocator with another recording list")
+            .value,
+            E_INVALIDARG,
+            "Reset must reject an allocator already used by a recording list"
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CommandListClose",
+                &[third_list]
+            )
+            .expect("close busy reset target list")
+            .value,
+            0
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CommandListRelease",
+                &[third_list]
+            )
+            .expect("release busy reset target list")
+            .value,
+            0
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
                 "D3D12CommandListReset",
                 &[second_list, third_allocator, 0]
             )
@@ -12089,15 +12208,85 @@ mod tests {
             .value,
             0
         );
+
+        // BUNDLE is a valid D3D12 allocator/list type even though no bundle execution path is
+        // implemented; creation and lifecycle must not report E_INVALIDARG.
+        image
+            .write(0x410, &crate::d3d12::ID3D12_COMMAND_ALLOCATOR)
+            .expect("bundle allocator iid");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommandAllocator",
+                &[device, 1, 0x410, 0x420]
+            )
+            .expect("bundle allocator")
+            .value,
+            0
+        );
+        let bundle_allocator = read_u64(&image, 0x420);
+        desc[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        image.write(0x240, &desc).expect("bundle list descriptor");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommandListX",
+                &[device, 0x240, bundle_allocator, 0, 0x260, 0x430]
+            )
+            .expect("bundle command list")
+            .value,
+            0
+        );
+        let bundle_list = read_u64(&image, 0x430);
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CommandListClose",
+                &[bundle_list]
+            )
+            .expect("bundle list close")
+            .value,
+            0
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CommandListRelease",
+                &[bundle_list]
+            )
+            .expect("bundle list release")
+            .value,
+            0
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CommandAllocatorRelease",
+                &[bundle_allocator]
+            )
+            .expect("bundle allocator release")
+            .value,
+            0
+        );
+
         let status = gdk.d3d12_status();
-        assert_eq!(status.allocators_created, 3);
+        assert_eq!(status.allocators_created, 4);
         assert_eq!(status.allocators_live, 0);
-        assert_eq!(status.command_lists_created, 3);
+        assert_eq!(status.allocator_release_calls, 5);
+        assert_eq!(status.allocator_releases, 4);
+        assert_eq!(status.command_lists_created, 5);
         assert_eq!(status.command_lists_live, 0);
-        assert_eq!(status.command_list_closes, 6);
+        assert_eq!(status.command_list_release_calls, 6);
+        assert_eq!(status.command_list_releases, 5);
+        assert_eq!(status.command_list_closes, 8);
         assert_eq!(status.command_list_resets, 3);
-        assert_eq!(status.command_list_calls, 1);
-        assert_eq!(status.unsupported_command_calls, 1);
+        assert_eq!(status.command_list_calls, 2);
+        assert_eq!(status.unsupported_command_calls, 2);
         assert!(status.last_unsupported_command.is_some());
     }
 

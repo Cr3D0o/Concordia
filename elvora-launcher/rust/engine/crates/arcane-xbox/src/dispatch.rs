@@ -286,6 +286,17 @@ impl HostCall for GdkImport {
                 gdk.note_device_unsupported(usize::try_from(slot).unwrap_or(usize::MAX));
             }
         }
+        if gdk::normalize_module(&self.module) == "d3d12_xs"
+            && self.function == "D3D12CommandListUnsupported"
+        {
+            let slot = token.saturating_sub(gdk::D3D12_COMMAND_LIST_TOKEN_BASE) / 0x10;
+            if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
+                eprintln!("[D3D12] unverified command-list vtable slot {slot} token=0x{token:x}");
+            }
+            if let Ok(mut gdk) = self.gdk.lock() {
+                gdk.note_command_list_unsupported(usize::try_from(slot).unwrap_or(usize::MAX));
+            }
+        }
         let count = argument_count(&self.module, &self.function);
         let mut arguments = [0_u64; 8];
         for (index, slot) in arguments.iter_mut().take(count.min(8)).enumerate() {

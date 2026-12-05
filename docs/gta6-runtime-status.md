@@ -21,10 +21,16 @@ unsupported records; it makes no `ExecuteCommandLists` call and records no suppo
 next real title boundary is the console frame-pacing slots, not command submission:
 
 ```text
-H GFX: PARTIAL — ... allocators created=7 live=7 resets=0 releases=0 error=none; command lists created=581 live=581 open=0 closes=581 resets=0 command_calls=10 unsupported_calls=10 unsupported_records=10 commands_recorded=0 dropped_commands=0 releases=0 last_unsupported=D3D12CommandListSlot131 ... error=none; a swap chain and presented frame are not implemented
+H GFX: PARTIAL — ... allocators created=7 live=7 resets=0 release_calls=2 destroyed=0 error=D3D12CommandListSlot131 has no verified Metal lowering; no GPU work was submitted; command lists created=581 live=581 open=0 closes=581 resets=0 command_calls=10 unsupported_calls=10 unsupported_records=10 commands_recorded=0 dropped_commands=0 release_calls=0 destroyed=0 last_unsupported=D3D12CommandListSlot131 ...; a swap chain and presented frame are not implemented
 J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)
 K START: STOPPED — instruction budget 290000000 reached ...; 0 frame(s)
 ```
+
+The implementation enforces the observed lifecycle contract: one recording list per allocator,
+`E_INVALIDARG` for a second create or a busy `Reset` target, `E_FAIL` for a second `Close`, and
+valid `BUNDLE` allocator/list creation without a bundle execution path. Two allocator `Release`
+calls decrement list-held references (returning 512 and 64 remaining) and destroy nothing before
+the budget ends.
 
 The next unknown calls are device vtable slots **78** and **79**, both refused with `E_NOTIMPL`.
 Public sibling evidence identifies them as the console frame-pacing `SetFrameIntervalX` and
