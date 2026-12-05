@@ -322,7 +322,7 @@ func compatibility(context: Context) throws -> CLIOutcome {
     let game = resolved.game, root = resolved.root
     var blockers: [String] = []
     var warnings: [String] = []
-    if game.executable == .xbox { blockers.append("Xbox titles are read-only; no Xbox execution path exists in Elvora.") }
+    if game.executable == .xbox { blockers.append("Xbox play is the GUI's VX path; this compatibility report has no PS5 launch path.") }
     if game.isDecoy { blockers.append("Decoy build: no game executable.") }
     let state = installState(of: game, root: root)
     if !state.installed { blockers.append("Not installed; the game must be unlocked before launch.") }
@@ -336,7 +336,7 @@ func compatibility(context: Context) throws -> CLIOutcome {
     let capabilities = hello?["capabilities"] as? [String] ?? []
     let data: [String: Any] = ["game": gameObject(game, root: root, detailed: true), "compatible": blockers.isEmpty,
                                "blockers": blockers, "warnings": warnings, "engine": hello ?? NSNull(), "engine_capabilities": capabilities,
-                               "execution": game.executable == .xbox ? "inspect_only" : state.installed ? "launch_available" : "install_first"]
+                               "execution": game.executable == .xbox ? "gui_vx" : state.installed ? "launch_available" : "install_first"]
     let human = "\(game.name): \(blockers.isEmpty ? "no known blockers" : "blocked")" +
         (blockers.isEmpty ? "" : "\n" + blockers.map { "  blocker: \($0)" }.joined(separator: "\n")) +
         (warnings.isEmpty ? "" : "\n" + warnings.map { "  warning: \($0)" }.joined(separator: "\n"))

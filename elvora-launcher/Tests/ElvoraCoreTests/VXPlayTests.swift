@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import ElvoraCore
 
-final class VictoryPlayTests: XCTestCase {
+final class VXPlayTests: XCTestCase {
     private var root: URL!
     private var checkout: URL!
     private var script: URL!
@@ -26,7 +26,7 @@ final class VictoryPlayTests: XCTestCase {
         try manager.createDirectory(at: wine.deletingLastPathComponent(), withIntermediateDirectories: true)
         try manager.createDirectory(at: checkout.appendingPathComponent("target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources"), withIntermediateDirectories: true)
         try manager.createDirectory(at: checkout.appendingPathComponent("tools/macos/sets"), withIntermediateDirectories: true)
-        for profile in VictoryPlay.supportedProfiles {
+        for profile in VXPlay.supportedProfiles {
             try "VICTORY_OUTPUT=1280x720\n".write(to: checkout.appendingPathComponent("tools/macos/sets/\(profile).txt"),
                                                    atomically: true, encoding: .utf8)
         }
@@ -60,8 +60,8 @@ final class VictoryPlayTests: XCTestCase {
                       environment: [String: String] = [:],
                       memory: UInt64 = 8 << 30,
                       profile: String? = nil,
-                      console: String? = nil) throws -> VictoryPlay.Plan {
-        try VictoryPlay.plan(executable: executable ?? game,
+                      console: String? = nil) throws -> VXPlay.Plan {
+        try VXPlay.plan(executable: executable ?? game,
                              environment: environment,
                              script: script,
                              log: log,
@@ -75,7 +75,7 @@ final class VictoryPlayTests: XCTestCase {
     }
 
     func testThePlanUsesTheScriptAndTheFlatWindowsPath() throws {
-        let plan = try plan()
+        let plan = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised"])
         XCTAssertEqual(plan.arguments, ["run", "Z:" + game.path.replacingOccurrences(of: "/", with: "\\"), "--console", "series-s", "--execute"])
         XCTAssertEqual(plan.script, script)
         XCTAssertEqual(plan.wine, wine)
@@ -88,6 +88,66 @@ final class VictoryPlayTests: XCTestCase {
         XCTAssertEqual(plan.environment["VICTORY_QUIT_FILE"], quit.path)
         XCTAssertEqual(plan.environment["WINEPREFIX"], checkout.appendingPathComponent("target/wineprefix-play").path)
         XCTAssertTrue(plan.environment["PATH"]?.split(separator: ":").contains("/opt/homebrew/bin") ?? false)
+        XCTAssertEqual(plan.performance.profile, "16gb")
+        XCTAssertEqual(plan.performance.console, "series-s")
+        XCTAssertEqual(plan.performance.host, "d3d12")
+        XCTAssertEqual(plan.performance.gpuBudgetMB, 2560)
+        XCTAssertTrue(plan.performance.memorySaver)
+        XCTAssertEqual(plan.environment["VICTORY_GPU_BUDGET_MB"], "2560")
+        XCTAssertEqual(plan.environment["VICTORY_HOST"], "d3d12")
+        XCTAssertEqual(plan.environment["WINEMSYNC"], "1")
+        XCTAssertEqual(plan.environment["VICTORY_ASYNC_SUBMIT"], "1")
+        XCTAssertEqual(plan.environment["VICTORY_STEP_OVER"], "pool")
+        XCTAssertEqual(plan.environment["VICTORY_UPSCALER"], "6")
+    }
+
+    func testCheckoutModeLeavesTheCheckoutDefaultsUntouched() throws {
+        let plan = try plan()
+        XCTAssertEqual(plan.performance.mode, .checkout)
+        XCTAssertEqual(plan.performance.profile, "checkout-default")
+        XCTAssertEqual(plan.performance.gpuBudgetMB, 0)
+        XCTAssertNil(plan.environment["VICTORY_GPU_BUDGET_MB"])
+        XCTAssertNil(plan.environment["WINEMSYNC"])
+        XCTAssertNil(plan.environment["VICTORY_ASYNC_SUBMIT"])
+        XCTAssertEqual(plan.environment["VICTORY_SET"], "16gb")
+        XCTAssertEqual(plan.performance.summary, "checkout default · series-s · 8 GB Mac · D3DMetal")
+    }
+
+    func testAnUnknownPerformanceModeIsRefused() throws {
+        XCTAssertThrowsError(try plan(environment: ["VX_PERFORMANCE_MODE": "fast"])) { error in
+            XCTAssertEqual((error as? VXPlay.Failure)?.title, "No such VX performance mode")
+        }
+    }
+
+    func testPerformanceUsesVictorysMetalHostOnlyWhenItsWineDLLsExist() throws {
+        let dlls = checkout.appendingPathComponent("target/wine-cx/lib/wine/x86_64-windows", isDirectory: true)
+        try manager.createDirectory(at: dlls, withIntermediateDirectories: true)
+        try Data("dll".utf8).write(to: dlls.appendingPathComponent("winemetal.dll"))
+        try Data("dll".utf8).write(to: dlls.appendingPathComponent("victorymsc.dll"))
+        let plan = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised"], memory: 16 << 30)
+        XCTAssertEqual(plan.performance.host, "metal")
+        XCTAssertEqual(plan.environment["VICTORY_HOST"], "metal")
+        XCTAssertEqual(plan.performance.gpuBudgetMB, 5120)
+    }
+
+    func testTheAutomaticGPUBudgetFollowsPhysicalMemory() throws {
+        let optimised = ["VX_PERFORMANCE_MODE": "optimised"]
+        XCTAssertEqual(try plan(environment: optimised, memory: 24 << 30).performance.gpuBudgetMB, 8704)
+        XCTAssertEqual(try plan(environment: optimised, memory: 32 << 30).performance.gpuBudgetMB, 11776)
+        XCTAssertEqual(try plan(environment: optimised, memory: 128 << 30).performance.gpuBudgetMB, 49152)
+    }
+
+    func testAnExplicitGPUHostAndBudgetWinAndAnUnknownHostIsRefused() throws {
+        let chosen = try plan(environment: ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_HOST": "d3d12", "VICTORY_GPU_BUDGET_MB": "4096"],
+                              memory: 64 << 30)
+        XCTAssertEqual(chosen.performance.host, "d3d12")
+        XCTAssertEqual(chosen.performance.gpuBudgetMB, 4096)
+        XCTAssertEqual(chosen.environment["VICTORY_GPU_BUDGET_MB"], "4096")
+        XCTAssertFalse(chosen.performance.memorySaver)
+        XCTAssertEqual(try plan(environment: ["VX_PERFORMANCE_MODE": "optimised", "VICTORY_GPU_BUDGET_MB": "512"]).performance.gpuBudgetMB, 2_048)
+        XCTAssertThrowsError(try plan(environment: ["VICTORY_HOST": "vulkan"])) { error in
+            XCTAssertEqual((error as? VXPlay.Failure)?.title, "No such VX GPU host")
+        }
     }
 
     func testTheProfileFollowsMemoryAndAnExplicitProfileWins() throws {
@@ -104,21 +164,21 @@ final class VictoryPlayTests: XCTestCase {
 
     func testAnUnknownProfileListsTheSets() throws {
         XCTAssertThrowsError(try plan(profile: "8gb")) { error in
-            let failure = error as? VictoryPlay.Failure
-            XCTAssertEqual(failure?.title, "No such VIctory profile")
+            let failure = error as? VXPlay.Failure
+            XCTAssertEqual(failure?.title, "No such VX profile")
             XCTAssertTrue(failure?.message.contains("16gb") ?? false)
         }
     }
 
     func testReadinessChecksEveryPrerequisiteAndListsWhatIsMissing() throws {
-        let ready = VictoryPlay.readiness(executable: game, environment: [:], script: script,
+        let ready = VXPlay.readiness(executable: game, environment: [:], script: script,
                                           physicalMemory: 8 << 30, home: root, fileManager: manager)
         XCTAssertTrue(ready.isReady, ready.summary)
         XCTAssertEqual(ready.items.count, 9)
 
         try manager.removeItem(at: checkout.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
         try manager.removeItem(at: game.deletingLastPathComponent().appendingPathComponent("appdata0.rpf"))
-        let missing = VictoryPlay.readiness(executable: game, environment: [:], script: script,
+        let missing = VXPlay.readiness(executable: game, environment: [:], script: script,
                                             physicalMemory: 8 << 30, home: root, fileManager: manager)
         XCTAssertFalse(missing.isReady)
         XCTAssertEqual(Set(missing.missing.map(\.requirement)), [.victory, .packages])
@@ -128,8 +188,8 @@ final class VictoryPlayTests: XCTestCase {
     func testAMissingVictoryBinaryIsRefused() throws {
         try manager.removeItem(at: checkout.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe"))
         XCTAssertThrowsError(try plan()) { error in
-            let failure = error as? VictoryPlay.Failure
-            XCTAssertEqual(failure?.title, "VIctory is not built")
+            let failure = error as? VXPlay.Failure
+            XCTAssertEqual(failure?.title, "The VX runtime is not built")
             XCTAssertTrue(failure?.message.contains("setup.sh") ?? false)
         }
     }
@@ -140,7 +200,7 @@ final class VictoryPlayTests: XCTestCase {
         try manager.createDirectory(at: nested, withIntermediateDirectories: true)
         try manager.moveItem(at: flat, to: nested.appendingPathComponent("appdata0.rpf"))
         XCTAssertThrowsError(try plan()) { error in
-            let failure = error as? VictoryPlay.Failure
+            let failure = error as? VXPlay.Failure
             XCTAssertEqual(failure?.title, "The game packages are not flat")
             XCTAssertTrue(failure?.message.contains("staging") ?? false)
         }
@@ -151,14 +211,14 @@ final class VictoryPlayTests: XCTestCase {
         let nested = game.deletingLastPathComponent().appendingPathComponent("Game")
         try manager.createDirectory(at: nested, withIntermediateDirectories: true)
         try manager.moveItem(at: flat, to: nested.appendingPathComponent("appdata0.rpf"))
-        let staged = try VictoryPlay.stageGameFiles(for: game, home: root, fileManager: manager)
+        let staged = try VXPlay.stageGameFiles(for: game, home: root, fileManager: manager)
         XCTAssertEqual(staged.resolvingSymlinksInPath(), game.resolvingSymlinksInPath())
         let stagedRPF = staged.deletingLastPathComponent().appendingPathComponent("appdata0.rpf")
         XCTAssertEqual(try stagedRPF.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink, true)
         XCTAssertEqual(stagedRPF.resolvingSymlinksInPath(), nested.appendingPathComponent("appdata0.rpf").resolvingSymlinksInPath())
         XCTAssertEqual(try Data(contentsOf: stagedRPF), Data("rpf".utf8))
         XCTAssertTrue(manager.fileExists(atPath: nested.appendingPathComponent("appdata0.rpf").path))
-        let readiness = VictoryPlay.readiness(executable: game, environment: [:], script: script,
+        let readiness = VXPlay.readiness(executable: game, environment: [:], script: script,
                                               physicalMemory: 8 << 30, home: root, fileManager: manager)
         XCTAssertTrue(readiness.isReady, readiness.summary)
     }
@@ -174,7 +234,7 @@ final class VictoryPlayTests: XCTestCase {
                                        withDestinationURL: game)
         try manager.createSymbolicLink(at: legacy.appendingPathComponent("appdata0.rpf"),
                                        withDestinationURL: nested.appendingPathComponent("appdata0.rpf"))
-        XCTAssertEqual(VictoryPlay.stagedExecutable(for: game, home: root, fileManager: manager)?.resolvingSymlinksInPath(),
+        XCTAssertEqual(VXPlay.stagedExecutable(for: game, home: root, fileManager: manager)?.resolvingSymlinksInPath(),
                        game.resolvingSymlinksInPath())
 
         let other = root.appendingPathComponent("other/game/game_scarlett_master.exe")
@@ -182,8 +242,8 @@ final class VictoryPlayTests: XCTestCase {
         try manager.createDirectory(at: otherNested, withIntermediateDirectories: true)
         try Data("MZ".utf8).write(to: other)
         try Data("other-rpf".utf8).write(to: otherNested.appendingPathComponent("appdata0.rpf"))
-        XCTAssertNil(VictoryPlay.stagedExecutable(for: other, home: root, fileManager: manager))
-        XCTAssertTrue(VictoryPlay.needsStaging(for: other, home: root, fileManager: manager))
+        XCTAssertNil(VXPlay.stagedExecutable(for: other, home: root, fileManager: manager))
+        XCTAssertTrue(VXPlay.needsStaging(for: other, home: root, fileManager: manager))
     }
 
     func testAMixedLegacyStageIsRefused() throws {
@@ -201,8 +261,8 @@ final class VictoryPlayTests: XCTestCase {
         try Data("outside".utf8).write(to: outside)
         try manager.createSymbolicLink(at: legacy.appendingPathComponent("mixed.rpf"),
                                        withDestinationURL: outside)
-        XCTAssertNil(VictoryPlay.stagedExecutable(for: game, home: root, fileManager: manager))
-        XCTAssertTrue(VictoryPlay.needsStaging(for: game, home: root, fileManager: manager))
+        XCTAssertNil(VXPlay.stagedExecutable(for: game, home: root, fileManager: manager))
+        XCTAssertTrue(VXPlay.needsStaging(for: game, home: root, fileManager: manager))
     }
 
     func testSameNamedDumpsGetSeparateVerifiedStages() throws {
@@ -210,19 +270,19 @@ final class VictoryPlayTests: XCTestCase {
         let nested = game.deletingLastPathComponent().appendingPathComponent("Game")
         try manager.createDirectory(at: nested, withIntermediateDirectories: true)
         try manager.moveItem(at: flat, to: nested.appendingPathComponent("appdata0.rpf"))
-        let first = try VictoryPlay.stageGameFiles(for: game, home: root, fileManager: manager)
+        let first = try VXPlay.stageGameFiles(for: game, home: root, fileManager: manager)
 
         let other = root.appendingPathComponent("other/game/game_scarlett_master.exe")
         let otherNested = other.deletingLastPathComponent().appendingPathComponent("Game")
         try manager.createDirectory(at: otherNested, withIntermediateDirectories: true)
         try Data("MZ".utf8).write(to: other)
         try Data("other-rpf".utf8).write(to: otherNested.appendingPathComponent("appdata0.rpf"))
-        let second = try VictoryPlay.stageGameFiles(for: other, home: root, fileManager: manager)
+        let second = try VXPlay.stageGameFiles(for: other, home: root, fileManager: manager)
 
         XCTAssertNotEqual(first.deletingLastPathComponent(), second.deletingLastPathComponent())
         XCTAssertEqual(first.resolvingSymlinksInPath(), game.resolvingSymlinksInPath())
         XCTAssertEqual(second.resolvingSymlinksInPath(), other.resolvingSymlinksInPath())
-        XCTAssertNil(VictoryPlay.stagedExecutable(for: root.appendingPathComponent("elsewhere/game/game_scarlett_master.exe"),
+        XCTAssertNil(VXPlay.stagedExecutable(for: root.appendingPathComponent("elsewhere/game/game_scarlett_master.exe"),
                                                   home: root, fileManager: manager))
     }
 
@@ -232,15 +292,15 @@ final class VictoryPlayTests: XCTestCase {
                                                      format: .xml, options: 0)
         try old.write(to: plist)
         XCTAssertThrowsError(try plan()) { error in
-            XCTAssertEqual((error as? VictoryPlay.Failure)?.title, "D3DMetal is incomplete")
+            XCTAssertEqual((error as? VXPlay.Failure)?.title, "D3DMetal is incomplete")
         }
     }
 
     func testAMissingWineNamesSetup() throws {
         try manager.removeItem(at: wine)
         XCTAssertThrowsError(try plan()) { error in
-            let failure = error as? VictoryPlay.Failure
-            XCTAssertEqual(failure?.title, "VIctory's Wine is not built")
+            let failure = error as? VXPlay.Failure
+            XCTAssertEqual(failure?.title, "The runtime's Wine is not built")
             XCTAssertTrue(failure?.message.contains("setup.sh") ?? false)
         }
     }
@@ -248,14 +308,14 @@ final class VictoryPlayTests: XCTestCase {
     func testAnExplicitWineThatIsNotThereIsNotSilentlySkipped() throws {
         let missing = root.appendingPathComponent("not-wine")
         XCTAssertThrowsError(try plan(environment: ["WINE": missing.path])) { error in
-            XCTAssertEqual((error as? VictoryPlay.Failure)?.title, "The Wine executable was not found")
+            XCTAssertEqual((error as? VXPlay.Failure)?.title, "The Wine executable was not found")
         }
     }
 
     func testD3DMetalIsRequired() throws {
         try manager.removeItem(at: checkout.appendingPathComponent("target/wine-cx/lib/external/D3DMetal.framework"))
         XCTAssertThrowsError(try plan()) { error in
-            let failure = error as? VictoryPlay.Failure
+            let failure = error as? VXPlay.Failure
             XCTAssertEqual(failure?.title, "D3DMetal is missing")
             XCTAssertTrue(failure?.message.contains("Game Porting Toolkit") ?? false)
         }
@@ -265,20 +325,20 @@ final class VictoryPlayTests: XCTestCase {
         let inside = checkout.appendingPathComponent("game.exe")
         try Data("MZ".utf8).write(to: inside)
         XCTAssertThrowsError(try plan(inside)) { error in
-            XCTAssertEqual((error as? VictoryPlay.Failure)?.title, "The game folder is inside the VIctory checkout")
+            XCTAssertEqual((error as? VXPlay.Failure)?.title, "The game folder is inside the runtime checkout")
         }
     }
 
     func testAnUnreadableTitleIsRefused() throws {
         try manager.removeItem(at: game)
         XCTAssertThrowsError(try plan()) { error in
-            XCTAssertEqual((error as? VictoryPlay.Failure)?.title, "The Xbox title cannot be read")
+            XCTAssertEqual((error as? VXPlay.Failure)?.title, "The Xbox title cannot be read")
         }
     }
 
     func testAMissingScriptNamesTheCheckout() throws {
         let other = root.appendingPathComponent("tools/macos/other.sh")
-        XCTAssertThrowsError(try VictoryPlay.plan(executable: game, environment: [:], script: other, home: root,
+        XCTAssertThrowsError(try VXPlay.plan(executable: game, environment: [:], script: other, home: root,
                                                   fileManager: manager))
     }
 
@@ -293,7 +353,7 @@ final class VictoryPlayTests: XCTestCase {
         """
         try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         try text.write(to: log, atomically: true, encoding: .utf8)
-        let status = VictoryPlay.status(log: log)
+        let status = VXPlay.status(log: log)
         XCTAssertEqual(status.build, "Series 1.0.2.1 (abc)")
         XCTAssertEqual(status.console, "series-s")
         XCTAssertEqual(status.titleDLLs, ["msvcp140.dll", "vcruntime140.dll"])
@@ -307,7 +367,7 @@ final class VictoryPlayTests: XCTestCase {
         let crash = root.appendingPathComponent("prefix/drive_c/users/me/AppData/Local/victory/data/00000000/crashes.log")
         try manager.createDirectory(at: crash.deletingLastPathComponent(), withIntermediateDirectories: true)
         try "boom".write(to: crash, atomically: true, encoding: .utf8)
-        XCTAssertEqual(VictoryPlay.crashLog(prefix: root.appendingPathComponent("prefix"))?.resolvingSymlinksInPath(),
+        XCTAssertEqual(VXPlay.crashLog(prefix: root.appendingPathComponent("prefix"))?.resolvingSymlinksInPath(),
                        crash.resolvingSymlinksInPath())
     }
 
@@ -317,7 +377,7 @@ final class VictoryPlayTests: XCTestCase {
         text += String(repeating: "noise\n", count: 80_000)
         text += "title exited with 0\n"
         try text.write(to: log, atomically: true, encoding: .utf8)
-        let status = VictoryPlay.status(log: log)
+        let status = VXPlay.status(log: log)
         XCTAssertEqual(status.build, "Series 1.0.2.1 (abc)")
         XCTAssertEqual(status.console, "series-s")
         XCTAssertEqual(status.titleExit, "0")
@@ -327,7 +387,7 @@ final class VictoryPlayTests: XCTestCase {
         try manager.createDirectory(at: lock.deletingLastPathComponent(), withIntermediateDirectories: true)
         try "not json".write(to: lock, atomically: true, encoding: .utf8)
         let plan = try plan()
-        let session = try VictoryPlay.start(plan, fileManager: manager)
+        let session = try VXPlay.start(plan, fileManager: manager)
         session.process.waitUntilExit()
         XCTAssertEqual(session.process.terminationStatus, 0)
     }
@@ -344,13 +404,13 @@ final class VictoryPlayTests: XCTestCase {
         try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
 
         let plan = try plan(environment: ["VICTORY_CHILD_PID": childPID.path])
-        let session = try VictoryPlay.start(plan, fileManager: manager)
+        let session = try VXPlay.start(plan, fileManager: manager)
         let deadline = Date().addingTimeInterval(2)
         while !manager.fileExists(atPath: childPID.path), Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
         let child = Int32((try String(contentsOf: childPID, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         XCTAssertGreaterThan(child, 0)
 
-        let outcome = VictoryPlay.stop(session, timeout: 0.2, fileManager: manager)
+        let outcome = VXPlay.stop(session, timeout: 0.2, fileManager: manager)
         XCTAssertTrue(outcome.exited)
         XCTAssertFalse(manager.fileExists(atPath: lock.path))
         XCTAssertNotEqual(kill(child, 0), 0, "the build/runtime child is gone")
@@ -366,13 +426,13 @@ final class VictoryPlayTests: XCTestCase {
         try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
 
         let plan = try plan()
-        let session = try VictoryPlay.start(plan, fileManager: manager)
+        let session = try VXPlay.start(plan, fileManager: manager)
         XCTAssertTrue(manager.fileExists(atPath: lock.path))
-        XCTAssertThrowsError(try VictoryPlay.start(plan, fileManager: manager)) { error in
-            XCTAssertEqual((error as? VictoryPlay.Failure)?.title, "VIctory is already running")
+        XCTAssertThrowsError(try VXPlay.start(plan, fileManager: manager)) { error in
+            XCTAssertEqual((error as? VXPlay.Failure)?.title, "VIctory is already running")
         }
 
-        let outcome = VictoryPlay.stop(session, timeout: 5, fileManager: manager)
+        let outcome = VXPlay.stop(session, timeout: 5, fileManager: manager)
         XCTAssertFalse(outcome.forced)
         XCTAssertTrue(outcome.exited)
         XCTAssertFalse(manager.fileExists(atPath: quit.path))

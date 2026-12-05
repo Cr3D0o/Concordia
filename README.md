@@ -6,7 +6,7 @@
 
 **PS5 and Xbox compatibility work for Apple silicon.**
 
-One native macOS launcher, with its clean-room Rust engine and read-only Xbox tools built in.
+One native macOS launcher, with its clean-room Rust ARCANE engine and VX's external GPL VIctory Xbox runtime.
 
 [![Latest release](https://img.shields.io/github/v/release/Cr3D0o/Elvora?style=flat-square&label=release&color=6D28D9)](https://github.com/Cr3D0o/Elvora/releases/latest)
 [![License](https://img.shields.io/badge/license-source--available-2563EB?style=flat-square)](LICENSE)
@@ -27,17 +27,24 @@ One native macOS launcher, with its clean-room Rust engine and read-only Xbox to
 
 ## What is Elvora?
 
-Elvora is one macOS app. Its engine and its Xbox tooling are not separate projects or separate
-downloads: they are Rust crates in the launcher's workspace, built by the launcher's build script.
-`Elvora.app` carries the ARCANE engine and the Xbox preflight.
+Elvora is one macOS app. It has two engine identities: **ARCANE** for PlayStation titles and
+**VX** (Victory eXecution) for Xbox titles. ARCANE and the Xbox preflight are Rust crates in the launcher's workspace,
+built by the launcher's build script. VX is Elvora's abbreviation for its Xbox runtime; it drives
+the separate GPL VIctory process under Wine/Metal and contains no VIctory code.
 
 | | Part | What it does |
 | --- | --- | --- |
 | 🖥 | **[Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
-| ⚙️ | **ARCANE engine**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. |
-| 🔎 | **Xbox runtime and tools**, built in | Read-only identification and decoding, plus the launcher's bounded native start on an Xbox Series title. |
+| ⚙️ | **ARCANE · PlayStation**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. The current PlayStation play path still uses the relinker/MoltenVK bundle; ARCANE's native presenter is not wired into it yet. |
+| 🎮 | **VX · Xbox**, external runtime identity | Drives the user's separate VIctory GPL checkout under Wine and Metal, with one-run lifecycle, readiness and logs. It starts on the untouched checkout; the candidate launch profile is opt-in and unmeasured. The bundled `arcane xbox-start` path remains as the native diagnostic, not the play path. |
 
-Everything in the launcher and ARCANE is native: no Electron and no bundled Windows runtime. Xbox titles are not an exception: their action invokes the bundled ARCANE native start, `arcane xbox-start <title>`. It maps and executes the real entry for a fixed instruction budget, reports `F ENTRY`, `H GFX`, `J RENDER` and `K START`, and stops at the exact runtime stop. Unresolved imports are diagnostic traps, not providers. ARCANE has a genuine Metal-backed D3D12.X device, real buffer/texture resources and real DIRECT/COMPUTE/COPY command queues and genuine `MTLSharedEvent`-backed fences; the app-level queue probe submits completed Metal command buffers and a verified blit fill, and the fence probe waits on a real guest event after Metal completion. Command lists, a Metal presenter, a frame and gameplay remain unimplemented. VIctory is no longer the launcher's play path; the separate VIctory/Wine runtime and its verified Account Picker frame remain historical external evidence only.
+Everything in the launcher and ARCANE is native: no Electron and no bundled Windows runtime. VX is
+the exception by design: it starts a separate GPL process, which is why no VIctory code is linked
+into `Elvora.app`. ARCANE has a genuine Metal-backed D3D12.X device, real buffer/texture resources,
+real DIRECT/COMPUTE/COPY command queues and genuine `MTLSharedEvent`-backed fences; the app-level
+queue probe submits completed Metal command buffers and a verified blit fill, and the fence probe
+waits on a real guest event after Metal completion. Command lists, a Metal presenter, a frame and
+gameplay remain unimplemented, so no native ARCANE frame is claimed.
 
 ## Current status
 
@@ -45,13 +52,15 @@ Everything in the launcher and ARCANE is native: no Electron and no bundled Wind
 | --- | --- |
 | Launcher | **Usable.** Library, unlock pipeline, overlays, captures, parties and settings build and run on macOS 14+. |
 | ARCANE engine | **Early.** ELF/PE loading, relocations, IAT/NID binding, host import dispatch (GDK and kernel32), TLS lifecycle, guest-created host threads with per-thread TEBs, a unified guest heap and a growing x86-64 interpreter run under tests. The D3D12.X device, Metal-backed buffer/texture resources, DIRECT/COMPUTE/COPY command queues and `MTLSharedEvent`-backed fences exist; command lists, general RDNA decoding, most AVX-256 arithmetic and the full GDK surface are not implemented. |
-| Xbox runtime | **Native start, no frame.** The launcher's Xbox action runs `arcane xbox-start`: ARCANE maps the title, installs its host dispatch, runs TLS and the real guest entry for a bounded instruction budget, then reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` and the exact stop. Unresolved imports are explicit diagnostic traps. The read-only tools still carve archives, decode meshes and plan PE memory, and never modify a game file. ARCANE has a genuine D3D12.X device, real Metal resources, live DIRECT/COMPUTE queues, real fences with guest event notification, and a first real GTA VI RDNA image-copy shader translated through Apple's Metal compiler into a working compute pipeline probe; it has no command lists, title-requested shader path, Metal presenter, frame or gameplay, and never falls back to VIctory. |
+| VX Xbox runtime | **External, play-oriented.** The Play action starts VX, which drives the user's separate GPL VIctory process under Wine and Metal; the launcher owns readiness, staging, one-run lifecycle, logs and stop. The bundled `arcane xbox-start` native start remains a separate diagnostic and reports `F ENTRY`/`H GFX`/`J RENDER`/`K START` with no frame. No VIctory code is linked or shipped. |
 | Game compatibility | **Not claimed.** A real title still stops at the first unsupported instruction or unbound library. |
 
 The launcher's unlock pipeline uses a relinker/kernel toolkit that is not bundled in this
-repository. `Settings → Engine` lists **ARCANE** as the engine and the unlock toolkit's version,
-or says when the toolkit is missing; there is no engine picker or download. The engine is built
-and shipped with the app, but it is not yet wired into that unlock path.
+repository. `Settings → Engine` lists **ARCANE · PlayStation**, **VX · Xbox** and the unlock
+toolkit's version, or says when the toolkit is missing; there is no engine picker or download.
+ARCANE is built and shipped with the app, but its native renderer is not yet wired into the
+PlayStation unlock/play path. Performance work is tracked in
+[docs/performance-lab.md](docs/performance-lab.md); this build has no measured GTA VI A/B run.
 
 ## Install
 
@@ -161,6 +170,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
+| [docs/releases/0.7.0.md](docs/releases/0.7.0.md) | 0.7.0 release notes: ARCANE/VX engine identities, VX checkout default and the measurement-first performance lab |
 | [docs/releases/0.6.1.md](docs/releases/0.6.1.md) | 0.6.1 release notes: ARCANE window, UCRT, virtual-memory and interpreter compatibility, and the exact D3D12.X device stop |
 | [docs/releases/0.6.3-part-03-metal-resources.md](docs/releases/0.6.3-part-03-metal-resources.md) | 0.6.3 Part 3 release notes: genuine Metal buffers/textures, resource lifetime and the command-queue boundary |
 | [docs/releases/0.6.4-part-04-metal-queues.md](docs/releases/0.6.4-part-04-metal-queues.md) | 0.6.4 Part 4 release notes: real Metal command queues and submission diagnostics |

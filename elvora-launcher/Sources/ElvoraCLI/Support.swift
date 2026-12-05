@@ -288,6 +288,16 @@ struct CLICommandSpec: Sendable {
               arguments: [.init(name: "game-id", type: "string", required: true, description: "stable game ID or title ID")],
               readOnly: false, requiresGUI: true, experimental: true, implemented: false),
 
+        .init(name: "performance list", summary: "List real or imported performance-lab runs and their evidence state.", usage: "performance list [--detailed]",
+              options: [CLICommandSpec.detailedOption], readOnly: true),
+        .init(name: "performance compare", summary: "Compare three-or-more recorded runs from two profiles.", usage: "performance compare <before-profile> <after-profile>",
+              arguments: [.init(name: "before-profile", type: "string", required: true, description: "baseline profile, usually checkout-default"),
+                          .init(name: "after-profile", type: "string", required: true, description: "candidate profile, such as 16gb")],
+              readOnly: true),
+        .init(name: "performance import", summary: "Copy a PerformanceRun JSON file into the local performance store.", usage: "performance import <file> --yes",
+              arguments: [.init(name: "file", type: "path", required: true, description: "PerformanceRun JSON document")],
+              options: [CLICommandSpec.yesOption], readOnly: false, modifies: true, confirmation: true),
+
         .init(name: "library add-directory", summary: "Add one or more games folders to the shared library settings.", usage: "library add-directory <path> [<path>...] --yes",
               arguments: [.init(name: "path", type: "path", required: true, description: "existing readable folder")],
               options: [CLICommandSpec.yesOption],

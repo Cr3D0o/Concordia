@@ -35,6 +35,7 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(try CLICommandSpec.match(["unlock", "PPSA00001"]).spec.name, "install")
         XCTAssertEqual(try CLICommandSpec.match(["diagnostics"]).spec.name, "diagnostics health")
         XCTAssertEqual(try CLICommandSpec.match(["compatibility", "report", "PPSA00001"]).spec.name, "compatibility check")
+        XCTAssertEqual(try CLICommandSpec.match(["performance", "compare", "checkout-default", "16gb"]).spec.name, "performance compare")
     }
 
     func testUnknownCommandIsInvalidArguments() {

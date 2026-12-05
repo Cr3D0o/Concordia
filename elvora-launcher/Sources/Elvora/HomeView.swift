@@ -663,7 +663,7 @@ struct HeroInfo: View {
                 let family = model.familyPrimary(game, state)
                 let preparing = model.isPreparing(game)
                 let control = model.unlockControl(game)
-                ConsoleButton(title: family?.title ?? (preparing ? TPrep.text(.playWhenReady) : control.map(unlockTitle) ?? primaryTitle(state)), symbol: family?.symbol ?? (preparing ? "play.fill" : control.map(unlockSymbol) ?? primarySymbol(state)), focused: model.focus == .actions(0) && model.overlay == nil, prominent: true, minWidth: 210, lens: ("action-0", lens)) {
+                ConsoleButton(title: family?.title ?? (preparing ? TPrep.text(.playWhenReady) : control.map(unlockTitle) ?? primaryTitle(state, game: game)), symbol: family?.symbol ?? (preparing ? "play.fill" : control.map(unlockSymbol) ?? primarySymbol(state)), focused: model.focus == .actions(0) && model.overlay == nil, prominent: true, minWidth: 210, lens: ("action-0", lens)) {
                     model.focus = .actions(0)
                     model.primaryAction(game)
                 }
@@ -763,10 +763,18 @@ struct HeroInfo: View {
         }
     }
 
-    private func primaryTitle(_ state: GameState) -> String {
+    private func primaryTitle(_ state: GameState, game: Game) -> String {
         switch state {
-        case .installed: return T.text(.play)
-        case .xbox: return T.text(.xboxCheckArcane)
+        case .installed: return ConsoleEngine.forGame(game) == .arcane ? T.text(.playArcane) : T.text(.play)
+        case .xbox:
+            if let victory = model.xboxVX, victory.gameID == game.id, victory.isLive {
+                switch victory.phase {
+                case .starting: return T.text(.xboxPlayStarting)
+                case .stopping: return T.text(.xboxPlayStopping)
+                default: return T.text(.xboxPlayRunning)
+                }
+            }
+            return T.text(.xboxPlayVX)
         case .locked, .unreadable: return T.text(.unlock)
         case .failed: return T.text(.retry)
         case .installing, .queued: return T.text(.cancel)
@@ -807,7 +815,7 @@ struct HeroInfo: View {
     private func primarySymbol(_ state: GameState) -> String {
         switch state {
         case .installed: return "play.fill"
-        case .xbox: return "terminal"
+        case .xbox: return "play.fill"
         case .locked, .unreadable: return "lock.open.fill"
         case .failed: return "arrow.clockwise"
         case .installing, .queued: return "xmark"

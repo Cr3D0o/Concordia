@@ -1,13 +1,14 @@
 import Foundation
 
-/// The clearly labelled non-native play path for an Xbox title: the user's VIctory checkout,
-/// started through its own `tools/macos/victory.sh` under CrossOver Wine and Apple's D3DMetal.
-/// It never runs the title on the Elvora engine and it never links VIctory into this process.
+/// The VX Xbox play path for an Xbox title: the user's VIctory checkout, started
+/// through its own `tools/macos/victory.sh` under CrossOver Wine and Apple's D3DMetal (or
+/// VIctory's own D3D12-on-Metal host when that Wine has it installed). The title still runs on
+/// VIctory's GPL runtime and Metal; no VIctory code is linked into the Elvora process or app.
 ///
 /// The launcher owns the lifecycle around the script: one run at a time, a unique log and quit
-/// file outside the checkout, the console/profile choice, graceful stop through
-/// `VICTORY_QUIT_FILE`, and the user-facing reading of the runtime's own log lines.
-public enum VictoryPlay {
+/// file outside the checkout, the console/profile choice, a memory- and CPU-conscious profile,
+/// graceful stop through `VICTORY_QUIT_FILE`, and the user-facing reading of the runtime's log.
+public enum VXPlay {
     /// The checkout this user asked the launcher to drive. `VICTORY_ROOT` overrides it; the
     /// vendored tree is a fallback for a source checkout without the external one.
     public static let userCheckout = URL(fileURLWithPath: "/Users/kanishk/Documents/VIctory-macOS", isDirectory: true)
@@ -27,8 +28,43 @@ public enum VictoryPlay {
         public let lockFile: URL
         public let profile: String
         public let console: String
+        /// The GPU path and memory budget the run was given. The summary is shown in the panel.
+        public let performance: Performance
         /// Identifies this run in the lock, so a delayed handler cannot delete a newer run's lock.
         public let runToken: String
+    }
+
+    /// Which side of the VX A/B a run is on: the checkout's own defaults, or the candidate profile.
+    /// The candidate remains unproven until a real GTA VI comparison is recorded; `.checkout` is
+    /// the default so an unmeasured profile is never applied by accident.
+    public enum PerformanceMode: String, Codable, CaseIterable, Sendable {
+        case optimised
+        case checkout
+    }
+
+    /// The launch profile the launcher applies on top of the checkout. Everything here is a
+    /// documented VIctory switch or a conservative budget; it is configuration, not a claim that
+    /// the title will reach a given frame rate.
+    public struct Performance: Equatable, Sendable {
+        /// Physical memory seen by the launcher, rounded down to whole GiB.
+        public let memoryGB: Int
+        public let profile: String
+        public let console: String
+        /// `metal` is VIctory's own D3D12 and DXGI on Metal; `d3d12` is D3DMetal's.
+        public let host: String
+        public let gpuBudgetMB: Int
+        /// Whether the low-memory extras (upscaler and pool step-over) were applied.
+        public let memorySaver: Bool
+        public let mode: PerformanceMode
+
+        public var summary: String {
+            let gpu = host == "metal" ? "VIctory Metal host" : "D3DMetal"
+            if mode == .checkout {
+                return "checkout default · \(console) · \(memoryGB) GB Mac · \(gpu)"
+            }
+            let extras = memorySaver ? " · low-memory switches" : ""
+            return "\(profile) · \(console) · \(memoryGB) GB Mac · \(gpu) · GPU budget \(gpuBudgetMB) MB\(extras)"
+        }
     }
 
     public struct Session: @unchecked Sendable {
@@ -54,7 +90,7 @@ public enum VictoryPlay {
                 return "build \(build)\(console)\(dlls)\(missing)"
             }
             if !missingDLLs.isEmpty { return "Missing DLLs: \(missingDLLs.joined(separator: ", "))" }
-            return "Starting VIctory… (a cold first run can take minutes)"
+            return "Starting the VX runtime… (a cold first run can take minutes)"
         }
 
     }
@@ -87,12 +123,12 @@ public enum VictoryPlay {
 
             public var title: String {
                 switch self {
-                case .script: return "VIctory script"
+                case .script: return "VX runtime script"
                 case .wine: return "Wine"
                 case .wineserver: return "wineserver"
                 case .d3dMetal: return "D3DMetal"
                 case .victory: return "victory.exe"
-                case .profile: return "VIctory profile"
+                case .profile: return "VX profile"
                 case .title: return "Game executable"
                 case .packages: return "Flat game packages"
                 case .prefix: return "Wine prefix"
@@ -111,7 +147,7 @@ public enum VictoryPlay {
         public var isReady: Bool { items.allSatisfy(\.ready) }
         public var missing: [Item] { items.filter { !$0.ready } }
         public var summary: String {
-            if isReady { return "All VIctory prerequisites are ready." }
+            if isReady { return "All VX runtime prerequisites are ready." }
             return missing.map { "\($0.requirement.title): \($0.detail)" }.joined(separator: "\n")
         }
     }
@@ -377,7 +413,7 @@ public enum VictoryPlay {
         let root = try resolveRoot(environment: environment, explicitScript: script, fileManager: manager)
         let script = script ?? root.appendingPathComponent("tools/macos/victory.sh")
         guard manager.isExecutableFile(atPath: script.path) else {
-            throw Failure("VIctory is not set up",
+            throw Failure("The VX runtime is not set up",
                           "\(script.path) is missing or not executable. Run ./setup.sh in \(root.path).")
         }
         let wine = try resolveWine(root: root, environment: environment, home: home, fileManager: manager)
@@ -389,12 +425,12 @@ public enum VictoryPlay {
         }
         let gameFolder = executable.deletingLastPathComponent()
         guard isOutside(executable, root) else {
-            throw Failure("The game folder is inside the VIctory checkout",
-                          "Move the dump outside \(root.path); VIctory refuses paths below its own repository.")
+            throw Failure("The game folder is inside the runtime checkout",
+                          "Move the dump outside \(root.path); the runtime refuses paths below its own repository.")
         }
         let victory = root.appendingPathComponent("target/x86_64-pc-windows-gnullvm/release/victory.exe")
         guard manager.isExecutableFile(atPath: victory.path) else {
-            throw Failure("VIctory is not built",
+            throw Failure("The VX runtime is not built",
                           "victory.exe is missing at \(victory.path). Run ./setup.sh in \(root.path).")
         }
         let startup = gameFolder.appendingPathComponent("appdata0.rpf")
@@ -413,11 +449,26 @@ public enum VictoryPlay {
             environment["WINEPREFIX"] = root.appendingPathComponent("target/wineprefix-play").path
         }
         environment["VICTORY_GAME_DIR"] = gameFolder.path
-        let profile = try resolveProfile(profile ?? environment["VICTORY_SET"], root: root, memory: physicalMemory,
+        let memory = physicalMemory ?? ProcessInfo.processInfo.physicalMemory
+        let profile = try resolveProfile(profile ?? environment["VICTORY_SET"], root: root, memory: memory,
                                          fileManager: manager)
         environment["VICTORY_SET"] = profile
-        let memory = physicalMemory ?? ProcessInfo.processInfo.physicalMemory
         let console = console ?? (memory < UInt64(32) * 1024 * 1024 * 1024 ? "series-s" : "series-x")
+        let mode: PerformanceMode
+        if let raw = environment["VX_PERFORMANCE_MODE"], !raw.isEmpty {
+            guard let parsed = PerformanceMode(rawValue: raw) else {
+                throw Failure("No such VX performance mode",
+                              "VX_PERFORMANCE_MODE is optimised or checkout, not \(raw).")
+            }
+            mode = parsed
+        } else {
+            // Until a real GTA VI A/B proves the candidate profile, VX starts on the untouched
+            // checkout. The candidate is opt-in, not an assumed improvement.
+            mode = .checkout
+        }
+        let performance = try applyPerformance(profile: profile, console: console, memory: memory,
+                                               wine: wine, environment: &environment, mode: mode,
+                                               fileManager: manager)
         let quit = quit ?? URL(fileURLWithPath: "/tmp/victory-quit-\(UUID().uuidString)")
         environment["VICTORY_QUIT_FILE"] = quit.path
 
@@ -438,6 +489,7 @@ public enum VictoryPlay {
                     lockFile: lock,
                     profile: profile,
                     console: console,
+                    performance: performance,
                     runToken: UUID().uuidString)
     }
 
@@ -473,7 +525,7 @@ public enum VictoryPlay {
             } catch {
                 try? log.close()
                 releaseLock(plan)
-                throw Failure("VIctory could not start", "\(plan.script.path): \(error.localizedDescription)")
+                throw Failure("VX could not start", "\(plan.script.path): \(error.localizedDescription)")
             }
             // From here the lock names the Wine process, so a launcher restart can tell a live
             // run from a stale lock. A process that already exited must not leave a lock behind.
@@ -584,7 +636,7 @@ public enum VictoryPlay {
                 .deletingLastPathComponent()
                 .deletingLastPathComponent()
             guard fileManager.fileExists(atPath: root.path) else {
-                throw Failure("VIctory is not set up", "The checkout at \(root.path) does not exist.")
+                throw Failure("The VX runtime is not set up", "The checkout at \(root.path) does not exist.")
             }
             return root
         }
@@ -605,10 +657,10 @@ public enum VictoryPlay {
             return root
         }
         if let first = roots.first {
-            throw Failure("VIctory is not set up",
+            throw Failure("The VX runtime is not set up",
                           "No tools/macos/victory.sh was found under \(first.path). Run ./setup.sh there, or set VICTORY_ROOT.")
         }
-        throw Failure("VIctory is not set up", "No VIctory checkout was found. Set VICTORY_ROOT.")
+        throw Failure("The VX runtime is not set up", "No VIctory checkout was found. Set VICTORY_ROOT.")
     }
 
     private static func resolveWine(root: URL,
@@ -626,7 +678,7 @@ public enum VictoryPlay {
         let cache = home.appendingPathComponent("Library/Caches/victory-macos/target/wine-cx/bin/wine")
         let candidates = [root.appendingPathComponent("target/wine-cx/bin/wine"), cache]
         guard let wine = candidates.first(where: { fileManager.isExecutableFile(atPath: $0.path) }) else {
-            throw Failure("VIctory's Wine is not built",
+            throw Failure("The runtime's Wine is not built",
                           "Run ./setup.sh in \(root.path).")
         }
         return wine
@@ -676,6 +728,80 @@ public enum VictoryPlay {
         return (Int(lower[lower.index(after: bIndex)...].prefix { $0.isNumber }) ?? 0) >= 3
     }
 
+    /// Applies the launcher's performance profile as environment variables. The checkout's own
+    /// set remains the base; values already in the caller's environment win. The GPU budget is a
+    /// conservative cap for the host GPU heaps, not a measured prediction for the title.
+    private static func applyPerformance(profile: String, console: String, memory: UInt64,
+                                         wine: URL, environment: inout [String: String],
+                                         mode: PerformanceMode,
+                                         fileManager: FileManager) throws -> Performance {
+        let memoryGB = max(1, Int(memory / (1 << 30)))
+        let requestedHost = environment["VICTORY_HOST"]?.trimmingCharacters(in: .whitespaces) ?? ""
+        if !requestedHost.isEmpty, requestedHost != "metal", requestedHost != "d3d12" {
+            throw Failure("No such VX GPU host",
+                          "VICTORY_HOST is metal or d3d12, not \(requestedHost).")
+        }
+        let host = requestedHost.isEmpty
+            ? (supportsMetalHost(wine: wine, fileManager: fileManager) ? "metal" : "d3d12")
+            : requestedHost
+
+        func setIfUnset(_ key: String, _ value: String) {
+            if environment[key]?.trimmingCharacters(in: .whitespaces).isEmpty != false {
+                environment[key] = value
+            }
+        }
+
+        let automaticBudget: Int = {
+            let fraction: Double
+            switch memoryGB {
+            case ...16: fraction = 0.30
+            case 17...32: fraction = 0.35
+            default: fraction = 0.40
+            }
+            let raw = Int(Double(memoryGB) * 1024 * fraction)
+            // Round up to a whole 512 MiB so the cap does not sit just below a useful heap size.
+            return min(49_152, max(2_048, ((raw + 511) / 512) * 512))
+        }()
+        if mode == .checkout {
+            // The baseline side of a VX A/B: leave every checkout value untouched.
+            return Performance(memoryGB: memoryGB, profile: "checkout-default", console: console, host: host,
+                               gpuBudgetMB: 0, memorySaver: false, mode: mode)
+        }
+        let requestedBudget = environment["VICTORY_GPU_BUDGET_MB"].flatMap { Int($0) }
+        let gpuBudget = requestedBudget.map { max(2_048, min(49_152, $0)) } ?? automaticBudget
+        environment["VICTORY_GPU_BUDGET_MB"] = String(gpuBudget)
+        setIfUnset("VICTORY_HOST", host)
+
+        // CPU-side switches measured by the runtime's testers (m5pro/24gb sets): Wine sync on
+        // Mach semaphores, title queues on a submit thread, and cheaper heap sync/list walks.
+        setIfUnset("WINEMSYNC", "1")
+        setIfUnset("VICTORY_ASYNC_SUBMIT", "1")
+        setIfUnset("VICTORY_QUICK_SYNC", "1")
+        setIfUnset("VICTORY_DISJOINT_SPANS", "1")
+        setIfUnset("VICTORY_CENSUS_FAST", "1")
+
+        // On the Macs where the runtime has run out of memory, give host textures back sooner
+        // and step over the world-load pool trap. The upscaler is the documented workaround for
+        // 16 GB Macs that otherwise stop on the FSR4 size check.
+        let memorySaver = memoryGB <= 24
+        if memorySaver {
+            setIfUnset("VICTORY_STEP_OVER", "pool")
+            if memoryGB <= 16 { setIfUnset("VICTORY_UPSCALER", "6") }
+        }
+
+        return Performance(memoryGB: memoryGB, profile: profile, console: console, host: host,
+                           gpuBudgetMB: gpuBudget, memorySaver: memorySaver, mode: mode)
+    }
+
+    /// VIctory's own D3D12/DXGI host needs these Wine DLLs; without them the default D3DMetal
+    /// path is the GPU path and no extra switch is set.
+    private static func supportsMetalHost(wine: URL, fileManager: FileManager) -> Bool {
+        let dlls = wine.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("lib/wine/x86_64-windows")
+        return ["winemetal.dll", "victorymsc.dll"]
+            .allSatisfy { fileManager.fileExists(atPath: dlls.appendingPathComponent($0).path) }
+    }
+
     private static func resolveProfile(_ requested: String?, root: URL, memory: UInt64?,
                                        fileManager: FileManager) throws -> String {
         let profile: String
@@ -691,7 +817,7 @@ public enum VictoryPlay {
         }
         let file = root.appendingPathComponent("tools/macos/sets/\(profile).txt")
         guard fileManager.fileExists(atPath: file.path) else {
-            throw Failure("No such VIctory profile",
+            throw Failure("No such VX profile",
                           "VICTORY_SET=\(profile) has no tools/macos/sets/\(profile).txt. The sets are: "
                           + supportedProfiles.joined(separator: ", ") + ".")
         }

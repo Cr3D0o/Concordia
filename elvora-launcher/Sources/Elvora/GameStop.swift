@@ -30,7 +30,7 @@ extension AppModel {
         // The native start must not outlive the launcher. Cancelling the run terminates
         // `xbox-start`; cancelling the task only stops the wait.
         cancelArcaneInspection()
-        return [closeGameOnQuit(), leaveTogetherOnQuit().map { QuitWait.bounded($0) }].compactMap { $0 }
+        return [stopVXOnQuit(), closeGameOnQuit(), leaveTogetherOnQuit().map { QuitWait.bounded($0) }].compactMap { $0 }
     }
 
     /// The launcher is quitting: the game playing is asked to close exactly as Close Game does,

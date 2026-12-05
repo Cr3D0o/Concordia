@@ -2,15 +2,16 @@ import ElvoraCore
 import AppKit
 import SwiftUI
 
-/// Settings → Engine: ARCANE, the native Rust engine, is the only engine. Its row reports the
-/// version built into this copy of the launcher; the toolkit row reports the relinker the unlock
-/// path needs. There is no engine picker or download: ARCANE is built in, and the toolkit is found
-/// in the bundle, `CONCORDIA_TOOLKIT`, or a toolkit an older launcher saved.
+/// Settings → Engine: ARCANE is the native Rust engine for PlayStation titles; VX is the Xbox
+/// runtime identity that drives the separate GPL VIctory process. ARCANE's row reports the version
+/// built into this copy of the launcher; VX reports its external-runtime boundary; the toolkit row
+/// reports the relinker the unlock path needs. There is no engine picker or download.
 extension AppModel {
     // MARK: Choosing
 
-    /// ARCANE is the only engine offered; an install unlocked with another engine keeps
-    /// resolving to it, so its rebuilds and saves still find the engine that made them.
+    /// The unlock engine is ARCANE; an install unlocked with another engine keeps resolving to it,
+    /// so its rebuilds and saves still find the engine that made them. VX is not an unlock engine:
+    /// it is the separate Xbox execution path.
     func engineChoice(for game: Game) -> EngineChoice {
         EngineChoice.resolve(game: settings(for: game).engine, default: preferences.engine)
     }
@@ -62,12 +63,15 @@ extension AppModel {
 
     // MARK: Rows
 
-    /// Settings → Engine: ARCANE is the only engine. Its row reports the version built into this
-    /// copy of the launcher; the toolkit row reports the relinker the unlock path needs, which is
-    /// a separate download in a source build, so the screen says when it is missing.
+    /// Settings → Engine: ARCANE owns PlayStation and VX owns Xbox. The toolkit row reports the
+    /// relinker the PlayStation path needs; VX's row names its separate GPL VIctory process.
     func engineRows() -> [PanelRow] {
-        var rows = [PanelRow(id: "engineArcane", title: "ARCANE", detail: TE.text(.engineArcaneDetail), symbol: "gearshape.2",
-                             kind: .info(ArcaneEngine.version ?? "—"))]
+        var rows = [
+            PanelRow(id: "engineArcane", title: ConsoleEngine.arcane.name, detail: TE.text(.engineArcaneDetail),
+                     symbol: "gearshape.2", kind: .info(ArcaneEngine.version ?? "—")),
+            PanelRow(id: "engineVX", title: ConsoleEngine.vx.name, detail: TE.text(.engineVXDetail),
+                     symbol: "xbox.logo", kind: .info("VIctory · external GPL process"), wraps: true),
+        ]
         if let graphics = arcaneGraphics {
             let detail: String
             if graphics.available {

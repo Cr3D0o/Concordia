@@ -134,7 +134,20 @@ elvora operations list --json
 elvora install status <operation-id> --json
 ```
 
-Game execution is the existing ARCANE path owned by `AppModel`. The CLI asks the running GUI to launch an installed PS5 title and reports the request and any observed starting/running state. `--background` returns after the GUI accepts the request without reading an observed state; launch is asynchronous either way. Xbox titles are read-only; Elvora has no Xbox execution path. ARCANE is early-stage: a request accepted by the GUI is not a promise of a completed boot or a playable game.
+Game execution is owned by `AppModel`: PlayStation titles use the ARCANE identity and existing relinker/MoltenVK play path. Xbox titles use VX through the GUI's Play action, which starts the separate GPL VIctory process. `game launch` is the PlayStation launch request; it deliberately does not map an Xbox title onto the PS5 path. The CLI asks the running GUI to launch and reports the request and any observed starting/running state. `--background` returns after the GUI accepts the request without reading an observed state; launch is asynchronous either way. ARCANE is early-stage: a request accepted by the GUI is not a promise of a completed boot or a playable game.
+
+Performance evidence is inspectable without inventing numbers:
+
+```sh
+elvora performance list --json
+elvora performance compare checkout-default 16gb --json
+elvora performance import ~/run.json --yes
+```
+
+`performance import` copies a `PerformanceRun` JSON document into Application Support; the run's
+own `source` and `provenance` fields are preserved. A comparison stays inconclusive unless both
+profiles have three runs, 120 samples per run after warm-up, matching fingerprints, `realGTAVI`
+sources and non-partial provenance.
 
 The legacy `elvora-tool remote` pretend launches remain a simulation. They are reachable through `elvora test simulation` or the compatibility command `elvora-tool remote`; both print a simulation warning, and they are never reported as a game launch.
 

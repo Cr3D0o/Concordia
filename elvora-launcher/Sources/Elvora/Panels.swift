@@ -198,10 +198,66 @@ extension AppModel {
             body = "…"
         }
         var rows: [PanelRow] = []
+        let anyRuntimeLive = xboxVX?.isLive == true
         if let game = selectedGame {
+            let victory = xboxVX?.gameID == game.id ? xboxVX : nil
             let arcane = xboxArcane?.gameID == game.id ? xboxArcane : nil
+            if let victory, victory.isLive {
+                let detail = [victory.status, victory.performance, victory.output]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
+                let title: String
+                switch victory.phase {
+                case .starting: title = T.text(.xboxPlayStarting)
+                case .stopping: title = T.text(.xboxPlayStopping)
+                default: title = T.text(.xboxPlayRunning)
+                }
+                rows.append(PanelRow(id: "xbox-vx-status", title: title,
+                                     detail: detail, symbol: "play.fill", kind: .info(""),
+                                     wraps: true, monospaced: true))
+                if victory.phase != .stopping {
+                    rows.append(PanelRow(id: "xbox-vx-stop", title: T.text(.xboxPlayStop),
+                                         detail: T.text(.xboxPlayStopDetail), symbol: "stop.fill",
+                                         kind: .action(destructive: true) { [weak self] in
+                                             self?.stopVX(game)
+                                         }))
+                }
+                if let log = victory.log {
+                    rows.append(PanelRow(id: "xbox-vx-log", title: T.text(.xboxPlayOpenLog),
+                                         detail: log.path, symbol: "doc.text",
+                                         kind: .action(destructive: false) { NSWorkspace.shared.open(log) }))
+                }
+            } else if arcane?.isInspecting != true {
+                rows.append(PanelRow(id: "xbox-vx", title: T.text(.xboxPlayVX),
+                                     detail: T.text(.xboxPlayVXDetail), symbol: "play.fill",
+                                     kind: .action(destructive: false) { [weak self] in
+                                         self?.playViaVX(game)
+                                     }))
+                if xboxVXReadinessGameID == game.id, let readiness = xboxVXReadiness {
+                    rows.append(PanelRow(id: "xbox-vx-readiness", title: T.text(.xboxPlayReadiness),
+                                         detail: readiness.isReady ? T.text(.xboxPlayReadinessReady) : readiness.summary,
+                                         symbol: readiness.isReady ? "checkmark.seal" : "exclamationmark.triangle",
+                                         kind: .info(""), wraps: true))
+                }
+                if let victory {
+                    let detail = [victory.status, victory.performance, victory.output]
+                        .compactMap { $0 }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "\n\n")
+                    rows.append(PanelRow(id: "xbox-vx-status",
+                                         title: victory.phase == .failed ? T.text(.xboxPlayFailed) : T.text(.xboxPlayStopped),
+                                         detail: detail, symbol: victory.phase == .failed ? "exclamationmark.triangle" : "stop.circle",
+                                         kind: .info(""), wraps: true, monospaced: true))
+                    if let log = victory.log {
+                        rows.append(PanelRow(id: "xbox-vx-log", title: T.text(.xboxPlayOpenLog),
+                                             detail: log.path, symbol: "doc.text",
+                                             kind: .action(destructive: false) { NSWorkspace.shared.open(log) }))
+                    }
+                }
+            }
             let failure = xboxPlayFailureGameID == game.id ? (xboxPlayFailure.map { "\n\n" + $0 } ?? "") : ""
-            if arcane?.isInspecting == true {
+            if !anyRuntimeLive, arcane?.isInspecting == true {
                 rows.append(PanelRow(id: "xbox-arcane-status", title: T.text(.xboxArcaneStages),
                                      detail: T.text(.xboxArcaneChecking), symbol: "hourglass",
                                      kind: .info(""), wraps: true, monospaced: true))
@@ -209,7 +265,8 @@ extension AppModel {
                                      symbol: "stop.fill", kind: .action(destructive: false) { [weak self] in
                                          self?.cancelArcane(game)
                                      }))
-            } else {
+            } else if !anyRuntimeLive {
+                // The native diagnostic and Retry would run a second preflight during play.
                 rows.append(PanelRow(id: "xbox-arcane", title: T.text(.xboxCheckArcane),
                                      detail: T.text(.xboxCheckArcaneDetail) + failure,
                                      symbol: "terminal", kind: .action(destructive: false) { [weak self] in
@@ -231,7 +288,7 @@ extension AppModel {
                              symbol: report.isReading ? "hourglass" : (report.failure == nil ? "xbox.logo" : "exclamationmark.triangle"),
                              kind: .info(""), wraps: true, monospaced: true))
         // Retry stays above Copy while the report arrives, so the focus does not jump.
-        if let game = selectedGame {
+        if let game = selectedGame, !anyRuntimeLive {
             rows.append(PanelRow(id: "xbox-retry", title: T.text(.retry), symbol: "arrow.clockwise",
                                  kind: .action(destructive: false) { [weak self] in self?.readXboxReport(game) }))
         }
@@ -530,6 +587,7 @@ extension AppModel {
             PanelCategory(id: "power", title: TPow.text(.title), symbol: "battery.75percent", rows: powerRows(), group: groupSystem),
             PanelCategory(id: "shortcuts", title: TH.text(.shortcuts), symbol: "command", rows: shortcutRows(), group: groupSystem),
             PanelCategory(id: "engine", title: TE.text(.engineTitle), symbol: "gearshape.2", rows: engineRows(), group: groupSystem),
+            PanelCategory(id: "performance", title: "Performance lab", symbol: "chart.xyaxis.line", rows: performanceRows(), group: groupSystem),
             PanelCategory(id: "astrix", title: "ASTRIX Vision", symbol: "sparkles", rows: astrixVisionRows(), group: groupSystem),
             PanelCategory(id: "advanced", title: T.text(.advanced), symbol: "wrench.and.screwdriver", rows: advanced, group: groupSystem),
             PanelCategory(id: "about", title: T.text(.about), symbol: "info.circle", rows: about),
@@ -541,6 +599,14 @@ extension AppModel {
         let settings = settings(for: game)
         // The game playing can be broadcast from here (BroadcastPanel.swift).
         var rows: [PanelRow] = broadcastGameRows(game)
+        if game.xbox != nil {
+            rows.append(PanelRow(id: "xboxRuntime", title: T.text(.xboxRuntimePanel),
+                                 detail: T.text(.xboxRuntimePanelDetail), symbol: "xbox.logo",
+                                 kind: .action(destructive: false) { [weak self] in
+                                     if self?.xboxVX?.isLive == true { self?.openXboxRuntime(game) }
+                                     else { self?.openXboxReport(game) }
+                                 }))
+        }
         let choices = resolutionChoices(for: game)
         if !choices.isEmpty {
             let options = [T.text(.resolutionDefault)] + choices

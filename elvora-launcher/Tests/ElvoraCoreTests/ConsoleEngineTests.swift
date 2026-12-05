@@ -1,0 +1,24 @@
+import ElvoraCore
+import XCTest
+
+final class ConsoleEngineTests: XCTestCase {
+    func testPlayStationDumpsBelongToArcane() {
+        XCTAssertEqual(ConsoleEngine.forExecutable(.elf), .arcane)
+        XCTAssertEqual(ConsoleEngine.forExecutable(.container), .arcane)
+        XCTAssertEqual(ConsoleEngine.forExecutable(.unreadable), .arcane)
+    }
+
+    func testXboxImagesBelongToVX() {
+        XCTAssertEqual(ConsoleEngine.forExecutable(.xbox), .vx)
+    }
+
+    func testTheNamesAreTheAbbreviationStyleUsedByTheOtherSystems() {
+        XCTAssertEqual(ConsoleEngine.arcane.name, "ARCANE")
+        XCTAssertEqual(ConsoleEngine.vx.name, "VX")
+        XCTAssertEqual(ConsoleEngine.arcane.platform, "PlayStation")
+        XCTAssertEqual(ConsoleEngine.vx.platform, "Xbox")
+        XCTAssertEqual(Set(ConsoleEngine.allCases.map(\.name)), Set(["ARCANE", "VX"]))
+        XCTAssertEqual(ConsoleEngine.vx.expansion, "Victory eXecution")
+        XCTAssertEqual(ConsoleEngine.arcane.expansion, "Advanced Runtime for Compatibility And Native Execution")
+    }
+}

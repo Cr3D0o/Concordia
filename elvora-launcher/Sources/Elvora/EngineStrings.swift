@@ -11,7 +11,7 @@ enum TE {
 
     enum Key: String, CaseIterable {
         case engineUpstreamNotOnMac, engineUpstreamNotOnMacDetail
-        case engineArcaneDetail
+        case engineArcaneDetail, engineVXDetail
         case engineTitle, engineDefault, engineDefaultDetail, engineBuiltIn, engineCustomName, engineFollow
         case engineGameDetail, engineUnlockedWith, engineNotUnlocked, engineSwitch
         case engineDownloadedSection, engineAvailableSection, engineCustomSection

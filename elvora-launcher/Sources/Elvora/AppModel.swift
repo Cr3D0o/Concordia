@@ -218,6 +218,23 @@ struct XboxArcaneState: Equatable {
     var isInspecting: Bool
 }
 
+/// One run of VX on an Xbox title: starting, playing, stopping, or the last report after it
+/// ended. The runtime itself is the separate GPL VIctory program.
+struct XboxVXState: Equatable {
+    enum Phase: Equatable {
+        case starting, running, stopping, stopped, failed
+    }
+
+    let gameID: String
+    var phase: Phase
+    var status: String
+    var output: String?
+    var performance: String?
+    var log: URL?
+
+    var isLive: Bool { phase == .starting || phase == .running || phase == .stopping }
+}
+
 /// What the detached preflight came back with; an error's words cross the actor boundary, not the error.
 private enum XboxPreflightOutcome: Sendable {
     case report(String)
@@ -228,6 +245,12 @@ private enum XboxPreflightOutcome: Sendable {
 private enum XboxArcaneOutcome: Sendable {
     case report(ArcanePlay.Report)
     case failure(String)
+}
+
+/// A prepared ARCANE runtime session or the words of its failure, crossing back to the main actor.
+private enum XboxVXOutcome: Sendable {
+    case started(VXPlay.Session)
+    case failed(String)
 }
 
 enum HomeFocus: Equatable {
@@ -632,6 +655,19 @@ final class AppModel: ObservableObject {
     @Published var xboxArcane: XboxArcaneState?
     private var xboxArcaneTask: Task<Void, Never>?
     private var xboxArcaneRun: ArcanePlay.Run?
+    /// VX's run of the selected Xbox title.
+    @Published var xboxVX: XboxVXState?
+    /// The runtime prerequisites for that title, read when its panel opens.
+    @Published var xboxVXReadiness: VXPlay.Readiness?
+    var xboxVXReadinessGameID: String?
+    private var xboxVXSession: VXPlay.Session?
+    private var xboxVXTask: Task<Void, Never>?
+    private var xboxVXStatusTask: Task<Void, Never>?
+    private var xboxVXStopTask: Task<Void, Never>?
+    /// The host-only VX capture for the live run; nil when no launch has produced one.
+    var vxCapture: PerformanceCapture?
+    var vxCaptureStarted: Date?
+    var vxCaptureSampling = false
     /// Settings → Steam (SteamPanel.swift).
     @Published var steam = SteamState()
     /// How this launch came from Steam (set before the app starts, from the arguments).
@@ -2586,7 +2622,14 @@ final class AppModel: ObservableObject {
         // The rebuild of a copy that is still there failed: try again, or play it as it is.
         case .failed where installedRecords[game.id] != nil: open(.updateChoice)
         case .locked, .failed: unlock(game)
-        case .xbox: playViaArcane(game)
+        case .xbox:
+            // Play starts VX. A second press while it is live opens its panel,
+            // where Stop and the runtime's own log are.
+            if let victory = xboxVX, victory.gameID == game.id, victory.isLive {
+                openXboxRuntime(game)
+            } else {
+                playViaVX(game)
+            }
         case .installing where isPreparing(game): promotePreparation(game)
         // An unlock asked for stops without being lost: Pause, then Resume (the small Cancel
         // button beside it drops it); while it is being cancelled, nothing to press.
@@ -4048,12 +4091,242 @@ final class AppModel: ObservableObject {
         Sounds.shared.play(.select)
     }
 
-    // MARK: Xbox preflight
+    // MARK: Xbox play and preflight
+
+    /// Starts an Xbox title on VX: the user's separate VIctory
+    /// checkout under Wine, with Metal doing the GPU work. It stages only a flat symlink view when
+    /// the dump is nested, keeps one run at a time, and reads the runtime's own log.
+    func playViaVX(_ game: Game) {
+        guard let image = game.xbox else {
+            xboxPlayFailure = T.text(.xboxVXNoExecutable)
+            xboxPlayFailureGameID = game.id
+            show(T.text(.xboxPlayFailed), symbol: "exclamationmark.triangle.fill")
+            openXboxReport(game)
+            return
+        }
+        // The native diagnostic maps an Xbox image; running both would fight over the title
+        // and its Wine prefix, even when they are different titles.
+        if xboxArcane?.isInspecting == true {
+            show(T.text(.xboxVXDiagnosticRunning), symbol: "exclamationmark.triangle.fill")
+            return
+        }
+        if let current = xboxVX, current.isLive {
+            if current.gameID == game.id { openXboxRuntime(game) }
+            else { show(T.text(.xboxVXAlreadyRunning), symbol: "exclamationmark.triangle.fill") }
+            return
+        }
+        guard xboxVXSession == nil, xboxVXStopTask == nil else {
+            show(T.text(.xboxVXStillStopping), symbol: "exclamationmark.triangle.fill")
+            return
+        }
+
+        let id = game.id
+        let executable = image.path
+        // One heavy title job at a time: a report scan must not compete with the runtime's CPU.
+        xboxReportTask?.cancel()
+        xboxReportRun?.cancel()
+        xboxReportTask = nil
+        xboxReportRun = nil
+        xboxVXTask?.cancel()
+        xboxVXStatusTask?.cancel()
+        xboxVX = XboxVXState(gameID: id, phase: .starting,
+                                       status: T.text(.xboxPlayStarting), output: nil,
+                                       performance: nil, log: nil)
+        xboxVXTask = Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) { () -> XboxVXOutcome in
+                do {
+                    let staged = try VXPlay.needsStaging(for: executable)
+                        ? VXPlay.stageGameFiles(for: executable)
+                        : executable
+                    let readiness = VXPlay.readiness(executable: staged)
+                    guard readiness.isReady else { return .failed(readiness.summary) }
+                    let plan = try VXPlay.plan(executable: staged)
+                    return .started(try VXPlay.start(plan))
+                } catch {
+                    return .failed((error as? VXPlay.Failure)?.message ?? error.localizedDescription)
+                }
+            }.value
+            guard let self else {
+                if case .started(let session) = outcome {
+                    await Task.detached(priority: .userInitiated) {
+                        _ = VXPlay.stop(session, timeout: 2)
+                    }.value
+                }
+                return
+            }
+            guard !Task.isCancelled, self.xboxVX?.gameID == id else {
+                if case .started(let session) = outcome {
+                    let stopped = await Task.detached(priority: .userInitiated) {
+                        VXPlay.stop(session, timeout: 2)
+                    }.value
+                    // If the forced stop could not reap the process, keep the handle so Stop can
+                    // try again instead of dropping the only reference to a live Wine tree.
+                    if !stopped.exited, self.xboxVX?.gameID == id {
+                        self.xboxVXSession = session
+                        self.xboxVX?.phase = .running
+                        self.xboxVX?.status = T.text(.xboxVXStillStopping)
+                    }
+                }
+                return
+            }
+            self.xboxVXTask = nil
+            switch outcome {
+            case .started(let session):
+                self.xboxVXSession = session
+                self.startVXCapture(game: game, session: session)
+                self.xboxVX = XboxVXState(gameID: id, phase: .running,
+                                                    status: T.text(.xboxPlayRunning), output: nil,
+                                                    performance: session.plan.performance.summary,
+                                                    log: session.plan.log)
+                self.show(T.text(.xboxPlayRunning), symbol: "play.fill")
+                self.pollVX(id: id, session: session)
+            case .failed(let message):
+                self.xboxVX = XboxVXState(gameID: id, phase: .failed, status: message,
+                                                    output: nil, performance: nil, log: nil)
+                self.show(T.text(.xboxPlayFailed), symbol: "exclamationmark.triangle.fill")
+                self.openXboxReport(game)
+            }
+        }
+    }
+
+    /// Reads the runtime's log while the title is live and settles the panel when the script ends.
+    private func pollVX(id: String, session: VXPlay.Session) {
+        xboxVXStatusTask?.cancel()
+        xboxVXStatusTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, self.xboxVXSession?.plan.runToken == session.plan.runToken else { return }
+                let status = await Task.detached(priority: .utility) { VXPlay.status(for: session) }.value
+                guard self.xboxVXSession?.plan.runToken == session.plan.runToken else { return }
+                self.sampleVXCapture(processIdentifier: session.process.processIdentifier)
+                self.xboxVX?.status = status.summary
+                self.xboxVX?.output = status.tail.suffix(12).joined(separator: "\n")
+                if !session.process.isRunning {
+                    self.finishVX(id: id, status: status)
+                    return
+                }
+            }
+        }
+    }
+
+    /// Removes the live session but keeps its last report visible, so the panel does not go blank.
+    private func finishVX(id: String, status: VXPlay.Status) {
+        guard xboxVX?.gameID == id else { return }
+        finishVXCapture()
+        xboxVXSession = nil
+        xboxVXTask = nil
+        xboxVXStatusTask = nil
+        xboxVX?.phase = .stopped
+        xboxVX?.status = status.titleExit.map { T.format(.xboxVXTitleExited, $0) }
+            ?? T.text(.xboxPlayStopped)
+        let output = status.tail.suffix(12).joined(separator: "\n")
+        if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { xboxVX?.output = output }
+    }
+
+    /// Stops the runtime: a start still being prepared is cancelled, a live run is asked through
+    /// its quit file and only then through `wineserver -k`.
+    func stopVX(_ game: Game) {
+        guard xboxVX?.gameID == game.id, xboxVX?.phase != .stopping else { return }
+        if xboxVX?.phase == .starting {
+            // Keep the task until it settles so a quit right after Stop still waits for it.
+            let task = xboxVXTask
+            task?.cancel()
+            xboxVX?.phase = .stopping
+            xboxVX?.status = T.text(.xboxPlayStopping)
+            let id = game.id
+            // The detached start cannot be cancelled once it is inside VXPlay.start; the
+            // outer task stops any session it produces. Wait for that before saying stopped.
+            Task { [weak self] in
+                _ = await task?.value
+                guard let self, self.xboxVX?.gameID == id else { return }
+                self.xboxVXTask = nil
+                // The cancelled start keeps its session only when the forced stop failed; leave
+                // that run live so Stop can retry instead of hiding a Wine tree.
+                guard self.xboxVXSession == nil else { return }
+                self.xboxVX?.phase = .stopped
+                self.xboxVX?.status = T.text(.xboxPlayStopped)
+                self.show(T.text(.xboxPlayStopped), symbol: "stop.circle")
+            }
+            return
+        }
+        guard let session = xboxVXSession, xboxVXStopTask == nil else { return }
+        xboxVX?.phase = .stopping
+        xboxVX?.status = T.text(.xboxPlayStopping)
+        let id = game.id
+        let token = session.plan.runToken
+        let stopTask = Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                VXPlay.stop(session, timeout: 20)
+            }.value
+            guard let self, self.xboxVX?.gameID == id else { return }
+            self.xboxVXStopTask = nil
+            // A newer run may have started while the old stop was finishing: never finish it.
+            guard self.xboxVXSession?.plan.runToken == token else { return }
+            if outcome.exited {
+                self.finishVX(id: id, status: VXPlay.status(for: session))
+                self.show(T.text(.xboxPlayStopped), symbol: "stop.circle")
+            } else {
+                self.xboxVX?.phase = .running
+                self.xboxVX?.status = T.text(.xboxVXStillStopping)
+            }
+        }
+        xboxVXStopTask = stopTask
+    }
+
+    /// Reads the runtime's prerequisites for the panel without launching it.
+    func refreshVXReadiness(_ game: Game) {
+        guard let image = game.xbox else { return }
+        let id = game.id
+        xboxVXReadinessGameID = id
+        xboxVXReadiness = nil
+        Task { [weak self] in
+            let readiness = await Task.detached(priority: .utility) {
+                VXPlay.readiness(executable: image.path)
+            }.value
+            guard let self, self.xboxVXReadinessGameID == id else { return }
+            self.xboxVXReadiness = readiness
+        }
+    }
+
+    /// Stops a live runtime as part of quitting; nil when there is nothing to stop. A run still
+    /// starting is waited for, so the detached start cannot create Wine after the launcher quits.
+    func stopVXOnQuit() -> Task<Void, Never>? {
+        finishVXCapture()
+        xboxVXStatusTask?.cancel()
+        xboxVXStatusTask = nil
+        if let stopping = xboxVXStopTask {
+            return Task { @MainActor in _ = await stopping.value }
+        }
+        if let session = xboxVXSession {
+            xboxVXTask?.cancel()
+            xboxVXTask = nil
+            let token = session.plan.runToken
+            return Task { @MainActor [weak self] in
+                _ = await Task.detached(priority: .userInitiated) {
+                    VXPlay.stop(session, timeout: 5)
+                }.value
+                if self?.xboxVXSession?.plan.runToken == token {
+                    self?.xboxVXSession = nil
+                }
+            }
+        }
+        guard let task = xboxVXTask else { return nil }
+        xboxVXTask = nil
+        task.cancel()
+        return Task { @MainActor in
+            // The outer task waits for the detached start, then stops the session it made.
+            _ = await task.value
+        }
+    }
 
     /// Starts an Xbox title with the bundled ARCANE engine for a bounded guest-instruction budget.
     /// This executes the real entry and TLS path, reports the exact stop, and never claims a frame.
-    /// It stages no game file and never falls back to VIctory.
+    /// It stages no game file and never falls back to the separate VX runtime.
     func playViaArcane(_ game: Game) {
+        if xboxVX?.isLive == true {
+            show(T.text(.xboxVXStopFirst), symbol: "exclamationmark.triangle.fill")
+            return
+        }
         guard let image = game.xbox else {
             xboxPlayFailure = "The image has no readable executable for ARCANE to inspect."
             xboxPlayFailureGameID = game.id
@@ -4149,12 +4422,26 @@ final class AppModel: ObservableObject {
     /// Opens an Xbox title's panel and runs the preflight built into the app on it.
     func openXboxReport(_ game: Game) {
         xboxReport = XboxReportState(gameID: game.id)
+        refreshVXReadiness(game)
         open(.xboxReport)
         readXboxReport(game)
     }
 
+    /// Opens the panel while the runtime is live without running the bundled preflight on a title
+    /// that is already using the CPU and GPU.
+    func openXboxRuntime(_ game: Game) {
+        xboxReport = XboxReportState(gameID: game.id, text: T.text(.xboxVXPreflightSkipped))
+        refreshVXReadiness(game)
+        open(.xboxReport)
+    }
+
     /// Reads the title with `xbox-compat`, off the main thread; a second run stops the first.
     func readXboxReport(_ game: Game) {
+        // A report scan must not run while any Xbox title is playing, even another title.
+        if xboxVX?.isLive == true {
+            xboxReport = XboxReportState(gameID: game.id, text: T.text(.xboxVXPreflightSkipped))
+            return
+        }
         xboxReportTask?.cancel()
         xboxReportRun?.cancel()
         xboxReport = XboxReportState(gameID: game.id)

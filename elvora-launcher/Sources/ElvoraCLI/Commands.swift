@@ -32,6 +32,12 @@ func dispatch(context: inout Context) throws -> CLIOutcome {
         return try gameStop(context: context)
     case "game test":
         return try gameTest(context: context)
+    case "performance list":
+        return performanceList(context: context)
+    case "performance compare":
+        return try performanceCompare(context: context)
+    case "performance import":
+        return try performanceImport(context: context)
     case "game test-runtime":
         throw CLIError.unsupported("Runtime verification is not available: ARCANE does not expose a reliable game-start milestone for this build. Use `game test`, then `game launch` and observe `game status`.")
     case "library add-directory":
@@ -166,6 +172,9 @@ func commandOutputSchema(_ name: String) -> [String: Any] {
     case "game launch": keys = ["game_id", "title_id", "launch_method", "engine", "operation_id", "launch_state", "observed_state", "background", "started_at", "pid", "progress", "note"]
     case "game stop": keys = ["game_id", "pid", "stop"]
     case "game test": keys = ["game", "ready", "checks", "note"]
+    case "performance list": keys = ["runs", "count", "detailed"]
+    case "performance compare": keys = ["before_profile", "after_profile", "before_runs", "after_runs", "verdict", "claimable", "reasons", "frame_time_delta_percent", "fps_delta_percent"]
+    case "performance import": keys = ["run_id", "profile", "source", "samples", "schema_version"]
     case "library add-directory": keys = ["added", "folders"]
     case "library remove-directory": keys = ["removed", "folders", "files_deleted", "would_remove"]
     case "library scan", "library refresh": keys = ["games", "discovered", "installed", "duplicates", "incomplete", "folders", "duration_ms", "games_detail"]
@@ -248,7 +257,7 @@ func capabilities(context: Context) -> CLIOutcome {
         "commands": specs,
         "global_options": CLICommandSpec.globalOptions.map { ["name": $0.name, "takes_value": $0.takesValue, "description": $0.description] },
         "application": ["name": "Elvora", "bundle_identifier": ElvoraPreferences.bundleIdentifier, "gui_required_for": ["game launch", "game stop", "processes", "controller", "game test-runtime"]],
-        "notes": ["run is not reported as running until Elvora observes a process", "simulation is available only as `test simulation` through elvora-tool remote", "Xbox titles are read-only and cannot be launched"],
+        "notes": ["run is not reported as running until Elvora observes a process", "simulation is available only as `test simulation` through elvora-tool remote", "Xbox titles can be launched through the Elvora GUI's VX path; `game launch` is the PlayStation path"],
     ]
     if context.options.has("json") { return CLIOutcome(data: data, human: "") }
     var text = "Elvora CLI \(ElvoraCLI.version), schema \(ElvoraCLI.schemaVersion)\n\n"
@@ -445,7 +454,7 @@ func gameTest(context: Context) throws -> CLIOutcome {
     check("executable", FileManager.default.isReadableFile(atPath: folder.appendingPathComponent("eboot.bin").path), "eboot.bin", critical: true)
     check("metadata", FileManager.default.fileExists(atPath: folder.appendingPathComponent("sce_sys/param.json").path), "sce_sys/param.json")
     check("executable_format", game.executable != .unreadable, executableName(game.executable), critical: true)
-    check("platform_runtime", game.executable != .xbox, game.executable == .xbox ? "Xbox titles are inspect-only in this build" : "PS5", critical: game.executable == .xbox)
+    check("platform_runtime", true, game.executable == .xbox ? "Xbox play is the GUI's VX path" : "PS5")
     let state = installState(of: game, root: root)
     check("installation", state.installed && !state.outdated, state.state, critical: true)
     let toolkit = Toolkit.locate()

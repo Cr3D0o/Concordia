@@ -101,12 +101,73 @@ final class DesktopParityTests: XCTestCase {
         XCTAssertEqual(try row(model.togetherRows(), "privacy-public-profile").detail, TChat.text(.publicProfileHint))
     }
 
-    func testSettingsOffersArcaneAsTheOnlyEngine() throws {
+    func testSettingsNamesArcaneForPlayStationAndVXForXbox() throws {
         let engine = try rows(try LauncherFixture.model(), "engine")
-        XCTAssertEqual(engine.map(\.id), ["engineArcane", "engineToolkit"])
+        XCTAssertEqual(engine.map(\.id), ["engineArcane", "engineVX", "engineToolkit"])
         XCTAssertEqual(try row(engine, "engineArcane").title, "ARCANE")
-        XCTAssertEqual(try row(engine, "engineArcane").detail, "The native Rust engine.")
+        XCTAssertEqual(try row(engine, "engineArcane").detail, TE.text(.engineArcaneDetail))
+        XCTAssertEqual(try row(engine, "engineVX").title, "VX")
+        XCTAssertEqual(try row(engine, "engineVX").detail, TE.text(.engineVXDetail))
         XCTAssertEqual(try row(engine, "engineToolkit").title, "Toolkit")
+    }
+
+    func testThePerformanceLabShowsNoMeasuredRunAndNamesBothEngines() throws {
+        let model = try LauncherFixture.model()
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Elvora-performance-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let rows = model.performanceRows(store: PerformanceStore(folder: folder))
+        XCTAssertEqual(rows.map(\.id), ["performance-section", "performance-real", "performance-arcane",
+                                        "performance-vx", "performance-models", "performance-gates",
+                                        "performance-protocol"])
+        XCTAssertTrue(try XCTUnwrap(rows[1].detail).contains("None recorded"))
+        XCTAssertTrue(rows[2].title.contains("ARCANE"))
+        XCTAssertTrue(rows[3].title.contains("VX"))
+        XCTAssertTrue(try XCTUnwrap(rows[5].detail).contains("50 techniques"))
+    }
+
+    func testThePerformanceLabShowsAPartialVXHostCapture() throws {
+        let model = try LauncherFixture.model()
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Elvora-performance-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = PerformanceStore(folder: folder)
+        let provenance = PerformanceProvenance(captureID: "token", engine: .vx, method: "vx-process-tree-ps",
+                                                sampleIntervalSeconds: 2, frameMetricsAvailable: false)
+        var capture = PerformanceCapture(fingerprint: PerformanceFingerprint(
+            engine: .vx, titleID: "XBOX", gameBuild: "1.0", scene: "live-launch", input: "launcher",
+            machine: "Mac14,2", os: "macOS 14"), profile: "checkout-default",
+            source: .realOther, provenance: provenance)
+        capture.record(atSeconds: 10, cpuPercent: 50, residentMB: 2_000)
+        try store.save(capture.makeRun(warmupSeconds: 5, notes: "host only"))
+        let rows = model.performanceRows(store: store)
+        XCTAssertTrue(try XCTUnwrap(rows[1].detail).contains("partial VX host capture"))
+        XCTAssertTrue(try XCTUnwrap(rows[5].detail).contains("50 techniques"))
+    }
+
+    func testThePerformanceLabShowsAThreeRunComparisonWhenEvidenceExists() throws {
+        let model = try LauncherFixture.model()
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Elvora-performance-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = PerformanceStore(folder: folder)
+        let fingerprint = PerformanceFingerprint(engine: .vx, titleID: "PPSA00001", gameBuild: "1.0",
+                                                 scene: "same", input: "menu", machine: "Mac14,2", os: "macOS 14")
+        let provenance = PerformanceProvenance(captureID: "fixture", engine: .vx, method: "fixture",
+                                                sampleIntervalSeconds: 1, frameMetricsAvailable: true)
+        for profile in ["checkout-default", "16gb"] {
+            for _ in 0..<3 {
+                let frame = profile == "checkout-default" ? 20.0 : 18.0
+                let samples = Array(repeating: PerformanceSample(frameTimeMS: frame), count: 120)
+                try store.save(PerformanceRun(fingerprint: fingerprint, profile: profile,
+                                             source: .realGTAVI, samples: samples, provenance: provenance))
+            }
+        }
+        let rows = model.performanceRows(store: store)
+        let comparison = try row(rows, "performance-comparison")
+        XCTAssertTrue(try XCTUnwrap(comparison.detail).contains("baseline"))
+        guard case .info(let verdict) = comparison.kind else { return XCTFail("not an evidence verdict") }
+        XCTAssertEqual(verdict, "improvement")
     }
 
     func testTheEngineScreenShowsALegacyToolkitAsInUse() throws {
@@ -131,13 +192,14 @@ final class DesktopParityTests: XCTestCase {
         model.selected = 0
         model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
         let rows = model.xboxReportRows()
-        XCTAssertEqual(rows.map(\.id), ["xbox-arcane", "xbox-report", "xbox-retry", "xbox-copy"])
-        XCTAssertEqual(rows.first?.title, T.text(.xboxCheckArcane))
-        XCTAssertEqual(rows[1].title, T.text(.xboxTitle))
-        XCTAssertTrue(try XCTUnwrap(rows[1].detail).hasPrefix(T.text(.xboxNotSupported)))
+        XCTAssertEqual(rows.map(\.id), ["xbox-vx", "xbox-arcane", "xbox-report", "xbox-retry", "xbox-copy"])
+        XCTAssertEqual(rows[0].title, T.text(.xboxPlayVX))
+        XCTAssertEqual(rows[1].title, T.text(.xboxCheckArcane))
+        XCTAssertEqual(rows[2].title, T.text(.xboxTitle))
+        XCTAssertTrue(try XCTUnwrap(rows[2].detail).hasPrefix(T.text(.xboxNotSupported)))
         guard case .action = rows[0].kind else { return XCTFail("Play is an action") }
-        guard case .action = rows[2].kind else { return XCTFail("Retry is an action") }
-        guard case .action = rows[3].kind else { return XCTFail("Copy is an action") }
+        guard case .action = rows[3].kind else { return XCTFail("Retry is an action") }
+        guard case .action = rows[4].kind else { return XCTFail("Copy is an action") }
     }
 
     func testTheXboxPanelShowsTheArcaneBlocker() throws {
@@ -150,14 +212,44 @@ final class DesktopParityTests: XCTestCase {
                                            output: "F ENTRY: BLOCKED — unresolved=507\nH GFX: BLOCKED — no device\nJ RENDER: BLOCKED",
                                            isInspecting: false)
         let rows = model.xboxReportRows()
-        XCTAssertEqual(rows.map(\.id), ["xbox-arcane", "xbox-arcane-status", "xbox-arcane-recheck",
-                                        "xbox-report", "xbox-retry", "xbox-copy"])
-        XCTAssertEqual(rows[0].title, T.text(.xboxCheckArcane))
-        XCTAssertEqual(rows[1].title, T.text(.xboxArcaneStages))
-        XCTAssertTrue(try XCTUnwrap(rows[1].detail).contains("F ENTRY: BLOCKED"))
-        XCTAssertTrue(try XCTUnwrap(rows[1].detail).contains("J RENDER: BLOCKED"))
+        XCTAssertEqual(rows.map(\.id), ["xbox-vx", "xbox-arcane", "xbox-arcane-status",
+                                        "xbox-arcane-recheck", "xbox-report", "xbox-retry", "xbox-copy"])
+        XCTAssertEqual(rows[0].title, T.text(.xboxPlayVX))
+        XCTAssertEqual(rows[1].title, T.text(.xboxCheckArcane))
+        XCTAssertEqual(rows[2].title, T.text(.xboxArcaneStages))
+        XCTAssertTrue(try XCTUnwrap(rows[2].detail).contains("F ENTRY: BLOCKED"))
+        XCTAssertTrue(try XCTUnwrap(rows[2].detail).contains("J RENDER: BLOCKED"))
         guard case .action = rows[0].kind else { return XCTFail("Play is an action") }
-        guard case .action = rows[2].kind else { return XCTFail("Recheck is an action") }
+        guard case .action = rows[3].kind else { return XCTFail("Recheck is an action") }
+    }
+
+    func testAnotherTitlesRuntimeAlsoSkipsThePreflightAndItsRows() throws {
+        let model = try LauncherFixture.model()
+        let game = try XCTUnwrap(model.games.first)
+        model.selected = 0
+        model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
+        model.xboxVX = XboxVXState(gameID: "another-title", phase: .running,
+                                             status: "running", output: nil,
+                                             performance: nil, log: nil)
+        model.readXboxReport(game)
+        XCTAssertEqual(model.xboxReport?.text, T.text(.xboxVXPreflightSkipped))
+        let rows = model.xboxReportRows()
+        XCTAssertFalse(rows.contains { $0.id == "xbox-retry" }, "no preflight for another title")
+        XCTAssertFalse(rows.contains { $0.id == "xbox-arcane" }, "no native start while a title runs")
+    }
+
+    func testTheXboxPanelHidesDeadActionsWhileTheRuntimeStops() throws {
+        let model = try LauncherFixture.model()
+        let game = try XCTUnwrap(model.games.first)
+        model.selected = 0
+        model.xboxReport = XboxReportState(gameID: game.id, text: "the report")
+        model.xboxVX = XboxVXState(gameID: game.id, phase: .stopping,
+                                             status: T.text(.xboxPlayStopping), output: nil,
+                                             performance: nil, log: nil)
+        let rows = model.xboxReportRows()
+        XCTAssertFalse(rows.contains { $0.id == "xbox-vx-stop" }, "Stop cannot run while stopping")
+        XCTAssertFalse(rows.contains { $0.id == "xbox-arcane" }, "the native diagnostic waits")
+        XCTAssertFalse(rows.contains { $0.id == "xbox-retry" }, "no preflight while the runtime is live")
     }
 
     func testTheXboxPanelShowsOnlyTheArcaneStatusWhileInspecting() throws {

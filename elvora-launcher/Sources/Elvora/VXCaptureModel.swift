@@ -1,0 +1,61 @@
+import ElvoraCore
+import Foundation
+
+/// The only Elvora-owned performance capture in this build. VX runs a shell, Wine and the title,
+/// so the launcher can measure that process tree's CPU and resident memory without patching the
+/// GPL runtime. It deliberately records `realOther` and `frameMetricsAvailable: false`: host work
+/// is evidence, but it is not a real GTA VI frame or an FPS claim.
+extension AppModel {
+    func startVXCapture(game: Game, session: VXPlay.Session) {
+        let engine = PerformanceEngine.vx
+        let profile = session.plan.performance.mode == .checkout
+            ? "checkout-default" : session.plan.profile
+        let fingerprint = PerformanceFingerprint(
+            engine: engine,
+            titleID: game.titleID,
+            gameBuild: game.version,
+            scene: "live-launch",
+            input: "launcher",
+            machine: ProcessInfo.processInfo.hostName,
+            os: ProcessInfo.processInfo.operatingSystemVersionString)
+        let provenance = PerformanceProvenance(
+            captureID: session.plan.runToken,
+            engine: engine,
+            method: "vx-process-tree-ps",
+            launcherVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            sampleIntervalSeconds: 2,
+            frameMetricsAvailable: false)
+        try? PerformanceLaunchLedger().record(captureID: session.plan.runToken, engine: engine)
+        vxCapture = PerformanceCapture(fingerprint: fingerprint, profile: profile,
+                                       source: .realOther, provenance: provenance)
+        vxCaptureStarted = Date()
+        vxCaptureSampling = false
+    }
+
+    func sampleVXCapture(processIdentifier: Int32) {
+        guard vxCapture != nil, !vxCaptureSampling else { return }
+        vxCaptureSampling = true
+        Task { [weak self] in
+            let sample = await Task.detached(priority: .utility) {
+                PerformanceProcessTree.sample(rootPID: processIdentifier)
+            }.value
+            guard let self else { return }
+            self.vxCaptureSampling = false
+            guard let sample, var capture = self.vxCapture, let start = self.vxCaptureStarted else { return }
+            capture.record(atSeconds: Date().timeIntervalSince(start),
+                           cpuPercent: sample.cpuPercent, residentMB: sample.residentMB)
+            self.vxCapture = capture
+        }
+    }
+
+    func finishVXCapture() {
+        guard let capture = vxCapture else { return }
+        vxCapture = nil
+        vxCaptureStarted = nil
+        vxCaptureSampling = false
+        guard !capture.samples.isEmpty else { return }
+        let run = capture.makeRun(warmupSeconds: 5,
+                                  notes: "VX host-process capture; no frame metrics; not a GTA VI FPS claim.")
+        try? PerformanceStore().save(run)
+    }
+}

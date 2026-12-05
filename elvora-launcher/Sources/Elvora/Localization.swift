@@ -94,7 +94,7 @@ enum T {
         case togetherErrorBadRequest, togetherErrorSignedOut, togetherErrorForbidden, togetherErrorNotFound, togetherErrorConflict, togetherErrorFull, togetherErrorTooLarge, togetherErrorInternal, togetherErrorOther
         case welcome, chooseTheme, chooseThemeSubtitle, chooseFolder, chooseFolderSubtitle
         case pickFolder, changeFolder, gamesFound, noGamesFound, continueAction, back, start, skip
-        case games, library, settings, settingsSearch, settingsSearchNone, play, unlock, unlocking, cancel, queued, update, retry, options
+        case games, library, settings, settingsSearch, settingsSearchNone, play, playArcane, unlock, unlocking, cancel, queued, update, retry, options
         case locked, ready, updateAvailable, failed, starting, startingText, running
         case stepUnwrap, stepRelink, stepCopy, stepBundle, stepFinish
         case titleID, version, size, status, folder
@@ -119,6 +119,8 @@ enum T {
         case unlockLeftOutEncrypted, unlockLeftOutNotRelinked
         case unreadableDump
         case xboxTitle, xboxNotSupported, xboxCheckArcane, xboxCheckArcaneDetail, xboxArcaneChecking, xboxArcaneCancel, xboxArcaneCancelled, xboxArcaneBlocked, xboxArcaneReady, xboxArcaneFailed, xboxArcaneStages, xboxArcaneRecheck, xboxArcaneRecheckDetail
+        case xboxPlayVX, xboxPlayVXDetail, xboxPlayStarting, xboxPlayRunning, xboxPlayStop, xboxPlayStopDetail, xboxPlayStopping, xboxPlayStopped, xboxPlayFailed, xboxPlayReadiness, xboxPlayReadinessReady, xboxPlayOpenLog
+        case xboxVXNoExecutable, xboxVXDiagnosticRunning, xboxVXAlreadyRunning, xboxVXStillStopping, xboxVXStopFirst, xboxVXPreflightSkipped, xboxVXTitleExited, xboxRuntimePanel, xboxRuntimePanelDetail
         case togetherIntro, togetherIntroDetail, togetherEmail, togetherSendCode, togetherWithWebsite, togetherWithWebsiteDetail, togetherCodeSent, togetherCode, togetherSignIn, togetherOtherEmail, togetherTypeCode, togetherOpenWebsite, togetherWelcome, togetherSignOut, togetherOnline, togetherConnected, togetherConnecting, togetherSignedOutElsewhere, togetherEmailInvalid, togetherCodeWrong, togetherCodeExpired, togetherCodeLocked, togetherTooMany, togetherUnreachable
         case togetherWithPhone, togetherWithPhoneDetail, togetherOnPhone, togetherPhoneDeclined, togetherPhoneSignedIn
         case profileTitle, profileMine, profileMineDetail, profileGames, profileHours, profileTrophies, profilePoints, profileGamesTitle, profileRecentTrophies, profilePrivate, profileFriendsOnly, profileDetailsPrivate, profileFailed, profileNoGames, profileNoTrophies, profileLoading, profileHoursMinutes, profileHoursOnly, profileMinutes, profileLastPlayed, profileYou, profileFriend

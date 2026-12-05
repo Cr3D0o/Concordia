@@ -1,0 +1,123 @@
+# Performance lab: ARCANE and VX
+
+Elvora has two engine identities:
+
+- **ARCANE** owns PlayStation titles. The current PlayStation play path is the existing
+  relinker/MoltenVK bundle; ARCANE's native renderer has no command-list/presenter frame yet.
+- **VX** (Victory eXecution) owns Xbox titles. VX is Elvora's abbreviation for its Xbox runtime
+  identity; it drives the user's separate **VIctory** GPL process under Wine and Metal. No VIctory
+  code is linked into `Elvora.app`.
+
+The performance work is measurement-first. A launch flag, a model or a short menu sample is not a
+performance result. The only claim this build makes is that the measurement and model layer
+exists; **no FPS, frame-time, memory, CPU or GPU improvement is claimed** until a comparable real
+GTA VI A/B run is recorded.
+
+## What is implemented
+
+`Sources/ElvoraCore/PerformanceLab.swift` contains:
+
+- `PerformanceRun` (schema version 1), `PerformanceSample`, `PerformanceFingerprint` and
+  `PerformanceSummary` with p50/p95/p99 frame time, mean FPS, 1% low, CPU/GPU time, memory/swap,
+  cache hit rate, allocations/deallocations, pool reuse, duplicate data, async-load wait, generated
+  frames, drops and scene cuts. Every sample has a seconds-since-start offset so warm-up can be
+  excluded by the model rather than by hand.
+- `PerformanceStore`, versioned JSON under Application Support (never in a game dump or `.Elvora`),
+  with `importRun(from:)` for a JSON run produced by an external sampler. The store does not read
+  the file again after the copy.
+- `PerformanceLaunchLedger`, which writes the launch token before a runtime starts; an imported
+  run carrying that VX capture method is accepted only when its token is in this local ledger.
+- `PerformanceLab.compare`, which takes three runs per side. It refuses a verdict for synthetic
+  data, a changed build/scene/input/machine, mixed profiles, fewer than three runs, a run with
+  fewer than 120 samples after warm-up, or the same profile on both sides.
+- `AmdahlModel`, `CostModel`, `ComplexityModel`, `WorkloadModel`, `DependencyGraph`,
+  `FramePacingModel`, `MemoryBudgetModel`, `CacheModel` and `VisibilityModel`.
+- A 50-entry `PerformanceTechnique` catalogue, with a category and evidence gate for every item
+  in the brief.
+
+`Settings → Performance lab` reads the local store and shows the honest state: recorded runs (or
+none), ARCANE's native frame path is diagnostic-only, and VX's profile effect is unmeasured.
+`elvora performance list`, `performance compare` and `performance import` expose the same evidence
+from the CLI; import copies a JSON run produced by an external sampler without changing its source.
+
+VX also records a small **partial host capture** for each launch: once every two seconds it sums
+the CPU% and resident memory of the shell/Wine/title process tree under the launch PID. It is
+stored as `source = realOther`, `frameMetricsAvailable = false`, with the launch token as its
+provenance. It is useful for spotting CPU or memory pressure, but it cannot produce an FPS claim
+and is never compared as GTA VI frame data. The capture is skipped when no samples were taken.
+
+## Technique coverage
+
+The catalogue is exhaustive by enumeration and test: every brief item has one case, one category
+and one gate. That does not mean every gated technique has an engine implementation. "Model" means
+a pure, tested mathematical model exists.
+"Sample field" means the value is part of the measurement schema. "Gated" means the technique
+changes a running engine/renderer and is not claimed until a real frame path and real GTA VI
+baseline exist.
+
+| Category | Techniques | Current gate |
+| --- | --- | --- |
+| Mathematics | `amdahl`, `costModelling`, `complexity`, `workloadModelling`, `dependencyGraph` | Amdahl, cost, complexity, workload and dependency models |
+| CPU / JIT | `instructionScheduling`, `registerAllocation`, `controlFlow`, `jitCost`, `translationVersusExecution`, `adaptiveOptimisation`, `corePartitioning`, `parallelAlgorithms`, `syncOverhead` | Gated; Amdahl, cost and dependency models are available, not an engine scheduler |
+| GPU / graphics | `shaderDependencies`, `shaderInstructions`, `gpuScheduling`, `cpuToGPU`, `metalCompute`, `gpuOpticalFlow`, `motionEstimation`, `frameInterpolation` | Gated; no title shader/frame path |
+| Frame generation | `opticalFlow`, `motionVectors`, `temporalInterpolation`, `motionConsistency`, `sceneCut`, `framePacing`, `latency` | Frame pacing/latency model; generation is host-side ASTRIX Vision only |
+| Memory / resources | `memoryBudget`, `cacheEfficiency`, `allocation`, `pooling`, `duplicateData`, `diskReads`, `streamingComplexity`, `predictiveResources` | Budget/cache models; allocation, pool-reuse, duplicate and async-wait counters in the schema |
+| World / streaming | `frustumCulling`, `occlusionCulling`, `lod`, `visibilityStreaming`, `asyncLoading`, `visibilityPriority` | Priority model; renderer work gated |
+| Measurement | `cpuGpuProfiling`, `executionTime`, `memorySwap`, `shaderTranslation`, `cacheHitRate`, `benchmark`, `beforeAfter` | Schema and comparison gate; real GTA VI run required |
+
+## Mathematical checks
+
+- **Amdahl:** `speedup(width) = 1 / (s + (1-s)/width)`, with `s` clamped to 0…1; maximum speedup is
+  `1/s`. A model can identify a ceiling, not prove a game improvement.
+- **Cost:** per-run saving is `baseline - optimised`; break-even is
+  `oneTimeCost / perRunSaving`. A JIT or shader translation with no positive saving has no
+  break-even.
+- **Dependency graph:** topological order, critical path and maximum ready width. A cycle is a
+  hard error rather than a silently wrong schedule.
+- **Frame pacing:** p99, jitter, a two-frame conservative latency estimate and a stability bound of
+  p99 ≤ 1.5 × mean.
+- **Memory:** `available = physical - reserved - GPU budget`; a working set either fits or it does
+  not.
+- **Cache:** effective latency from measured hit/miss rates.
+- **Visibility:** a bounded priority from visibility, distance and screen area; it is a policy
+  model, not a renderer implementation.
+
+## Real GTA VI protocol
+
+1. Use the same title build, stage path, machine, macOS version, scene and input fingerprint.
+2. VX now starts on its checkout-default profile: it leaves the checkout's environment untouched
+   and records `checkout default` in its summary. The candidate is opt-in with
+   `VX_PERFORMANCE_MODE=optimised`. The profile string is deliberately outside the fingerprint.
+3. Warm up, then record at least 120 comparable samples per run; three runs per side is the
+   minimum for a report.
+4. Record CPU/GPU time, memory/swap, disk reads, shader-compile time and frame-pacing fields. Mark
+   external-process or runtime-reported values as such; do not present them as launcher-measured
+   GPU time.
+5. Run `PerformanceLab.compare`. A verdict is `inconclusive` if the fingerprints differ, any run
+   is not `realGTAVI`, provenance is missing or partial, either side has fewer than three runs, a
+   run has fewer than 120 samples after warm-up, the profiles are mixed within a side, or both
+   sides use the same profile.
+6. Never call a menu, loading screen or host-side ASTRIX frame a gameplay result.
+
+ARCANE's current PlayStation path cannot satisfy this protocol: it has no frame/presenter path, so
+its renderer/JIT/culling/streaming entries remain gated. The native `xbox-start` diagnostic is an
+instruction-budget probe, not a VX performance run.
+
+## Current evidence
+
+| Item | Evidence |
+| --- | --- |
+| ARCANE native Xbox diagnostic | Bounded instruction budget and exact stop; no frame |
+| VX external runtime | Real Account Picker frame on 2026-12-04 under VIctory/Wine; not produced by this profile |
+| VX checkout default | What VX now launches unless `VX_PERFORMANCE_MODE=optimised` is explicit; no A/B measured |
+| VX candidate profile | Opt-in launch configuration only; no A/B measured |
+| ASTRIX Vision | Host-side post-capture frame generation; menu/loading measurements only |
+| Real GTA VI gameplay A/B | **None** |
+
+Focused checks on 2026-12-05: `PerformanceLabTests` 17/17, `VXPlayTests` 28/28,
+`ConsoleEngineTests` 3/3, `ElvoraTests` 246 with 8 skipped and 0 failures, `CLITests` 19/19.
+The full `swift test` run still has one unrelated `UnrealPakTests` fixture failure; it is not part of
+this work and is not hidden by the focused results.
+
+The 8 GB M3 used for the earlier VX check is below the memory range VIctory's testers document.
+That makes it a setup/readiness machine, not a source of credible FPS claims.
