@@ -134,8 +134,8 @@ Frame lines without a positive frame time are counted separately and never enter
 
 `xbox-start` now prints the same `astrix:` metrics line as `xbox-load`, so a bounded start's cost
 is measured rather than inferred. That formatter divides instructions by the measured
-load + install + TLS + execute phases (it starts after Metal initialisation and stack allocation,
-so it is not the command's wall time); the execute-only rate is derived from the same line's
+load + install + TLS + execute phases (Metal initialisation and the guest stack allocation are
+outside that sum, so it is not the command's wall time); the execute-only rate is derived from the same line's
 `execute_ms` and is listed separately so the two are not confused. Three runs of the committed
 baseline, on the real title:
 
