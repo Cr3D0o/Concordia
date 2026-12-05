@@ -1,3 +1,4 @@
+import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
 import XCTest
@@ -61,6 +62,17 @@ final class TogetherE2EEClientTests: TogetherSignedInCase {
         FakeTogether.requests = []
         try await client.prepareE2EE(mac, userId: alice, name: "Utku's Mac")
         XCTAssertEqual(FakeTogether.requests.map { $0.0.httpMethod! }, ["GET"], "the same keys are there: nothing to register")
+
+        // A device registered by an older build signed over the tag this protocol does not use:
+        // its signature no longer verifies, so this launch registers its own copy in its place.
+        registered?["sig"] = try Curve25519.Signing.PrivateKey(rawRepresentation: mac.signSeed)
+            .signature(for: Data("Concordia-E2EE-v1/device\n\(alice)\n".utf8) + mac.boxKey).base64EncodedString()
+        FakeTogether.requests = []
+        try await client.prepareE2EE(mac, userId: alice, name: "Utku's Mac")
+        XCTAssertEqual(FakeTogether.requests.map { $0.0.httpMethod! }, ["GET", "PUT"], "a signature over the old tag no longer verifies: registered anew")
+        let replaced = try XCTUnwrap(body())
+        XCTAssertTrue(E.verify(E.Device(id: mac.deviceId, signKey: replaced["signKey"] as! String, boxKey: replaced["boxKey"] as! String, sig: replaced["sig"] as! String), for: alice), "the registered copy verifies")
+
         FakeTogether.requests = []
         try await client.prepareE2EE(try secrets("alicePhone"), userId: alice, name: "Utku's Mac")
         XCTAssertEqual(FakeTogether.requests.map { $0.0.httpMethod! }, ["GET", "PUT"], "other keys: registered anew")

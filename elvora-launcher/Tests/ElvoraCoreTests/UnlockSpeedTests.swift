@@ -42,6 +42,17 @@ final class UnlockSpeedTests: XCTestCase {
         ((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n").count
     }
 
+    /// Whether `condition` comes to hold within `timeout`: the Rust helper applies a background
+    /// change on its own next read of stdin, a moment after the launcher writes the command.
+    func eventually(_ timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return condition()
+    }
+
     func installer(_ game: Game, _ toolkit: Toolkit, steps: Locked<[Installer.Step]>? = nil) -> Installer {
         Installer(game: game, toolkit: toolkit, progress: { step, _ in steps?.withLock { $0.append(step) } }, log: { _ in })
     }
@@ -154,12 +165,12 @@ final class UnlockSpeedTests: XCTestCase {
             pid = (try? String(contentsOf: marker, encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
         }
         XCTAssertGreaterThan(pid, 0)
-        XCTAssertTrue(Installer.isBackground(pid), "a background unlock's relinker runs in the background band")
+        XCTAssertTrue(eventually { Installer.isBackground(pid) }, "a background unlock's relinker runs in the background band")
         unlock.pause()
         Thread.sleep(forTimeInterval: 1.6)
         XCTAssertEqual(self.runs(runs), 0, "stopped: its sleep could not finish")
         unlock.background = false
-        XCTAssertFalse(Installer.isBackground(pid), "promoted: full speed")
+        XCTAssertTrue(eventually { !Installer.isBackground(pid) }, "promoted: full speed")
         unlock.resume()
         wait(for: [done], timeout: 10)
         if case .failure(let error) = result.value { XCTFail("\(error)") }

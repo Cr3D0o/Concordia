@@ -11,7 +11,7 @@ import Foundation
 public enum TogetherE2EE {
     public static let version = 1
     // The protocol's historical tag: the shared vectors and other clients use it byte for byte.
-    static let tag = "Concordia-E2EE-v1"
+    static let tag = "AnyTogether-E2EE-v1"
 
     /// Why something could not be read: the same codes as packages/e2ee.
     public enum Failure: Error, Equatable, Sendable {

@@ -292,5 +292,12 @@ final class RelinkInputsTests: XCTestCase {
         XCTAssertEqual(Installer.failedModule(failure, source: URL(fileURLWithPath: "/work/source"), modules: ["sce_module/a.prx"]), "sce_module/a.prx")
         XCTAssertNil(Installer.failedModule(failure, source: URL(fileURLWithPath: "/elsewhere"), modules: ["sce_module/a.prx"]))
         XCTAssertEqual(ToolFailed(tool: "relinker", code: 3, lines: ["a", "b"]).localizedDescription, "relinker failed (3): b")
+        // The kernel gives a tool's working directory as /private/var/... while the launcher made
+        // the folder as /var/...: the same folder, so the file is still said relative to it.
+        let privateFailure = ToolFailed(tool: "relinker", code: 2, lines: ["FAIL: bad", "Input: /private\(scratch.path)/eboot.bin"], directory: scratch)
+        XCTAssertEqual(privateFailure.localizedDescription, "relinker failed (2): FAIL: bad\nInput: eboot.bin")
+        let privateModule = ToolFailed(tool: "relinker", code: 2, lines: ["FAIL: bad", "Input: /private\(scratch.path)/sce_module/a.prx"], directory: scratch)
+        XCTAssertEqual(Installer.failedModule(privateModule, source: scratch, modules: ["sce_module/a.prx"]), "sce_module/a.prx",
+                       "a module under /var is recognised as inside its /private/var source")
     }
 }

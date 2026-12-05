@@ -176,6 +176,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
+| [docs/releases/0.7.1.md](docs/releases/0.7.1.md) | 0.7.1 release notes: the restored E2EE wire tag, relinker `Input:` paths relative to the dump, and a green full test suite |
 | [docs/releases/0.7.0.md](docs/releases/0.7.0.md) | 0.7.0 release notes: ARCANE/VX engine identities, VX checkout default and the measurement-first performance lab |
 | [docs/releases/0.6.1.md](docs/releases/0.6.1.md) | 0.6.1 release notes: ARCANE window, UCRT, virtual-memory and interpreter compatibility, and the exact D3D12.X device stop |
 | [docs/releases/0.6.3-part-03-metal-resources.md](docs/releases/0.6.3-part-03-metal-resources.md) | 0.6.3 Part 3 release notes: genuine Metal buffers/textures, resource lifetime and the command-queue boundary |

@@ -199,7 +199,7 @@ pub fn run_job(
                 });
             }
             Some(failure) => {
-                if let Some(module) = failure.failing_module(&job.source, &modules) {
+                if let Some(module) = failure.failing_module(&modules) {
                     let path = job.source.join(&module);
                     let _ = fs::remove_file(&path);
                     modules.retain(|candidate| candidate != &module);
@@ -319,7 +319,7 @@ fn run_once(
     if status.success() {
         return Ok(None);
     }
-    Ok(Some(ToolFailure::parse(status.code(), lines)))
+    Ok(Some(ToolFailure::parse(status.code(), lines, &job.source)))
 }
 
 struct Segment {

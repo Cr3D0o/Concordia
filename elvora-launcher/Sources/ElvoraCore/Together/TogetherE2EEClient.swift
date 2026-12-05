@@ -61,7 +61,12 @@ extension TogetherClient {
     /// end-to-end encryption.
     public func prepareE2EE(_ secrets: TogetherE2EE.DeviceSecrets, userId: String, name: String) async throws {
         let mine = try secrets.publicDevice(for: userId)
-        if let kept = try await e2eeDevice(), kept.id == mine.id, kept.signKey == mine.signKey, kept.boxKey == mine.boxKey, kept.removedAt == nil, kept.name == String(name.prefix(80)) {
+        // The stored signature is checked too: a device registered by 0.7.0 carries one over the
+        // tag that release renamed the protocol to, which no longer verifies, and it would
+        // otherwise never be replaced. Signatures are randomized, so this is a verification, not
+        // a comparison with the one this launch would make.
+        if let kept = try await e2eeDevice(), kept.id == mine.id, kept.signKey == mine.signKey, kept.boxKey == mine.boxKey,
+           TogetherE2EE.verify(kept, for: userId), kept.removedAt == nil, kept.name == String(name.prefix(80)) {
             return
         }
         try await registerE2EEDevice(mine, name: name)

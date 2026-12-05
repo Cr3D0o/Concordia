@@ -118,9 +118,22 @@ public struct ToolFailed: LocalizedError {
     /// `path` relative to `folder` with / separators when it is inside it (links resolved, so
     /// /var and /private/var are one), else as it is.
     static func inside(_ path: String, _ folder: URL) -> String {
+        // /var, /tmp and /etc read as /private/var, /private/tmp and /private/etc. A tool's
+        // working directory comes back from the kernel resolved (/private/var/...), while the
+        // launcher may have made the folder as /var/...; resolvingSymlinksInPath leaves such a
+        // pair alone, so each path is compared as it is and with /private taken off.
+        func bare(_ path: String) -> String { path.hasPrefix("/private/") ? String(path.dropFirst(8)) : path }
+        func variants(_ url: URL) -> [String] {
+            var paths: [String] = []
+            for resolved in [url.standardizedFileURL, url.resolvingSymlinksInPath().standardizedFileURL] {
+                for path in [resolved.path, bare(resolved.path)] where !paths.contains(path) { paths.append(path) }
+            }
+            return paths
+        }
         let file = URL(fileURLWithPath: path, relativeTo: folder).standardizedFileURL
-        for base in [folder.standardizedFileURL.path, folder.resolvingSymlinksInPath().standardizedFileURL.path] {
-            for candidate in [file.path, file.resolvingSymlinksInPath().path] where candidate.hasPrefix(base + "/") {
+        let candidates = variants(file)
+        for base in variants(folder) {
+            for candidate in candidates where candidate.hasPrefix(base + "/") {
                 return String(candidate.dropFirst(base.count + 1))
             }
         }

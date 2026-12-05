@@ -8,10 +8,13 @@ pub struct ToolFailure {
     pub lines: Vec<String>,
     pub reason: Option<String>,
     pub input: Option<String>,
+    /// The source tree the relinker ran in: the `Input:` path is said relative to it, as the
+    /// dump has the file (the work folder it names is gone once the unlock stops).
+    pub source: PathBuf,
 }
 
 impl ToolFailure {
-    pub fn parse(code: Option<i32>, lines: Vec<String>) -> Self {
+    pub fn parse(code: Option<i32>, lines: Vec<String>, source: &Path) -> Self {
         let fail = lines.iter().rposition(|line| line.starts_with("FAIL:"));
         let reason = fail.map(|index| lines[index][5..].trim().to_string());
         let input = fail.and_then(|index| {
@@ -25,14 +28,15 @@ impl ToolFailure {
             lines,
             reason,
             input,
+            source: source.to_path_buf(),
         }
     }
 
     /// The module relative to the source tree the relinker named, when it named one of
     /// `modules`; nil for the executable or a path outside the list.
-    pub fn failing_module(&self, source: &Path, modules: &[String]) -> Option<String> {
+    pub fn failing_module(&self, modules: &[String]) -> Option<String> {
         let input = self.input.as_ref()?;
-        let relative = relative_inside(input, source)?;
+        let relative = relative_inside(input, &self.source)?;
         let wanted = normalize(&relative);
         modules
             .iter()
@@ -56,7 +60,19 @@ impl ToolFailure {
         if tail.is_empty() {
             format!("relinker failed ({code})")
         } else {
-            format!("relinker failed ({code}): {}", tail.join("\n"))
+            let shown: Vec<String> = tail.iter().map(|line| self.shown(line)).collect();
+            format!("relinker failed ({code}): {}", shown.join("\n"))
+        }
+    }
+
+    /// One line of the message: an `Input:` path inside the source tree is said relative to it.
+    fn shown(&self, line: &str) -> String {
+        let Some(path) = line.strip_prefix("Input:") else {
+            return line.to_string();
+        };
+        match relative_inside(path.trim(), &self.source) {
+            Some(relative) => format!("Input: {relative}"),
+            None => line.to_string(),
         }
     }
 }
@@ -102,6 +118,7 @@ fn normalize(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{normalize, ToolFailure};
+    use std::path::Path;
 
     #[test]
     fn the_last_fail_names_the_reason_and_input() {
@@ -114,10 +131,35 @@ mod tests {
                 "FAIL: cannot convert libX".into(),
                 "Input: /games/sce_module/libX.prx".into(),
             ],
+            Path::new("/games"),
         );
         assert_eq!(failure.reason.as_deref(), Some("cannot convert libX"));
         assert_eq!(failure.input.as_deref(), Some("/games/sce_module/libX.prx"));
-        assert!(failure.message().contains("cannot convert libX"));
+        assert_eq!(
+            failure.message(),
+            "relinker failed (1): FAIL: cannot convert libX\nInput: sce_module/libX.prx"
+        );
+    }
+
+    /// The work folder the relinker names is gone once the unlock stops: the message says the
+    /// file as the dump has it, however the relinker printed it (the kernel gives /private/var).
+    #[test]
+    fn the_message_says_an_input_inside_the_source_relative_to_it() {
+        let root = std::env::temp_dir().join("elvora-failure-message-test");
+        let _ = std::fs::create_dir_all(&root);
+        let failure = ToolFailure::parse(
+            Some(2),
+            vec![
+                "FAIL: Unsupported relocation type 0x25".into(),
+                format!("Input: {}/eboot.bin", root.display()),
+            ],
+            &root,
+        );
+        assert_eq!(
+            failure.message(),
+            "relinker failed (2): FAIL: Unsupported relocation type 0x25\nInput: eboot.bin"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -130,13 +172,14 @@ mod tests {
                 "FAIL: cannot convert libX".into(),
                 format!("Input: {}/sce_module/libX.prx", root.display()),
             ],
+            &root,
         );
         let modules = vec![
             "sce_module/libX.prx".to_string(),
             "sce_module/libY.prx".to_string(),
         ];
         assert_eq!(
-            failure.failing_module(&root, &modules).as_deref(),
+            failure.failing_module(&modules).as_deref(),
             Some("sce_module/libX.prx")
         );
         let _ = std::fs::remove_dir_all(root);
@@ -152,8 +195,9 @@ mod tests {
                 "FAIL: bad executable".into(),
                 format!("Input: {}/eboot.bin", root.display()),
             ],
+            &root,
         );
-        assert_eq!(failure.failing_module(&root, &[]), None);
+        assert_eq!(failure.failing_module(&[]), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
