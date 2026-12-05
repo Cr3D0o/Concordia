@@ -948,14 +948,14 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.allocator_resets,
                 status.allocator_release_calls,
                 status.allocator_releases,
-                status.last_command_list_error.as_deref().unwrap_or("none")
+                status.last_allocator_error.as_deref().unwrap_or("none")
             )
         };
         let command_lists = if status.command_lists_created == 0 {
             "; no command list was created".to_owned()
         } else {
             format!(
-                "; command lists created={} live={} open={} closes={} resets={} command_calls={} unsupported_calls={} unsupported_records={} commands_recorded={} dropped_commands={} release_calls={} destroyed={} last_unsupported={} error={}",
+                "; command lists created={} live={} open={} closes={} resets={} command_calls={} unsupported_calls={} unsupported_records={} dropped_commands={} release_calls={} destroyed={} last_unsupported={} error={}",
                 status.command_lists_created,
                 status.command_lists_live,
                 status.open_command_lists,
@@ -964,7 +964,6 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.command_list_calls,
                 status.unsupported_command_calls,
                 status.unsupported_command_records,
-                status.commands_recorded,
                 status.dropped_commands,
                 status.command_list_release_calls,
                 status.command_list_releases,

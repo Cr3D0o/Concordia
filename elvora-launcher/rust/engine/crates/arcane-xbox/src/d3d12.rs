@@ -543,7 +543,12 @@ pub(crate) struct FenceRecord {
 /// One guest-visible `ID3D12CommandAllocator`. The guest object is backed by a bounded guest
 /// heap block; no GPU allocation happens until a command list records a supported command.
 pub(crate) struct AllocatorRecord {
-    pub refs: u32,
+    /// Guest COM references. `Release` only decrements this count, so an invalid over-release
+    /// cannot consume a reference held by a command list.
+    pub external_refs: u32,
+    /// References held by every associated command list, open or closed. The allocator object is
+    /// destroyed only when both this and `external_refs` reach zero.
+    pub list_refs: u32,
     pub list_type: u32,
     /// Command lists that are currently open and hold this allocator. D3D12 requires this to be
     /// zero before `Reset`.
@@ -551,15 +556,12 @@ pub(crate) struct AllocatorRecord {
     pub resets: u64,
 }
 
-/// One recorded guest command-list call. The first observed list does not yet expose a supported
+/// One recorded guest command-list call. The observed list does not yet expose a supported
 /// rendering command, so these are bounded diagnostics until a real command can be lowered to
 /// Metal. No record is treated as GPU execution.
 pub(crate) struct RecordedCommand {
     pub method: String,
     pub arguments: Vec<u64>,
-    /// False for an explicit E_NOTIMPL refusal. Such an attempt is retained for diagnosis but is
-    /// not a supported command and must never make a non-empty list look submittable.
-    pub supported: bool,
 }
 
 /// One guest-visible console command list. Its allocator association is a live guest handle and
@@ -596,13 +598,17 @@ impl ConsoleCommandListDesc {
     }
 
     pub(crate) fn validate(self) -> Result<(), &'static str> {
-        if !matches!(self.list_type, 0..=3) {
-            return Err("command-list type must be DIRECT, BUNDLE, COMPUTE or COPY");
+        if !matches!(self.list_type, 0..=6) {
+            return Err("command-list type is not a published D3D12 type");
         }
         if self.node_mask > 1 {
             return Err("command-list node mask must address node 0 or 1");
         }
         Ok(())
+    }
+
+    pub(crate) fn is_video(self) -> bool {
+        matches!(self.list_type, 4..=6)
     }
 
     pub(crate) fn type_name(self) -> &'static str {
@@ -611,6 +617,9 @@ impl ConsoleCommandListDesc {
             1 => "BUNDLE",
             2 => "COMPUTE",
             3 => "COPY",
+            4 => "VIDEO_DECODE",
+            5 => "VIDEO_PROCESS",
+            6 => "VIDEO_ENCODE",
             _ => "UNKNOWN",
         }
     }
@@ -815,8 +824,8 @@ pub(crate) struct State {
     pub(crate) allocators: HashMap<u64, AllocatorRecord>,
     pub(crate) free_allocator_objects: Vec<u64>,
     pub(crate) allocator_creates: u64,
-    /// Guest `Release` calls that returned success. A release may only decrement the reference
-    /// count, so this is separate from object destruction.
+    /// Guest `Release` calls, including refused over-releases. A release normally only decrements
+    /// the external count, so this is separate from object destruction.
     pub(crate) allocator_release_calls: u64,
     pub(crate) allocator_releases: u64,
     pub(crate) allocator_resets: u64,
@@ -835,6 +844,7 @@ pub(crate) struct State {
     pub(crate) command_list_calls: u64,
     pub(crate) unsupported_command_calls: u64,
     pub(crate) last_unsupported_command: Option<String>,
+    pub(crate) last_allocator_error: Option<String>,
     pub(crate) last_command_list_error: Option<String>,
 }
 
@@ -901,6 +911,7 @@ impl State {
             command_list_calls: 0,
             unsupported_command_calls: 0,
             last_unsupported_command: None,
+            last_allocator_error: None,
             last_command_list_error: None,
         }
     }
@@ -1097,6 +1108,10 @@ impl State {
         self.last_command_list_error = Some(message.into());
     }
 
+    pub(crate) fn note_allocator_error(&mut self, message: impl Into<String>) {
+        self.last_allocator_error = Some(message.into());
+    }
+
     pub(crate) fn status(&self) -> Status {
         Status {
             create_calls: self.create_calls,
@@ -1162,17 +1177,10 @@ impl State {
                 .filter(|record| !record.closed)
                 .count() as u64,
             command_list_calls: self.command_list_calls,
-            commands_recorded: self
-                .command_lists
-                .values()
-                .flat_map(|record| record.commands.iter())
-                .filter(|command| command.supported)
-                .count() as u64,
             unsupported_command_records: self
                 .command_lists
                 .values()
                 .flat_map(|record| record.commands.iter())
-                .filter(|command| !command.supported)
                 .count() as u64,
             dropped_commands: self
                 .command_lists
@@ -1181,6 +1189,7 @@ impl State {
                 .sum(),
             unsupported_command_calls: self.unsupported_command_calls,
             last_unsupported_command: self.last_unsupported_command.clone(),
+            last_allocator_error: self.last_allocator_error.clone(),
             last_command_list_error: self.last_command_list_error.clone(),
         }
     }
@@ -1236,11 +1245,11 @@ pub struct Status {
     pub command_list_resets: u64,
     pub open_command_lists: u64,
     pub command_list_calls: u64,
-    pub commands_recorded: u64,
     pub unsupported_command_records: u64,
     pub dropped_commands: u64,
     pub unsupported_command_calls: u64,
     pub last_unsupported_command: Option<String>,
+    pub last_allocator_error: Option<String>,
     pub last_command_list_error: Option<String>,
 }
 
@@ -1347,6 +1356,16 @@ mod tests {
         assert!(bundle.validate().is_ok());
         assert_eq!(bundle.type_name(), "BUNDLE");
         bytes[0..4].copy_from_slice(&4_u32.to_le_bytes());
+        let video = ConsoleCommandListDesc::parse(&bytes);
+        assert!(video.validate().is_ok());
+        assert!(video.is_video());
+        assert_eq!(video.type_name(), "VIDEO_DECODE");
+        bytes[0..4].copy_from_slice(&6_u32.to_le_bytes());
+        assert_eq!(
+            ConsoleCommandListDesc::parse(&bytes).type_name(),
+            "VIDEO_ENCODE"
+        );
+        bytes[0..4].copy_from_slice(&7_u32.to_le_bytes());
         assert!(ConsoleCommandListDesc::parse(&bytes).validate().is_err());
         bytes[0..4].copy_from_slice(&2_u32.to_le_bytes());
         bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());

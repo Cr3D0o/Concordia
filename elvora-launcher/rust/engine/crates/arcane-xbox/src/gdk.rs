@@ -1008,6 +1008,11 @@ impl Gdk {
         self.d3d12.note_command_list_unsupported(slot);
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn pending_command_list_unsupported_slot(&self) -> Option<usize> {
+        self.d3d12.pending_command_list_unsupported_slot
+    }
+
     /// Sets the process command line returned by `GetCommandLineA`/`GetCommandLineW`. The loader
     /// passes the image path the host actually opened; the buffers are materialised lazily in
     /// guest memory on the first call, so a guest can read and modify them like any other buffer.
@@ -2745,7 +2750,18 @@ impl Gdk {
                 .note("D3D12CreateCommandAllocator", E_POINTER as u32);
             return Ok((E_POINTER, GdkStatus::Success));
         }
+        if matches!(list_type, 4..=6) {
+            self.d3d12.note_allocator_error(format!(
+                "D3D12 command-list type {list_type} is valid but video command allocators are not implemented"
+            ));
+            self.d3d12
+                .note("D3D12CreateCommandAllocator", E_NOTIMPL as u32);
+            return Ok((E_NOTIMPL, GdkStatus::Success));
+        }
         if !matches!(list_type, 0..=3) {
+            self.d3d12.note_allocator_error(format!(
+                "D3D12CreateCommandAllocator received unpublished command-list type {list_type}"
+            ));
             self.d3d12
                 .note("D3D12CreateCommandAllocator", E_INVALIDARG as u32);
             return Ok((E_INVALIDARG, GdkStatus::Success));
@@ -2812,7 +2828,8 @@ impl Gdk {
         self.d3d12.add_allocator(
             storage,
             crate::d3d12::AllocatorRecord {
-                refs: 1,
+                external_refs: 1,
+                list_refs: 0,
                 list_type,
                 open_lists: 0,
                 resets: 0,
@@ -2890,6 +2907,14 @@ impl Gdk {
             self.d3d12.note_command_list_error(message.to_owned());
             self.d3d12.note(method, E_INVALIDARG as u32);
             return Ok((E_INVALIDARG, GdkStatus::Success));
+        }
+        if desc.is_video() {
+            self.d3d12.note_command_list_error(format!(
+                "{} command lists are valid but video command recording is not implemented",
+                desc.type_name()
+            ));
+            self.d3d12.note(method, E_NOTIMPL as u32);
+            return Ok((E_NOTIMPL, GdkStatus::Success));
         }
         if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
             eprintln!(
@@ -2969,7 +2994,7 @@ impl Gdk {
         // The list holds one allocator reference for its lifetime. The allocator's open-list
         // count is the D3D12 Reset guard.
         if let Some(record) = self.d3d12.allocator_mut(allocator) {
-            record.refs = record.refs.saturating_add(1);
+            record.list_refs = record.list_refs.saturating_add(1);
             record.open_lists = record.open_lists.saturating_add(1);
         }
         self.d3d12.add_command_list(
@@ -4487,15 +4512,15 @@ impl Gdk {
                     return Ok((E_POINTER, GdkStatus::Success));
                 }
                 let record = self.d3d12.allocator_mut(this).expect("checked allocator");
-                record.refs = record.refs.saturating_add(1);
+                record.external_refs = record.external_refs.saturating_add(1);
                 self.d3d12.note(function, 0);
                 Ok((0, GdkStatus::Success))
             }
             "D3D12CommandAllocatorAddRef" => {
                 let refs = {
                     let record = self.d3d12.allocator_mut(this).expect("checked allocator");
-                    record.refs = record.refs.saturating_add(1);
-                    record.refs
+                    record.external_refs = record.external_refs.saturating_add(1);
+                    record.external_refs.saturating_add(record.list_refs)
                 };
                 self.d3d12.note(function, 0);
                 Ok((u64::from(refs), GdkStatus::Success))
@@ -4503,34 +4528,39 @@ impl Gdk {
             "D3D12CommandAllocatorRelease" => {
                 self.d3d12.allocator_release_calls =
                     self.d3d12.allocator_release_calls.saturating_add(1);
-                let refs = self.d3d12.allocator(this).expect("checked allocator").refs;
-                if refs > 1 {
-                    self.d3d12
-                        .allocator_mut(this)
-                        .expect("checked allocator")
-                        .refs = refs - 1;
-                    self.d3d12.note(function, 0);
-                    return Ok((u64::from(refs - 1), GdkStatus::Success));
-                }
-                // A valid external reference is above the references held by open lists. If
-                // none remains, this is an over-release; keep the object alive rather than
-                // leaving a list's allocator pointer dangling.
-                let open_lists = self
+                let external_refs = self
                     .d3d12
                     .allocator(this)
                     .expect("checked allocator")
-                    .open_lists;
-                if open_lists != 0 {
-                    self.d3d12.note_command_list_error(format!(
-                        "allocator release refused: {open_lists} command list(s) still hold it"
+                    .external_refs;
+                if external_refs == 0 {
+                    // A COM over-release must not consume a reference held by a list. The object
+                    // stays alive so every stored list handle still resolves.
+                    let list_refs = self
+                        .d3d12
+                        .allocator(this)
+                        .expect("checked allocator")
+                        .list_refs;
+                    self.d3d12.note_allocator_error(format!(
+                        "allocator release refused: no external reference remains; {list_refs} list reference(s) still hold it"
                     ));
                     self.d3d12.note(function, E_FAIL as u32);
                     return Ok((E_FAIL, GdkStatus::Success));
                 }
-                self.d3d12.take_allocator(this).expect("checked allocator");
-                self.d3d12.release();
+                let (external_refs, list_refs) = {
+                    let record = self.d3d12.allocator_mut(this).expect("checked allocator");
+                    record.external_refs = record.external_refs.saturating_sub(1);
+                    (record.external_refs, record.list_refs)
+                };
+                if external_refs == 0 && list_refs == 0 {
+                    self.d3d12.take_allocator(this).expect("checked allocator");
+                    self.d3d12.release();
+                }
                 self.d3d12.note(function, 0);
-                Ok((0, GdkStatus::Success))
+                Ok((
+                    u64::from(external_refs.saturating_add(list_refs)),
+                    GdkStatus::Success,
+                ))
             }
             "D3D12CommandAllocatorSetName" => {
                 // A name is metadata; this runtime does not expose it through another API.
@@ -4569,7 +4599,7 @@ impl Gdk {
                     .expect("checked allocator")
                     .open_lists;
                 if open_lists != 0 {
-                    self.d3d12.note_command_list_error(format!(
+                    self.d3d12.note_allocator_error(format!(
                         "allocator Reset refused: {open_lists} command list(s) are still open"
                     ));
                     self.d3d12.note(function, E_FAIL as u32);
@@ -4608,7 +4638,6 @@ impl Gdk {
                 record.commands.push(crate::d3d12::RecordedCommand {
                     method: function.to_owned(),
                     arguments: recorded,
-                    supported: false,
                 });
             } else {
                 record.dropped_commands = record.dropped_commands.saturating_add(1);
@@ -4702,8 +4731,8 @@ impl Gdk {
                     if was_open {
                         allocator_record.open_lists = allocator_record.open_lists.saturating_sub(1);
                     }
-                    allocator_record.refs = allocator_record.refs.saturating_sub(1);
-                    allocator_record.refs == 0 && allocator_record.open_lists == 0
+                    allocator_record.list_refs = allocator_record.list_refs.saturating_sub(1);
+                    allocator_record.external_refs == 0 && allocator_record.list_refs == 0
                 };
                 if allocator_released {
                     self.d3d12
@@ -4837,13 +4866,13 @@ impl Gdk {
                     .allocator;
                 let old_released = if old_allocator != allocator {
                     let released = if let Some(old) = self.d3d12.allocator_mut(old_allocator) {
-                        old.refs = old.refs.saturating_sub(1);
-                        old.refs == 0 && old.open_lists == 0
+                        old.list_refs = old.list_refs.saturating_sub(1);
+                        old.external_refs == 0 && old.list_refs == 0
                     } else {
                         false
                     };
                     if let Some(new) = self.d3d12.allocator_mut(allocator) {
-                        new.refs = new.refs.saturating_add(1);
+                        new.list_refs = new.list_refs.saturating_add(1);
                     }
                     released
                 } else {
@@ -4887,9 +4916,9 @@ impl Gdk {
                     .closed
                 {
                     self.d3d12.note_command_list_error(format!(
-                        "{function} was called after Close; no command was recorded"
+                        "{method} was called after Close; no command was recorded"
                     ));
-                    self.d3d12.note(function, E_FAIL as u32);
+                    self.d3d12.note(&method, E_FAIL as u32);
                     return Ok((E_FAIL, GdkStatus::Success));
                 }
                 self.record_command_list_call(this, &method, arguments);
@@ -11802,6 +11831,46 @@ mod tests {
             gdk.call(
                 &mut image,
                 "d3d12_xs.dll",
+                "D3D12CommandAllocatorRelease",
+                &[allocator]
+            )
+            .expect("release external allocator reference before a closed list")
+            .value,
+            1,
+            "a closed list still holds its allocator reference"
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CommandAllocatorRelease",
+                &[allocator]
+            )
+            .expect("allocator over-release with a closed list")
+            .value,
+            E_FAIL,
+            "over-release must not destroy an allocator a closed list still holds"
+        );
+        assert!(gdk
+            .d3d12_status()
+            .last_allocator_error
+            .as_deref()
+            .is_some_and(|error| error.contains("no external reference remains")));
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CommandAllocatorAddRef",
+                &[allocator]
+            )
+            .expect("restore allocator reference after over-release")
+            .value,
+            2
+        );
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
                 "D3D12CommandAllocatorReset",
                 &[allocator]
             )
@@ -12209,6 +12278,27 @@ mod tests {
             0
         );
 
+        // Video command-list types are published values but this runtime has no video path.
+        image
+            .write(0x440, &crate::d3d12::ID3D12_COMMAND_ALLOCATOR)
+            .expect("video allocator iid");
+        image
+            .write(0x450, &0xdead_beef_u64.to_le_bytes())
+            .expect("video allocator sentinel");
+        assert_eq!(
+            gdk.call(
+                &mut image,
+                "d3d12_xs.dll",
+                "D3D12CreateCommandAllocator",
+                &[device, 4, 0x440, 0x450]
+            )
+            .expect("video allocator")
+            .value,
+            E_NOTIMPL,
+            "a valid video type is unsupported, not an invalid argument"
+        );
+        assert_eq!(read_u64(&image, 0x450), 0);
+
         // BUNDLE is a valid D3D12 allocator/list type even though no bundle execution path is
         // implemented; creation and lifecycle must not report E_INVALIDARG.
         image
@@ -12277,7 +12367,7 @@ mod tests {
         let status = gdk.d3d12_status();
         assert_eq!(status.allocators_created, 4);
         assert_eq!(status.allocators_live, 0);
-        assert_eq!(status.allocator_release_calls, 5);
+        assert_eq!(status.allocator_release_calls, 7);
         assert_eq!(status.allocator_releases, 4);
         assert_eq!(status.command_lists_created, 5);
         assert_eq!(status.command_lists_live, 0);

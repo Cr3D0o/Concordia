@@ -4640,6 +4640,29 @@ mod tests {
     }
 
     #[test]
+    fn an_unobserved_command_list_slot_is_resolved_from_its_token() {
+        let gdk = Arc::new(Mutex::new(Gdk::new(0x1234_5678, 0x1_0000, 0x4_0000)));
+        let mut handler = GdkImport {
+            module: "d3d12_xs.dll".to_owned(),
+            function: "D3D12CommandListUnsupported".to_owned(),
+            gdk: Arc::clone(&gdk),
+            runtime: None,
+            routes: Arc::new(Vec::<Route>::new()),
+        };
+        let mut state = GuestState::at(0x1000);
+        let mut memory = Bytes(vec![0_u8; 0x10_0000]);
+        let _ =
+            handler.call_with_memory(gdk::d3d12_command_list_token(130), &mut state, &mut memory);
+        assert_eq!(
+            gdk.lock()
+                .expect("gdk")
+                .pending_command_list_unsupported_slot(),
+            Some(130),
+            "dispatch resolves the slot from the token, not the fallback symbol"
+        );
+    }
+
+    #[test]
     fn a_crt_style_worker_wait_is_released_only_by_the_main_thread_signal() {
         use std::sync::mpsc;
 
