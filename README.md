@@ -36,7 +36,7 @@ the separate GPL VIctory process under Wine/Metal and contains no VIctory code.
 | --- | --- | --- |
 | 🖥 | **[Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
 | ⚙️ | **ARCANE · PlayStation**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. The current PlayStation play path still uses the relinker/MoltenVK bundle; ARCANE's native presenter is not wired into it yet. |
-| 🎮 | **VX · Xbox**, external runtime identity | Drives the user's separate VIctory GPL checkout under Wine and Metal, with one-run lifecycle, readiness and logs. It starts with the checkout's own configuration; the candidate launch profile is opt-in and unmeasured. The bundled `arcane xbox-start` path remains as the native diagnostic, not the play path. |
+| 🎮 | **VX · Xbox**, external runtime identity | Drives the user's separate VIctory GPL checkout under Wine and Metal, with one-run lifecycle, readiness and logs. It starts with the checkout's own configuration; the candidate launch profile is opt-in, and its A/B is a present-capped loading scene, not gameplay. The bundled `arcane xbox-start` path remains as the native diagnostic, not the play path. |
 
 Everything in the launcher and ARCANE is native: no Electron and no bundled Windows runtime. VX is
 the exception by design: it starts a separate GPL process, which is why no VIctory code is linked
@@ -176,6 +176,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
+| [docs/releases/0.8.0.md](docs/releases/0.8.0.md) | 0.8.0 release notes: the reproducible VX frame measurement command, ARCANE's measured start throughput and the next-step plan |
 | [docs/releases/0.7.1.md](docs/releases/0.7.1.md) | 0.7.1 release notes: the restored E2EE wire tag, relinker `Input:` paths relative to the dump, and a green full test suite |
 | [docs/releases/0.7.0.md](docs/releases/0.7.0.md) | 0.7.0 release notes: ARCANE/VX engine identities, VX checkout default and the measurement-first performance lab |
 | [docs/releases/0.6.1.md](docs/releases/0.6.1.md) | 0.6.1 release notes: ARCANE window, UCRT, virtual-memory and interpreter compatibility, and the exact D3D12.X device stop |
