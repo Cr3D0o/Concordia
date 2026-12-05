@@ -289,12 +289,12 @@ impl HostCall for GdkImport {
         if gdk::normalize_module(&self.module) == "d3d12_xs"
             && self.function == "D3D12CommandListUnsupported"
         {
-            let slot = token.saturating_sub(gdk::D3D12_COMMAND_LIST_TOKEN_BASE) / 0x10;
+            let slot = gdk::d3d12_command_list_slot(token);
             if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
                 eprintln!("[D3D12] unverified command-list vtable slot {slot} token=0x{token:x}");
             }
             if let Ok(mut gdk) = self.gdk.lock() {
-                gdk.note_command_list_unsupported(usize::try_from(slot).unwrap_or(usize::MAX));
+                gdk.note_command_list_unsupported(slot);
             }
         }
         let count = argument_count(&self.module, &self.function);
@@ -4641,6 +4641,11 @@ mod tests {
 
     #[test]
     fn an_unobserved_command_list_slot_is_resolved_from_its_token() {
+        assert_eq!(
+            gdk::d3d12_command_list_slot(gdk::d3d12_command_list_token(130)),
+            130,
+            "dispatch resolves the slot from the token, not the fallback symbol"
+        );
         let gdk = Arc::new(Mutex::new(Gdk::new(0x1234_5678, 0x1_0000, 0x4_0000)));
         let mut handler = GdkImport {
             module: "d3d12_xs.dll".to_owned(),
@@ -4651,14 +4656,15 @@ mod tests {
         };
         let mut state = GuestState::at(0x1000);
         let mut memory = Bytes(vec![0_u8; 0x10_0000]);
+        gdk.lock().expect("gdk").note_command_list_unsupported(130);
         let _ =
             handler.call_with_memory(gdk::d3d12_command_list_token(130), &mut state, &mut memory);
         assert_eq!(
             gdk.lock()
                 .expect("gdk")
                 .pending_command_list_unsupported_slot(),
-            Some(130),
-            "dispatch resolves the slot from the token, not the fallback symbol"
+            None,
+            "a fallback call with no live list must not leave a stale slot pending"
         );
     }
 

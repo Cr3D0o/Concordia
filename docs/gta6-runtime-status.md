@@ -31,8 +31,9 @@ The implementation enforces the observed lifecycle contract: one recording list 
 allocator over-release, and valid `BUNDLE` allocator/list creation without a bundle execution
 path. External COM references and list-held references are counted separately, so an invalid
 over-release cannot destroy an allocator a closed list still holds. Two allocator `Release` calls
-decrement list-held references (returning 512 and 64 remaining) and destroy nothing before the
-budget ends. Published video types return `E_NOTIMPL`; they are not treated as invalid.
+decrement external COM references and report the remaining total including list-held references
+(512 and 64) and destroy nothing before the budget ends. Published video allocator and
+command-list types return `E_NOTIMPL`; video queue types remain outside this path.
 
 The next unknown calls are device vtable slots **78** and **79**, both refused with `E_NOTIMPL`.
 Public sibling evidence identifies them as the console frame-pacing `SetFrameIntervalX` and

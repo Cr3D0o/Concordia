@@ -553,7 +553,6 @@ pub(crate) struct AllocatorRecord {
     /// Command lists that are currently open and hold this allocator. D3D12 requires this to be
     /// zero before `Reset`.
     pub open_lists: u32,
-    pub resets: u64,
 }
 
 /// One recorded guest command-list call. The observed list does not yet expose a supported
@@ -571,11 +570,8 @@ pub(crate) struct CommandListRecord {
     pub allocator: u64,
     pub list_type: u32,
     pub closed: bool,
-    pub closes: u64,
-    pub resets: u64,
     pub commands: Vec<RecordedCommand>,
     pub dropped_commands: u64,
-    pub last_command: Option<String>,
 }
 
 /// The observed console command-list descriptor is sixteen bytes. The call site proves type at
