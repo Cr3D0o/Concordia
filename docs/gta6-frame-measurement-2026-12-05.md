@@ -114,7 +114,7 @@ The candidate is not a measured frame-time improvement. What it demonstrably doe
 remove the FSR4 config-mismatch line without changing the 30 fps ceiling. It stays opt-in; VX
 still launches on the untouched checkout unless `VX_PERFORMANCE_MODE=optimised` is explicit.
 
-Four to nineteen frames in a present-capped scene are in any case not evidence of a gameplay FPS
+Four to twenty frames in a present-capped scene are in any case not evidence of a gameplay FPS
 gain, and no such claim is made.
 
 ### Reproducing each cut
@@ -135,9 +135,9 @@ Frame lines without a positive frame time are counted separately and never enter
 `xbox-start` now prints the same `astrix:` metrics line as `xbox-load`, so a bounded start's cost
 is measured rather than inferred. That formatter divides instructions by the measured
 load + install + TLS + execute phases (Metal initialisation and the guest stack allocation are
-outside that sum, so it is not the command's wall time); the execute-only rate is derived from the same line's
-`execute_ms` and is listed separately so the two are not confused. Three runs of the committed
-baseline, on the real title:
+outside that sum, so it is not the command's wall time); the execute-only rate is derived from the
+same line's `execute_ms` and is listed separately so the two are not confused. Three runs of the
+committed baseline, on the real title:
 
 | Budget | Execute time | Execute-only rate | `astrix:` printed rate (total time) | Stop |
 | --- | --- | --- | --- | --- |
