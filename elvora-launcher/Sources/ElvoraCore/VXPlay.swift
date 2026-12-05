@@ -88,17 +88,20 @@ public enum VXPlay {
         public var titleExit: String?
         public var tail: [String] = []
 
+        /// `GPU d3d12`, when the runtime named a backend.
+        private var gpuLabel: String { host.map { "GPU \($0)" } ?? "" }
+
         public var summary: String {
             if let titleExit {
-                let host = self.host.map { " GPU \($0)." } ?? ""
-                return "The title exited (\(titleExit)).\(host)"
+                let gpu = gpuLabel.isEmpty ? "" : " \(gpuLabel)."
+                return "The title exited (\(titleExit)).\(gpu)"
             }
             if let build {
                 let console = console.map { " · \($0)" } ?? ""
-                let host = self.host.map { " · GPU \($0)" } ?? ""
+                let gpu = gpuLabel.isEmpty ? "" : " · \(gpuLabel)"
                 let dlls = titleDLLs.isEmpty ? "" : " · \(titleDLLs.count) title DLL(s)"
                 let missing = missingDLLs.isEmpty ? "" : " · missing: \(missingDLLs.joined(separator: ", "))"
-                return "build \(build)\(console)\(host)\(dlls)\(missing)"
+                return "build \(build)\(console)\(gpu)\(dlls)\(missing)"
             }
             if !missingDLLs.isEmpty { return "Missing DLLs: \(missingDLLs.joined(separator: ", "))" }
             return "Starting the VX runtime… (a cold first run can take minutes)"
