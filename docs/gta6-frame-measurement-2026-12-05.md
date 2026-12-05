@@ -127,7 +127,7 @@ elvora performance frames <log> --warmup 0   # every frame the runtime printed
 ```
 
 A log with frame lines but nothing measurable left after the warm-up is refused with its line
-count instead of being reported as a log without frames; `--warmup 0` includes the earlier lines.
+count instead of being reported as a log without frames; `--warmup 0` includes the earlier frames.
 Frame lines without a positive frame time are counted separately and never enter the percentiles.
 
 ## ARCANE measured throughput (no FPS claim)
