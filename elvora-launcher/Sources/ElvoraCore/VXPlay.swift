@@ -89,7 +89,10 @@ public enum VXPlay {
         public var tail: [String] = []
 
         public var summary: String {
-            if let titleExit { return "The title exited (\(titleExit))." }
+            if let titleExit {
+                let host = self.host.map { " GPU \($0)." } ?? ""
+                return "The title exited (\(titleExit)).\(host)"
+            }
             if let build {
                 let console = console.map { " · \($0)" } ?? ""
                 let host = self.host.map { " · GPU \($0)" } ?? ""

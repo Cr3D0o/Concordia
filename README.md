@@ -176,6 +176,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/elvora-xbox-memory.md](docs/elvora-xbox-memory.md) | Xbox-to-Apple-silicon memory plan and runtime boundary |
 | [docs/findings-macos-address-space.md](docs/findings-macos-address-space.md) | Why some titles cannot map their heaps on macOS |
 | [docs/launcher-fixes.md](docs/launcher-fixes.md) | Launcher fixes and their tests |
+| [docs/releases/0.8.2.md](docs/releases/0.8.2.md) | 0.8.2 release notes: the runtime's GPU backend stays visible after exit, and the CPU/GPU split stated precisely |
 | [docs/releases/0.8.1.md](docs/releases/0.8.1.md) | 0.8.1 release notes: Play after the first staging fixed, pre-start failures logged, and the runtime's GPU backend shown in the panel |
 | [docs/releases/0.8.0.md](docs/releases/0.8.0.md) | 0.8.0 release notes: the reproducible VX frame measurement command, ARCANE's measured start throughput and the next-step plan |
 | [docs/releases/0.7.1.md](docs/releases/0.7.1.md) | 0.7.1 release notes: the restored E2EE wire tag, relinker `Input:` paths relative to the dump, and a green full test suite |

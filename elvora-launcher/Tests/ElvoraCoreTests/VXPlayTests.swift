@@ -387,6 +387,7 @@ final class VXPlayTests: XCTestCase {
         XCTAssertEqual(status.missingDLLs, ["audio.dll", "media.dll"])
         XCTAssertEqual(status.titleExit, "3")
         XCTAssertTrue(status.summary.contains("title exited"))
+        XCTAssertTrue(status.summary.contains("GPU d3d12"), status.summary)
         XCTAssertTrue(status.tail.contains { $0.contains("build") })
     }
 
