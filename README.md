@@ -36,7 +36,7 @@ the separate GPL VIctory process under Wine/Metal and contains no VIctory code.
 | --- | --- | --- |
 | 🖥 | **[Launcher](elvora-launcher)** | A SwiftUI launcher with a PS5-style home screen: game library, updates, captures, parties, share play, controllers and settings. |
 | ⚙️ | **ARCANE · PlayStation**, built in | *Advanced Runtime for Compatibility And Native Execution* — a clean-room Rust engine: loader, guest memory, x86-64 interpreter, HLE boundary, filesystem, audio, input and launcher protocol. The current PlayStation play path still uses the relinker/MoltenVK bundle; ARCANE's native presenter is not wired into it yet. |
-| 🎮 | **VX · Xbox**, external runtime identity | Drives the user's separate VIctory GPL checkout under Wine and Metal, with one-run lifecycle, readiness and logs. It starts on the untouched checkout; the candidate launch profile is opt-in and unmeasured. The bundled `arcane xbox-start` path remains as the native diagnostic, not the play path. |
+| 🎮 | **VX · Xbox**, external runtime identity | Drives the user's separate VIctory GPL checkout under Wine and Metal, with one-run lifecycle, readiness and logs. It starts with the checkout's own configuration; the candidate launch profile is opt-in and unmeasured. The bundled `arcane xbox-start` path remains as the native diagnostic, not the play path. |
 
 Everything in the launcher and ARCANE is native: no Electron and no bundled Windows runtime. VX is
 the exception by design: it starts a separate GPL process, which is why no VIctory code is linked
@@ -69,6 +69,12 @@ PlayStation unlock/play path. Performance work is tracked in
 3. Requires **Apple silicon** and **macOS 14 (Sonoma)** or newer.
 
 Releases are ad-hoc signed and ship `SHA256SUMS` plus `SHA256SUMS.sig`; the app is not Developer ID signed or notarized.
+
+VX does not bundle VIctory. To use Xbox titles, set `VICTORY_ROOT` (or `ELVORA_VICTORY_ROOT`) to a
+separate VIctory checkout containing `tools/macos/victory.sh`, run its `./setup.sh`, and launch
+Elvora from Terminal so the app inherits the variable:
+`VICTORY_ROOT="$HOME/VIctory-macOS" /Applications/Elvora.app/Contents/MacOS/Elvora`. Without it,
+Play in VX reports that the runtime is not set up.
 
 ## Build from source
 
