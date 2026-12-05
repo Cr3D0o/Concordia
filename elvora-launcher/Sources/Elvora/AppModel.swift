@@ -4135,12 +4135,9 @@ final class AppModel: ObservableObject {
         xboxVXTask = Task { [weak self] in
             let outcome = await Task.detached(priority: .userInitiated) { () -> XboxVXOutcome in
                 do {
-                    let staged = try VXPlay.needsStaging(for: executable)
-                        ? VXPlay.stageGameFiles(for: executable)
-                        : executable
-                    let readiness = VXPlay.readiness(executable: staged)
-                    guard readiness.isReady else { return .failed(readiness.summary) }
-                    let plan = try VXPlay.plan(executable: staged)
+                    // One owner for stage, readiness and plan: deciding the staging here once
+                    // handed `plan` the nested dump it refuses, before any runtime log existed.
+                    let plan = try VXPlay.preparePlay(executable: executable)
                     return .started(try VXPlay.start(plan))
                 } catch {
                     return .failed((error as? VXPlay.Failure)?.message ?? error.localizedDescription)
@@ -4181,12 +4178,21 @@ final class AppModel: ObservableObject {
                 self.show(T.text(.xboxPlayRunning), symbol: "play.fill")
                 self.pollVX(id: id, session: session)
             case .failed(let message):
+                self.recordVXFailure(message, game: game)
                 self.xboxVX = XboxVXState(gameID: id, phase: .failed, status: message,
                                                     output: nil, performance: nil, log: nil)
                 self.show(T.text(.xboxPlayFailed), symbol: "exclamationmark.triangle.fill")
                 self.openXboxReport(game)
             }
         }
+    }
+
+    /// A VX start failure before the runtime runs leaves no runtime log of its own, so one line
+    /// is kept here for a terminal to read after the panel is gone.
+    private func recordVXFailure(_ message: String, game: Game) {
+        let oneLine = message.replacingOccurrences(of: "\n", with: " | ")
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(game.titleID) \(oneLine)"
+        GameLog.append(line, to: GameLog.folder.appendingPathComponent("Launcher/xbox-play.log"))
     }
 
     /// Reads the runtime's log while the title is live and settles the panel when the script ends.

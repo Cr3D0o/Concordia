@@ -26,6 +26,22 @@ public enum GameLog {
         try? String(contentsOf: unlockFile(titleID: titleID, in: folder), encoding: .utf8)
     }
 
+    /// Appends one line, starting the file again once it passes `limit`, so a failure journal
+    /// cannot grow without end.
+    public static func append(_ line: String, to file: URL, limit: Int64 = 256 << 10) {
+        let parent = file.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        if size(of: file) > limit { try? FileManager.default.removeItem(at: file) }
+        let text = line.hasSuffix("\n") ? line : line + "\n"
+        if let handle = try? FileHandle(forWritingTo: file) {
+            defer { try? handle.close() }
+            try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data(text.utf8))
+        } else {
+            try? Data(text.utf8).write(to: file)
+        }
+    }
+
     /// A log grown past `limit` becomes <name>.previous.log before the next start, so one log
     /// never grows without end; the one before that is dropped.
     @discardableResult

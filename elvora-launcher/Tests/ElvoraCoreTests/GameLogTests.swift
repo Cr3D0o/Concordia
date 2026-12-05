@@ -23,6 +23,15 @@ final class GameLogTests: XCTestCase {
         XCTAssertNil(GameLog.readUnlockLog(titleID: "PPSA99999", in: folder))
     }
 
+    func testAppendKeepsLinesAndStartsAgainPastItsLimit() throws {
+        let file = folder.appendingPathComponent("Launcher/xbox-play.log")
+        GameLog.append("one", to: file)
+        GameLog.append("two\n", to: file)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "one\ntwo\n")
+        GameLog.append("three", to: file, limit: 1)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "three\n")
+    }
+
     func testABigLogIsSetAsideBeforeAStart() throws {
         let log = GameLog.file(titleID: "PPSA01234", in: folder)
         try Data(repeating: 65, count: 2000).write(to: log)

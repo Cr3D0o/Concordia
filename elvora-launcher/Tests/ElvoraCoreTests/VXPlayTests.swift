@@ -223,6 +223,31 @@ final class VXPlayTests: XCTestCase {
         XCTAssertTrue(readiness.isReady, readiness.summary)
     }
 
+    /// The play path has one owner for stage, readiness and plan: planning the nested dump is
+    /// what stopped the second Play, so `preparePlay` must never hand `plan` that path.
+    func testPreparePlayStagesANestedDumpAndReusesItsStage() throws {
+        let flat = game.deletingLastPathComponent().appendingPathComponent("appdata0.rpf")
+        let nested = game.deletingLastPathComponent().appendingPathComponent("Game")
+        try manager.createDirectory(at: nested, withIntermediateDirectories: true)
+        try manager.moveItem(at: flat, to: nested.appendingPathComponent("appdata0.rpf"))
+        XCTAssertNil(VXPlay.stagedExecutable(for: game, home: root, fileManager: manager))
+        XCTAssertThrowsError(try plan(game)) { error in
+            XCTAssertEqual((error as? VXPlay.Failure)?.title, "The game packages are not flat")
+        }
+
+        let first = try VXPlay.preparePlay(executable: game, environment: [:], script: script,
+                                           log: log, lock: lock, quit: quit,
+                                           physicalMemory: 8 << 30, home: root, fileManager: manager)
+        XCTAssertNotEqual(first.game.deletingLastPathComponent(), game.deletingLastPathComponent())
+        XCTAssertEqual(first.game.resolvingSymlinksInPath(), game.resolvingSymlinksInPath())
+
+        XCTAssertNotNil(VXPlay.stagedExecutable(for: game, home: root, fileManager: manager))
+        let second = try VXPlay.preparePlay(executable: game, environment: [:], script: script,
+                                            log: log, lock: lock, quit: quit,
+                                            physicalMemory: 8 << 30, home: root, fileManager: manager)
+        XCTAssertEqual(second.game, first.game)
+    }
+
     func testALegacyStageIsUsedOnlyWhenItsLinksResolveToThisDump() throws {
         let flat = game.deletingLastPathComponent().appendingPathComponent("appdata0.rpf")
         let nested = game.deletingLastPathComponent().appendingPathComponent("Game")
@@ -243,7 +268,7 @@ final class VXPlayTests: XCTestCase {
         try Data("MZ".utf8).write(to: other)
         try Data("other-rpf".utf8).write(to: otherNested.appendingPathComponent("appdata0.rpf"))
         XCTAssertNil(VXPlay.stagedExecutable(for: other, home: root, fileManager: manager))
-        XCTAssertTrue(VXPlay.needsStaging(for: other, home: root, fileManager: manager))
+        XCTAssertNil(VXPlay.stagedExecutable(for: other, home: root, fileManager: manager))
     }
 
     func testAMixedLegacyStageIsRefused() throws {
@@ -262,7 +287,7 @@ final class VXPlayTests: XCTestCase {
         try manager.createSymbolicLink(at: legacy.appendingPathComponent("mixed.rpf"),
                                        withDestinationURL: outside)
         XCTAssertNil(VXPlay.stagedExecutable(for: game, home: root, fileManager: manager))
-        XCTAssertTrue(VXPlay.needsStaging(for: game, home: root, fileManager: manager))
+        XCTAssertNil(VXPlay.stagedExecutable(for: game, home: root, fileManager: manager))
     }
 
     func testSameNamedDumpsGetSeparateVerifiedStages() throws {
@@ -346,6 +371,7 @@ final class VXPlayTests: XCTestCase {
         let text = """
         build          Series 1.0.2.1 (abc)
         console        series-s
+        2026-12-05T23:09:49Z  INFO victory_gpu::host: selected host GPU backend backend="d3d12"
         title dll      msvcp140.dll
         title dll      vcruntime140.dll
         missing dlls   audio.dll, media.dll
@@ -356,11 +382,24 @@ final class VXPlayTests: XCTestCase {
         let status = VXPlay.status(log: log)
         XCTAssertEqual(status.build, "Series 1.0.2.1 (abc)")
         XCTAssertEqual(status.console, "series-s")
+        XCTAssertEqual(status.host, "d3d12")
         XCTAssertEqual(status.titleDLLs, ["msvcp140.dll", "vcruntime140.dll"])
         XCTAssertEqual(status.missingDLLs, ["audio.dll", "media.dll"])
         XCTAssertEqual(status.titleExit, "3")
         XCTAssertTrue(status.summary.contains("title exited"))
         XCTAssertTrue(status.tail.contains { $0.contains("build") })
+    }
+
+    func testStatusShowsTheGPUTheRuntimeSelected() throws {
+        let text = """
+        build          Series 1.0.2.1 (abc)
+        2026-12-05T23:09:49Z  INFO victory_gpu::host: selected host GPU backend backend="d3d12"
+        """
+        try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: log, atomically: true, encoding: .utf8)
+        let status = VXPlay.status(log: log)
+        XCTAssertEqual(status.host, "d3d12")
+        XCTAssertTrue(status.summary.contains("GPU d3d12"), status.summary)
     }
 
     func testTheCrashLogIsFoundUnderThePrefix() throws {

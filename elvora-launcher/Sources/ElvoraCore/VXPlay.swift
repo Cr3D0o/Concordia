@@ -9,9 +9,13 @@ import Foundation
 /// file outside the checkout, the console/profile choice, a memory- and CPU-conscious profile,
 /// graceful stop through `VICTORY_QUIT_FILE`, and the user-facing reading of the runtime's log.
 public enum VXPlay {
-    /// The checkout this user asked the launcher to drive. `VICTORY_ROOT` overrides it; the
-    /// vendored tree is a fallback for a source checkout without the external one.
-    public static let userCheckout = URL(fileURLWithPath: "/Users/kanishk/Documents/VIctory-macOS", isDirectory: true)
+    /// The checkout this user asked the launcher to drive: where the setup instructions clone
+    /// VIctory. `VICTORY_ROOT` overrides it; the vendored tree is a fallback for a source
+    /// checkout without the external one.
+    public static var userCheckout: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Documents/VIctory-macOS", isDirectory: true)
+    }
 
     public static let supportedProfiles = ["16gb", "24gb", "m1max", "m5pro", "m5air-16gb", "fps30", "zerocopy"]
 
@@ -76,6 +80,9 @@ public enum VXPlay {
     public struct Status: Equatable, Sendable {
         public var build: String?
         public var console: String?
+        /// The GPU backend the runtime itself selected: `d3d12` is Apple's D3DMetal, `metal` is
+        /// VIctory's own D3D12-on-Metal host. Nil until the runtime says which.
+        public var host: String?
         public var titleDLLs: [String] = []
         public var missingDLLs: [String] = []
         public var titleExit: String?
@@ -85,9 +92,10 @@ public enum VXPlay {
             if let titleExit { return "The title exited (\(titleExit))." }
             if let build {
                 let console = console.map { " · \($0)" } ?? ""
+                let host = self.host.map { " · GPU \($0)" } ?? ""
                 let dlls = titleDLLs.isEmpty ? "" : " · \(titleDLLs.count) title DLL(s)"
                 let missing = missingDLLs.isEmpty ? "" : " · missing: \(missingDLLs.joined(separator: ", "))"
-                return "build \(build)\(console)\(dlls)\(missing)"
+                return "build \(build)\(console)\(host)\(dlls)\(missing)"
             }
             if !missingDLLs.isEmpty { return "Missing DLLs: \(missingDLLs.joined(separator: ", "))" }
             return "Starting the VX runtime… (a cold first run can take minutes)"
@@ -211,17 +219,6 @@ public enum VXPlay {
             }
         }
         return nil
-    }
-
-    public static func needsStaging(for executable: URL,
-                                    home: URL = FileManager.default.homeDirectoryForCurrentUser,
-                                    fileManager: FileManager = .default) -> Bool {
-        let folder = executable.deletingLastPathComponent()
-        guard !fileManager.fileExists(atPath: folder.appendingPathComponent("appdata0.rpf").path),
-              fileManager.fileExists(atPath: folder.appendingPathComponent("Game/appdata0.rpf").path) else {
-            return false
-        }
-        return stagedExecutable(for: executable, home: home, fileManager: fileManager) == nil
     }
 
     /// A stage directory this implementation may replace: it contains only symlinks, never a copy
@@ -493,6 +490,32 @@ public enum VXPlay {
                     runToken: UUID().uuidString)
     }
 
+    /// The only way to prepare a Play: the dump is staged, then readiness and the plan are built
+    /// from that same staged path. `readiness` substitutes a verified stage for a nested dump but
+    /// `plan` does not, so deciding the stage at the call site once handed `plan` a nested dump
+    /// it refused, before any runtime log existed.
+    public static func preparePlay(executable: URL,
+                                   environment: [String: String] = ProcessInfo.processInfo.environment,
+                                   script: URL? = nil,
+                                   log: URL? = nil,
+                                   lock: URL? = nil,
+                                   quit: URL? = nil,
+                                   profile: String? = nil,
+                                   console: String? = nil,
+                                   physicalMemory: UInt64? = nil,
+                                   home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                   fileManager: FileManager = .default) throws -> Plan {
+        let staged = try stageGameFiles(for: executable, home: home, fileManager: fileManager)
+        let readiness = readiness(executable: staged, environment: environment, script: script,
+                                  physicalMemory: physicalMemory, home: home, fileManager: fileManager)
+        guard readiness.isReady else {
+            throw Failure("VX is not ready", readiness.summary)
+        }
+        return try plan(executable: staged, environment: environment, script: script, log: log,
+                        lock: lock, quit: quit, profile: profile, console: console,
+                        physicalMemory: physicalMemory, home: home, fileManager: fileManager)
+    }
+
     /// Starts the plan's script with its output appended to the run log. The lock is taken here,
     /// before the script can run `wineserver -k` and kill a previous run.
     public static func start(_ plan: Plan, fileManager: FileManager = .default) throws -> Session {
@@ -601,9 +624,22 @@ public enum VXPlay {
                 for name in names where !status.missingDLLs.contains(name) { status.missingDLLs.append(name) }
             } else if trimmed.hasPrefix("title exited with ") {
                 status.titleExit = String(trimmed.dropFirst("title exited with ".count))
+            } else if status.host == nil,
+                      let backend = hostBackend(in: trimmed) {
+                status.host = backend
             }
         }
         return status
+    }
+
+    /// The runtime's own choice, `selected host GPU backend backend="d3d12"`, so the panel can
+    /// say which GPU backend is drawing instead of inferring one.
+    private static func hostBackend(in line: String) -> String? {
+        guard line.contains("selected host GPU backend"), let start = line.range(of: "backend=\"") else { return nil }
+        let rest = line[start.upperBound...]
+        guard let end = rest.firstIndex(of: "\"") else { return nil }
+        let value = rest[..<end]
+        return value.isEmpty ? nil : String(value)
     }
 
     /// The runtime's own crash log under the Wine prefix, when one exists.
