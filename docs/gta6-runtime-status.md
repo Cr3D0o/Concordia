@@ -1,12 +1,37 @@
-# GTA VI Xbox runtime status — 2026-12-04
+# GTA VI Xbox runtime status — 2026-12-05
 
 This is an evidence report for the read-only package at
 `/Volumes/T7 Shield/PS5/GTA6`. It records what the runtime actually did and where it stopped. It
 does not claim that GTA VI is playable or that Xbox services are emulated. A genuine Metal-backed
 D3D12.X device, real buffer/texture resources, real DIRECT/COMPUTE/COPY command queues, real
-`MTLSharedEvent`-backed fences and one real GTA VI RDNA image-copy shader compiled and dispatched
-through Metal now exist on the native ARCANE path; command-list execution, a title-requested
+`MTLSharedEvent`-backed fences, real command allocators and command-list lifecycle objects, and
+one real GTA VI RDNA image-copy shader compiled and dispatched through Metal now exist on the
+native ARCANE path; supported command recording, title command-list submission, a title-requested
 shader path, a swap chain and a presented frame do not.
+
+## Part 7 command allocators and lists (2026-12-05)
+
+The title now passes `D3D12CreateCommandAllocator` at device slot 9 and creates command lists at
+device slot 73. It creates 7 allocators and **581** lists (console IID plus desktop
+`ID3D12GraphicsCommandList`) and closes all 581 before the 290,000,000-instruction budget ends.
+Command-list objects are allocated from bounded 64 KiB guest arenas, so the title can finish its
+pool; the earlier page-per-object allocation returned `E_OUTOFMEMORY` at 91 lists. It makes 10
+calls to the unverified extension slots 131/132, all refused with `E_NOTIMPL` and retained only as
+unsupported records; it makes no `ExecuteCommandLists` call and records no supported command. The
+next real title boundary is the console frame-pacing slots, not command submission:
+
+```text
+H GFX: PARTIAL — ... allocators created=7 live=7 resets=0 releases=0 error=none; command lists created=581 live=581 open=0 closes=581 resets=0 command_calls=10 unsupported_calls=10 unsupported_records=10 commands_recorded=0 dropped_commands=0 releases=0 last_unsupported=D3D12CommandListSlot131 ... error=none; a swap chain and presented frame are not implemented
+J RENDER: BLOCKED — depends on H and a presented frame; 0 frame(s)
+K START: STOPPED — instruction budget 290000000 reached ...; 0 frame(s)
+```
+
+The next unknown calls are device vtable slots **78** and **79**, both refused with `E_NOTIMPL`.
+Public sibling evidence identifies them as the console frame-pacing `SetFrameIntervalX` and
+`ScheduleFrameEventX`; that naming is external and not a measured local ABI. They are outside this
+milestone, which stops before frame pacing, swap chain, presentation or frame generation.
+
+See [0.6.7 Part 7 release notes](releases/0.6.7-part-07-command-allocator-command-list.md).
 
 ## Part 6 real RDNA2 image copy (2026-12-04)
 
@@ -24,9 +49,10 @@ S FENCE: READY — real Metal fence initial=0 value=1 event=Notified queue_wait=
 
 The app-level negative run prints
 `S SHADER: REJECTED — index=7 word=0xdeadbeef msl=NotCompiled pipeline=NotCreated` for the same
-real shader with one mutated image-load word. The title still stops at device slot 9
-(`CreateCommandAllocator`), so this is an actual GTA VI **asset** shader exercised through Elvora,
-not a title-requested shader. Only this exact image-copy operation group is translated; other
+real shader with one mutated image-load word. At Part 6 time the title still stopped at device slot
+9 (`CreateCommandAllocator`); Part 7 now passes that call and the observed list creation. The
+shader is still an actual GTA VI **asset** shader exercised through Elvora, not a title-requested
+shader. Only this exact image-copy operation group is translated; other
 RDNA words are refused with index and value. The probes are opt-in with
 `ELVORA_ARCANE_SHADER_PROBE=1` and `ELVORA_ARCANE_SHADER_PROBE_UNSUPPORTED=1`. See
 [0.6.6 Part 6 release notes](releases/0.6.6-part-06-rdna2-shader.md).

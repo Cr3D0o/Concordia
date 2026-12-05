@@ -938,6 +938,38 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.last_fence_error.as_deref().unwrap_or("none")
             )
         };
+        let allocators = if status.allocators_created == 0 {
+            "; no command allocator was created".to_owned()
+        } else {
+            format!(
+                "; allocators created={} live={} resets={} releases={} error={}",
+                status.allocators_created,
+                status.allocators_live,
+                status.allocator_resets,
+                status.allocator_releases,
+                status.last_command_list_error.as_deref().unwrap_or("none")
+            )
+        };
+        let command_lists = if status.command_lists_created == 0 {
+            "; no command list was created".to_owned()
+        } else {
+            format!(
+                "; command lists created={} live={} open={} closes={} resets={} command_calls={} unsupported_calls={} unsupported_records={} commands_recorded={} dropped_commands={} releases={} last_unsupported={} error={}",
+                status.command_lists_created,
+                status.command_lists_live,
+                status.open_command_lists,
+                status.command_list_closes,
+                status.command_list_resets,
+                status.command_list_calls,
+                status.unsupported_command_calls,
+                status.unsupported_command_records,
+                status.commands_recorded,
+                status.dropped_commands,
+                status.command_list_releases,
+                status.last_unsupported_command.as_deref().unwrap_or("none"),
+                status.last_command_list_error.as_deref().unwrap_or("none")
+            )
+        };
         let queues = if status.queues_created == 0 {
             "; no command queue was created".to_owned()
         } else {
@@ -966,7 +998,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 None => "H GFX: BLOCKED — Metal device unavailable; 0 frame(s)".to_owned(),
             },
             (_, true, Some(0)) => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}{fences}; a swap chain and presented frame are not implemented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device created ({} call(s), object 0x{:x}, device \"{}\"); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}{fences}{allocators}{command_lists}; a swap chain and presented frame are not implemented",
                 status.create_calls,
                 status.object.unwrap_or(0),
                 status.device.as_deref().unwrap_or("unknown"),
@@ -974,7 +1006,7 @@ fn xbox_start(path: &Path, options: &[String]) -> ExitCode {
                 status.last_method_hresult.unwrap_or(0)
             ),
             (_, false, Some(0)) if status.created_any => format!(
-                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}{fences}; no frame is presented",
+                "H GFX: PARTIAL — genuine Metal-backed D3D12.X device was created and released after {} call(s); last method {:?} hr=0x{:08x}; unsupported slots {unsupported}{resources}{queues}{fences}{allocators}{command_lists}; no frame is presented",
                 status.create_calls,
                 status.last_method.as_deref().unwrap_or("none"),
                 status.last_method_hresult.unwrap_or(0)

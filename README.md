@@ -166,6 +166,7 @@ docs/                   design notes, runtime boundaries and investigations
 | [docs/releases/0.6.4-part-04-metal-queues.md](docs/releases/0.6.4-part-04-metal-queues.md) | 0.6.4 Part 4 release notes: real Metal command queues and submission diagnostics |
 | [docs/releases/0.6.5-part-05-metal-sync.md](docs/releases/0.6.5-part-05-metal-sync.md) | 0.6.5 Part 5 release notes: real Metal fences, queue signal/wait, guest event notification and the command-allocator boundary |
 | [docs/releases/0.6.6-part-06-rdna2-shader.md](docs/releases/0.6.6-part-06-rdna2-shader.md) | 0.6.6 Part 6 release notes: a real GTA VI RDNA image-copy shader translated to MSL and dispatched through a genuine Metal compute pipeline |
+| [docs/releases/0.6.7-part-07-command-allocator-command-list.md](docs/releases/0.6.7-part-07-command-allocator-command-list.md) | 0.6.7 Part 7 release notes: real D3D12.X command allocators, 133-slot command-list lifecycle and the next GTA VI command-list boundary |
 | [docs/releases/0.6.0.md](docs/releases/0.6.0.md) | 0.6.0 release notes: ASTRIX Vision experimental Metal frame generation and the exact ARCANE qsort stop |
 | [docs/releases/0.5.0.md](docs/releases/0.5.0.md) | 0.5.0 release notes: the bounded native ARCANE Xbox start and its measured stop |
 | [docs/releases/0.4.0.md](docs/releases/0.4.0.md) | 0.4.0 release notes: the native ARCANE Xbox check gate and its measured blockers |

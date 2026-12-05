@@ -274,12 +274,16 @@ impl HostCall for GdkImport {
                 let slot = token.saturating_sub(gdk::DSTORAGE_TOKEN_BASE) / 0x10;
                 eprintln!("[DSTORAGE] unverified vtable slot {slot}");
             }
-            if gdk::normalize_module(&self.module) == "d3d12_xs"
-                && self.function == "D3D12DeviceUnsupported"
-                && std::env::var_os("ARCANE_TRACE_D3D12").is_some()
-            {
-                let slot = token.saturating_sub(gdk::D3D12_TOKEN_BASE) / 0x10;
+        }
+        if gdk::normalize_module(&self.module) == "d3d12_xs"
+            && self.function == "D3D12DeviceUnsupported"
+        {
+            let slot = token.saturating_sub(gdk::D3D12_TOKEN_BASE) / 0x10;
+            if std::env::var_os("ARCANE_TRACE_D3D12").is_some() {
                 eprintln!("[D3D12] unverified device vtable slot {slot} token=0x{token:x}");
+            }
+            if let Ok(mut gdk) = self.gdk.lock() {
+                gdk.note_device_unsupported(usize::try_from(slot).unwrap_or(usize::MAX));
             }
         }
         let count = argument_count(&self.module, &self.function);
@@ -1183,6 +1187,24 @@ impl XboxDispatch {
                 module: "d3d12_xs.dll".to_owned(),
                 function: (*method).to_owned(),
                 token: gdk::d3d12_fence_token(index),
+                probe: false,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::ALLOCATOR_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "d3d12_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::d3d12_allocator_token(index),
+                probe: false,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        for (index, method) in crate::d3d12::COMMAND_LIST_METHODS.iter().enumerate() {
+            routes.push(Route {
+                module: "d3d12_xs.dll".to_owned(),
+                function: (*method).to_owned(),
+                token: gdk::d3d12_command_list_token(index),
                 probe: false,
             });
         }

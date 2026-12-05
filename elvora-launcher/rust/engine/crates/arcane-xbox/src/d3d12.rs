@@ -140,6 +140,106 @@ pub(crate) fn is_queue_method(function: &str) -> bool {
     QUEUE_METHODS.contains(&function)
 }
 
+/// `ID3D12CommandAllocator`, the interface GTA VI requests at its first allocator call.
+pub(crate) const ID3D12_COMMAND_ALLOCATOR: [u8; 16] = [
+    0xe4, 0xde, 0x02, 0x61, 0x59, 0xaf, 0x09, 0x4b, 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24,
+];
+
+/// The console command-list IID observed at the title's device-slot-73 call
+/// (`c3827890-4024-474c-98cf-645b51dc4874`). This is deliberately not the desktop
+/// `ID3D12GraphicsCommandList6` IID; the console layout is the one the title calls.
+pub(crate) const ID3D12_COMMAND_LIST_X: [u8; 16] = [
+    0x90, 0x78, 0x82, 0xc3, 0x24, 0x40, 0x4c, 0x47, 0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74,
+];
+
+/// The desktop `ID3D12GraphicsCommandList` IID. The title asks for this interface on a later
+/// list creation after its console-IID lists; its inherited Close/Reset prefix matches the
+/// observed console table, so the same guest object can answer both identities.
+pub(crate) const ID3D12_GRAPHICS_COMMAND_LIST: [u8; 16] = [
+    0x0f, 0x0d, 0x16, 0x5b, 0x1b, 0xac, 0x85, 0x41, 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55,
+];
+
+/// The canonical `ID3D12CommandAllocator` table. The inherited object methods use the
+/// DirectX-Headers order: `GetPrivateData`, `SetPrivateData`, `SetPrivateDataInterface`,
+/// `SetName`, then `GetDevice` and `Reset`.
+pub(crate) const ALLOCATOR_SLOT_COUNT: usize = 9;
+pub(crate) const ALLOCATOR_METHODS: [&str; ALLOCATOR_SLOT_COUNT] = [
+    "D3D12CommandAllocatorQueryInterface",
+    "D3D12CommandAllocatorAddRef",
+    "D3D12CommandAllocatorRelease",
+    "D3D12CommandAllocatorGetPrivateData",
+    "D3D12CommandAllocatorSetPrivateData",
+    "D3D12CommandAllocatorSetPrivateDataInterface",
+    "D3D12CommandAllocatorSetName",
+    "D3D12CommandAllocatorGetDevice",
+    "D3D12CommandAllocatorReset",
+];
+
+pub(crate) fn allocator_argument_count(function: &str) -> Option<usize> {
+    Some(match function {
+        "D3D12CommandAllocatorQueryInterface" => 3,
+        "D3D12CommandAllocatorAddRef"
+        | "D3D12CommandAllocatorRelease"
+        | "D3D12CommandAllocatorReset" => 1,
+        "D3D12CommandAllocatorGetPrivateData" | "D3D12CommandAllocatorSetPrivateData" => 4,
+        "D3D12CommandAllocatorSetPrivateDataInterface" => 3,
+        "D3D12CommandAllocatorSetName" => 2,
+        "D3D12CommandAllocatorGetDevice" => 3,
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_allocator_method(function: &str) -> bool {
+    ALLOCATOR_METHODS.contains(&function)
+}
+
+/// The console command-list table observed in the title. It has at least the two ignored calls
+/// at 131 and 132, so the guest vtable must have 133 entries. Only methods whose meaning is
+/// evidenced are named; every other slot is an explicit unsupported result.
+pub(crate) const COMMAND_LIST_SLOT_COUNT: usize = 133;
+pub(crate) const COMMAND_LIST_METHODS: [&str; COMMAND_LIST_SLOT_COUNT] = {
+    let mut methods = ["D3D12CommandListUnsupported"; COMMAND_LIST_SLOT_COUNT];
+    methods[0] = "D3D12CommandListQueryInterface";
+    methods[1] = "D3D12CommandListAddRef";
+    methods[2] = "D3D12CommandListRelease";
+    methods[3] = "D3D12CommandListGetPrivateData";
+    methods[4] = "D3D12CommandListSetPrivateData";
+    methods[5] = "D3D12CommandListSetPrivateDataInterface";
+    methods[6] = "D3D12CommandListSetName";
+    methods[7] = "D3D12CommandListGetDevice";
+    methods[8] = "D3D12CommandListGetType";
+    methods[9] = "D3D12CommandListClose";
+    methods[10] = "D3D12CommandListReset";
+    methods[131] = "D3D12CommandListSlot131";
+    methods[132] = "D3D12CommandListSlot132";
+    methods
+};
+
+pub(crate) fn command_list_argument_count(function: &str) -> Option<usize> {
+    Some(match function {
+        "D3D12CommandListQueryInterface" => 3,
+        "D3D12CommandListAddRef"
+        | "D3D12CommandListRelease"
+        | "D3D12CommandListGetType"
+        | "D3D12CommandListClose" => 1,
+        "D3D12CommandListGetPrivateData" | "D3D12CommandListSetPrivateData" => 4,
+        "D3D12CommandListSetPrivateDataInterface" => 3,
+        "D3D12CommandListSetName" => 2,
+        "D3D12CommandListGetDevice" => 3,
+        "D3D12CommandListReset" => 3,
+        // The two observed console extensions receive five integer/stack positions. Retaining all
+        // eight Win64 positions makes the refusal diagnostic and prevents a later signature from
+        // shifting arguments; no output is written.
+        "D3D12CommandListSlot131" | "D3D12CommandListSlot132" => 8,
+        "D3D12CommandListUnsupported" => 8,
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_command_list_method(function: &str) -> bool {
+    COMMAND_LIST_METHODS.contains(&function)
+}
+
 pub(crate) const QUEUE_DESC_BYTES: usize = 16;
 
 /// The only queue flag with guest-visible meaning here. Metal does not expose a GPU-timeout
@@ -440,6 +540,83 @@ pub(crate) struct FenceRecord {
     pub native: Arc<MetalFence>,
 }
 
+/// One guest-visible `ID3D12CommandAllocator`. The guest object is backed by a bounded guest
+/// heap block; no GPU allocation happens until a command list records a supported command.
+pub(crate) struct AllocatorRecord {
+    pub refs: u32,
+    pub list_type: u32,
+    /// Command lists that are currently open and hold this allocator. D3D12 requires this to be
+    /// zero before `Reset`.
+    pub open_lists: u32,
+    pub resets: u64,
+}
+
+/// One recorded guest command-list call. The first observed list does not yet expose a supported
+/// rendering command, so these are bounded diagnostics until a real command can be lowered to
+/// Metal. No record is treated as GPU execution.
+pub(crate) struct RecordedCommand {
+    pub method: String,
+    pub arguments: Vec<u64>,
+    /// False for an explicit E_NOTIMPL refusal. Such an attempt is retained for diagnosis but is
+    /// not a supported command and must never make a non-empty list look submittable.
+    pub supported: bool,
+}
+
+/// One guest-visible console command list. Its allocator association is a live guest handle and
+/// a reference on the allocator record; the list never owns a second Metal device or queue.
+pub(crate) struct CommandListRecord {
+    pub refs: u32,
+    pub allocator: u64,
+    pub list_type: u32,
+    pub closed: bool,
+    pub closes: u64,
+    pub resets: u64,
+    pub commands: Vec<RecordedCommand>,
+    pub dropped_commands: u64,
+    pub last_command: Option<String>,
+}
+
+/// The observed console command-list descriptor is sixteen bytes. The call site proves type at
+/// `+0` and node mask at `+8`; the other two words are retained by the caller but not given a
+/// guessed meaning.
+pub(crate) const CONSOLE_COMMAND_LIST_DESC_BYTES: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConsoleCommandListDesc {
+    pub list_type: u32,
+    pub node_mask: u32,
+}
+
+impl ConsoleCommandListDesc {
+    pub(crate) fn parse(bytes: &[u8; CONSOLE_COMMAND_LIST_DESC_BYTES]) -> Self {
+        Self {
+            list_type: u32::from_le_bytes(bytes[0..4].try_into().expect("list type")),
+            node_mask: u32::from_le_bytes(bytes[8..12].try_into().expect("node mask")),
+        }
+    }
+
+    pub(crate) fn validate(self) -> Result<(), &'static str> {
+        if !matches!(self.list_type, 0 | 2 | 3) {
+            return Err(
+                "command-list type must be DIRECT, COMPUTE or COPY (BUNDLE is not a queue/list type)",
+            );
+        }
+        if self.node_mask > 1 {
+            return Err("command-list node mask must address node 0 or 1");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn type_name(self) -> &'static str {
+        match self.list_type {
+            0 => "DIRECT",
+            2 => "COMPUTE",
+            3 => "COPY",
+            _ => "UNKNOWN",
+        }
+    }
+}
+
 impl ResourceRecord {
     pub(crate) fn buffer(&self) -> Option<&MetalBuffer> {
         match &self.native {
@@ -531,6 +708,10 @@ pub(crate) const DEVICE_METHODS: [&str; DEVICE_SLOT_COUNT] = {
     methods[37] = "D3D12GetDeviceRemovedReason";
     methods[48] = "D3D12CreateCommandQueueX";
     methods[49] = "D3D12DeviceSlot49";
+    // The real title's next call after allocator success is the console list creation at slot
+    // 73 (0x248), not the desktop slot 12. Its observed signature has six arguments including
+    // `this`: a 16-byte descriptor, allocator, initial PSO, RIID and output pointer.
+    methods[73] = "D3D12CreateCommandListX";
     methods
 };
 
@@ -547,6 +728,7 @@ pub(crate) fn argument_count(function: &str) -> Option<usize> {
         "D3D12CreateCommandQueue" => 4,
         "D3D12CreateCommandQueueX" => 4,
         "D3D12CreateCommandAllocator" => 4,
+        "D3D12CreateCommandListX" => 6,
         "D3D12CreateCommittedResource" => 8,
         "D3D12CreateFence" => 5,
         "D3D12DeviceSlot49" => 8,
@@ -593,6 +775,9 @@ pub(crate) struct State {
     pub(crate) last_method: Option<String>,
     pub(crate) last_method_hresult: Option<u32>,
     pub(crate) unsupported_slots: Vec<usize>,
+    /// The device-vtable slot for the next `D3D12DeviceUnsupported` call. Dispatch knows the
+    /// slot from the host token; the shared fallback symbol does not.
+    pub(crate) pending_device_unsupported_slot: Option<usize>,
     pub(crate) resources: HashMap<u64, ResourceRecord>,
     pub(crate) free_resource_objects: Vec<u64>,
     pub(crate) resource_creates: u64,
@@ -625,6 +810,26 @@ pub(crate) struct State {
     /// `GetDeviceRemovedReason`; a lower fence value or a bad handle must not look like a lost
     /// device.
     pub(crate) fence_device_failure: Option<String>,
+    pub(crate) allocators: HashMap<u64, AllocatorRecord>,
+    pub(crate) free_allocator_objects: Vec<u64>,
+    pub(crate) allocator_creates: u64,
+    pub(crate) allocator_releases: u64,
+    pub(crate) allocator_resets: u64,
+    pub(crate) command_lists: HashMap<u64, CommandListRecord>,
+    pub(crate) free_command_list_objects: Vec<u64>,
+    /// Guest-list objects are bump-allocated from 64 KiB arenas instead of one guest page per
+    /// list. The title creates a large pool, and a page per 1 KiB object would exhaust the
+    /// bounded 8 MiB guest heap before the pool is complete.
+    pub(crate) command_list_arena_next: u64,
+    pub(crate) command_list_arena_end: u64,
+    pub(crate) command_list_creates: u64,
+    pub(crate) command_list_releases: u64,
+    pub(crate) command_list_closes: u64,
+    pub(crate) command_list_resets: u64,
+    pub(crate) command_list_calls: u64,
+    pub(crate) unsupported_command_calls: u64,
+    pub(crate) last_unsupported_command: Option<String>,
+    pub(crate) last_command_list_error: Option<String>,
 }
 
 impl State {
@@ -641,6 +846,7 @@ impl State {
             last_method: None,
             last_method_hresult: None,
             unsupported_slots: Vec::new(),
+            pending_device_unsupported_slot: None,
             resources: HashMap::new(),
             free_resource_objects: Vec::new(),
             resource_creates: 0,
@@ -670,6 +876,23 @@ impl State {
             last_fence_value: None,
             last_fence_error: None,
             fence_device_failure: None,
+            allocators: HashMap::new(),
+            free_allocator_objects: Vec::new(),
+            allocator_creates: 0,
+            allocator_releases: 0,
+            allocator_resets: 0,
+            command_lists: HashMap::new(),
+            free_command_list_objects: Vec::new(),
+            command_list_arena_next: 0,
+            command_list_arena_end: 0,
+            command_list_creates: 0,
+            command_list_releases: 0,
+            command_list_closes: 0,
+            command_list_resets: 0,
+            command_list_calls: 0,
+            unsupported_command_calls: 0,
+            last_unsupported_command: None,
+            last_command_list_error: None,
         }
     }
 
@@ -726,6 +949,13 @@ impl State {
 
     pub(crate) fn note_unsupported(&mut self, slot: usize, hresult: u32) {
         self.note(&format!("slot {slot} (unsupported)"), hresult);
+        if !self.unsupported_slots.contains(&slot) && self.unsupported_slots.len() < 32 {
+            self.unsupported_slots.push(slot);
+        }
+    }
+
+    pub(crate) fn note_device_unsupported(&mut self, slot: usize) {
+        self.pending_device_unsupported_slot = Some(slot);
         if !self.unsupported_slots.contains(&slot) && self.unsupported_slots.len() < 32 {
             self.unsupported_slots.push(slot);
         }
@@ -810,6 +1040,50 @@ impl State {
         self.last_fence_error = Some(message.into());
     }
 
+    pub(crate) fn allocator(&self, storage: u64) -> Option<&AllocatorRecord> {
+        self.allocators.get(&storage)
+    }
+
+    pub(crate) fn allocator_mut(&mut self, storage: u64) -> Option<&mut AllocatorRecord> {
+        self.allocators.get_mut(&storage)
+    }
+
+    pub(crate) fn add_allocator(&mut self, storage: u64, record: AllocatorRecord) {
+        self.allocator_creates = self.allocator_creates.saturating_add(1);
+        self.allocators.insert(storage, record);
+    }
+
+    pub(crate) fn take_allocator(&mut self, storage: u64) -> Option<AllocatorRecord> {
+        let record = self.allocators.remove(&storage)?;
+        self.allocator_releases = self.allocator_releases.saturating_add(1);
+        self.free_allocator_objects.push(storage);
+        Some(record)
+    }
+
+    pub(crate) fn command_list(&self, storage: u64) -> Option<&CommandListRecord> {
+        self.command_lists.get(&storage)
+    }
+
+    pub(crate) fn command_list_mut(&mut self, storage: u64) -> Option<&mut CommandListRecord> {
+        self.command_lists.get_mut(&storage)
+    }
+
+    pub(crate) fn add_command_list(&mut self, storage: u64, record: CommandListRecord) {
+        self.command_list_creates = self.command_list_creates.saturating_add(1);
+        self.command_lists.insert(storage, record);
+    }
+
+    pub(crate) fn take_command_list(&mut self, storage: u64) -> Option<CommandListRecord> {
+        let record = self.command_lists.remove(&storage)?;
+        self.command_list_releases = self.command_list_releases.saturating_add(1);
+        self.free_command_list_objects.push(storage);
+        Some(record)
+    }
+
+    pub(crate) fn note_command_list_error(&mut self, message: impl Into<String>) {
+        self.last_command_list_error = Some(message.into());
+    }
+
     pub(crate) fn status(&self) -> Status {
         Status {
             create_calls: self.create_calls,
@@ -858,6 +1132,41 @@ impl State {
             fence_notifications: self.fence_notifications,
             last_fence_value: self.last_fence_value,
             last_fence_error: self.last_fence_error.clone(),
+            allocators_created: self.allocator_creates,
+            allocators_live: self.allocators.len() as u64,
+            allocator_releases: self.allocator_releases,
+            allocator_resets: self.allocator_resets,
+            command_lists_created: self.command_list_creates,
+            command_lists_live: self.command_lists.len() as u64,
+            command_list_releases: self.command_list_releases,
+            command_list_closes: self.command_list_closes,
+            command_list_resets: self.command_list_resets,
+            open_command_lists: self
+                .command_lists
+                .values()
+                .filter(|record| !record.closed)
+                .count() as u64,
+            command_list_calls: self.command_list_calls,
+            commands_recorded: self
+                .command_lists
+                .values()
+                .flat_map(|record| record.commands.iter())
+                .filter(|command| command.supported)
+                .count() as u64,
+            unsupported_command_records: self
+                .command_lists
+                .values()
+                .flat_map(|record| record.commands.iter())
+                .filter(|command| !command.supported)
+                .count() as u64,
+            dropped_commands: self
+                .command_lists
+                .values()
+                .map(|record| record.dropped_commands)
+                .sum(),
+            unsupported_command_calls: self.unsupported_command_calls,
+            last_unsupported_command: self.last_unsupported_command.clone(),
+            last_command_list_error: self.last_command_list_error.clone(),
         }
     }
 }
@@ -899,6 +1208,23 @@ pub struct Status {
     pub fence_notifications: u64,
     pub last_fence_value: Option<u64>,
     pub last_fence_error: Option<String>,
+    pub allocators_created: u64,
+    pub allocators_live: u64,
+    pub allocator_releases: u64,
+    pub allocator_resets: u64,
+    pub command_lists_created: u64,
+    pub command_lists_live: u64,
+    pub command_list_releases: u64,
+    pub command_list_closes: u64,
+    pub command_list_resets: u64,
+    pub open_command_lists: u64,
+    pub command_list_calls: u64,
+    pub commands_recorded: u64,
+    pub unsupported_command_records: u64,
+    pub dropped_commands: u64,
+    pub unsupported_command_calls: u64,
+    pub last_unsupported_command: Option<String>,
+    pub last_command_list_error: Option<String>,
 }
 
 #[cfg(test)]
@@ -936,6 +1262,74 @@ mod tests {
             ]
         );
         assert_eq!(IID_IUNKNOWN[8..], [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+    }
+
+    #[test]
+    fn allocator_and_command_list_interfaces_match_the_observed_guids() {
+        assert_eq!(
+            ID3D12_COMMAND_ALLOCATOR,
+            [
+                0xe4, 0xde, 0x02, 0x61, 0x59, 0xaf, 0x09, 0x4b, 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0,
+                0x9b, 0x24,
+            ]
+        );
+        assert_eq!(
+            ID3D12_COMMAND_LIST_X,
+            [
+                0x90, 0x78, 0x82, 0xc3, 0x24, 0x40, 0x4c, 0x47, 0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc,
+                0x48, 0x74,
+            ]
+        );
+        assert_eq!(
+            ID3D12_GRAPHICS_COMMAND_LIST,
+            [
+                0x0f, 0x0d, 0x16, 0x5b, 0x1b, 0xac, 0x85, 0x41, 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5,
+                0xa4, 0x55,
+            ]
+        );
+    }
+
+    #[test]
+    fn allocator_and_list_vtables_keep_the_observed_lifecycle_slots() {
+        assert_eq!(ALLOCATOR_SLOT_COUNT, 9);
+        assert_eq!(ALLOCATOR_METHODS[0], "D3D12CommandAllocatorQueryInterface");
+        assert_eq!(ALLOCATOR_METHODS[8], "D3D12CommandAllocatorReset");
+        assert_eq!(COMMAND_LIST_SLOT_COUNT, 133);
+        assert_eq!(COMMAND_LIST_METHODS[0], "D3D12CommandListQueryInterface");
+        assert_eq!(COMMAND_LIST_METHODS[9], "D3D12CommandListClose");
+        assert_eq!(COMMAND_LIST_METHODS[10], "D3D12CommandListReset");
+        assert_eq!(COMMAND_LIST_METHODS[131], "D3D12CommandListSlot131");
+        assert_eq!(COMMAND_LIST_METHODS[132], "D3D12CommandListSlot132");
+        assert_eq!(
+            allocator_argument_count("D3D12CommandAllocatorReset"),
+            Some(1)
+        );
+        assert_eq!(
+            command_list_argument_count("D3D12CommandListClose"),
+            Some(1)
+        );
+        assert_eq!(
+            command_list_argument_count("D3D12CommandListReset"),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn console_command_list_descriptor_validates_type_and_node_without_guessing_fields() {
+        let mut bytes = [0_u8; CONSOLE_COMMAND_LIST_DESC_BYTES];
+        bytes[0..4].copy_from_slice(&0_u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        let desc = ConsoleCommandListDesc::parse(&bytes);
+        assert_eq!(desc.list_type, 0);
+        assert_eq!(desc.node_mask, 1);
+        assert!(desc.validate().is_ok());
+        assert_eq!(desc.type_name(), "DIRECT");
+
+        bytes[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(ConsoleCommandListDesc::parse(&bytes).validate().is_err());
+        bytes[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(ConsoleCommandListDesc::parse(&bytes).validate().is_err());
     }
 
     #[test]
