@@ -630,12 +630,22 @@ public enum VXPlay {
                 for name in names where !status.missingDLLs.contains(name) { status.missingDLLs.append(name) }
             } else if trimmed.hasPrefix("title exited with ") {
                 status.titleExit = String(trimmed.dropFirst("title exited with ".count))
+            } else if status.titleExit == nil, let exit = exitCode(in: trimmed) {
+                status.titleExit = exit
             } else if status.host == nil,
                       let backend = hostBackend(in: trimmed) {
                 status.host = backend
             }
         }
         return status
+    }
+
+    /// The runtime's last line ends `…; exiting with 0`, the only exit form a real log carries;
+    /// the older `title exited with` form is kept for logs that use it.
+    private static func exitCode(in line: String) -> String? {
+        guard let range = line.range(of: "exiting with ") else { return nil }
+        let value = line[range.upperBound...].prefix { $0.isNumber || $0 == "-" }
+        return value.isEmpty ? nil : String(value)
     }
 
     /// The runtime's own choice, `selected host GPU backend backend="d3d12"`, so the panel can

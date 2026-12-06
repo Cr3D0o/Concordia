@@ -391,6 +391,19 @@ final class VXPlayTests: XCTestCase {
         XCTAssertTrue(status.tail.contains { $0.contains("build") })
     }
 
+    func testStatusReadsTheRuntimesOwnExitLine() throws {
+        let text = """
+        build          Series 1.0.2.1 (abc)
+        2026-12-05T23:43:05Z  INFO victory_gpu::host: selected host GPU backend backend="d3d12"
+        VIctory: quit: 0 audio stream(s) closed (0 capture), 0 threads ended, 2 ms; exiting with 0
+        """
+        try manager.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: log, atomically: true, encoding: .utf8)
+        let status = VXPlay.status(log: log)
+        XCTAssertEqual(status.titleExit, "0")
+        XCTAssertEqual(status.summary, "The title exited (0). GPU d3d12.")
+    }
+
     func testStatusShowsTheGPUTheRuntimeSelected() throws {
         let text = """
         build          Series 1.0.2.1 (abc)

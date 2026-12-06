@@ -9,6 +9,9 @@ final class VXPlayIntegrationTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["ELVORA_VX_INTEGRATION"] == "1" else {
             throw XCTSkip("set ELVORA_VX_INTEGRATION=1 to run against the real GTA VI image")
         }
+        guard !wineIsRunning() else {
+            throw XCTSkip("a Wine session is already running; refusing to disturb it")
+        }
         let title = URL(fileURLWithPath: "/Volumes/T7 Shield/PS5/GTA6/game_scarlett_master.exe")
         let scratch = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("elvora-vx-\(UUID().uuidString)", isDirectory: true)
@@ -42,9 +45,23 @@ final class VXPlayIntegrationTests: XCTestCase {
         XCTAssertTrue(text.contains("selected host GPU backend"), "the runtime never named its backend")
         XCTAssertTrue(text.contains("frame presented"), "no frame was presented")
         XCTAssertTrue(text.contains("exiting with 0"), "the runtime did not report a clean exit")
+        XCTAssertTrue(finished.summary.hasPrefix("The title exited"), finished.summary)
         XCTAssertTrue(finished.summary.contains("GPU d3d12"), finished.summary)
         XCTAssertTrue(outcome.quitWritten)
         XCTAssertTrue(outcome.exited, "Wine did not exit after the quit file")
         XCTAssertFalse(outcome.forced, "the runtime had to be killed instead of quitting")
+    }
+
+    /// The script's prelude runs `wineserver -k`, which would end a session the user started, so
+    /// this test refuses to run while any Wine or VIctory process is alive.
+    private func wineIsRunning() -> Bool {
+        let pgrep = Process()
+        pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        pgrep.arguments = ["-f", "victory|wineserver"]
+        pgrep.standardOutput = Pipe()
+        pgrep.standardError = Pipe()
+        do { try pgrep.run() } catch { return false }
+        pgrep.waitUntilExit()
+        return pgrep.terminationStatus == 0
     }
 }
